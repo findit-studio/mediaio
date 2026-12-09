@@ -9,47 +9,46 @@
 //!
 //! # The kernels
 //!
-//! | kernel | where it runs | how it is chosen |
+//! | kernel | where the search runs it | how it is chosen |
 //! |---|---|---|
-//! | `scalar` | everywhere; the reference | always compiled |
-//! | `neon` | little-endian `aarch64` | `is_aarch64_feature_detected!("neon")` with `std`; the target's own `neon` without |
+//! | `scalar` | every other target; the reference | always compiled |
+//! | `vector` | little-endian `aarch64` with NEON, `x86_64` | the target's own features, as the build is made |
+//!
+//! Both are plain Rust, and safe: the crate forbids `unsafe`. Both are
+//! compiled on every target, and the laws run both on every target.
 //!
 //! The scalar kernel reads the third byte of a candidate first: a byte above
 //! one rules out the three places it could lie in, so a run of ordinary
 //! payload is passed three bytes at a step.
 //!
-//! The NEON kernel looks for the code's last byte, the `01`, sixty-four
-//! places at a step. Most payload holds a `01` one byte in 256, so most
-//! steps find none and read nothing more. A step that holds one or two reads
-//! the two bytes before each; one that holds more reads the two bytes before
-//! every place as vectors, so that no bytes, however dense in `01`, cost a
-//! step more than three reads of its places. What a step finds is every code
-//! that begins in it, kept a bit a place and answered a code at a call: **a
-//! step is searched once, however many codes it holds.** A search begun anew
-//! behind each code would read a step again for every code in it, and over
-//! units a few bytes long that costs more than the scalar kernel does.
+//! The vector kernel is written for the compiler to make vectors of: loops
+//! with no branch in them, over a step of sixty-four places, which the
+//! compiler turns into sixteen-byte compares on the target's own baseline —
+//! NEON on `aarch64`, SSE2 on `x86_64`. It looks for the code's last byte,
+//! the `01`, a step at a time. Most payload holds a `01` one byte in 256, so
+//! most steps find none and read nothing more. A step that holds one reads
+//! the two bytes before every place as well and keeps the places where both
+//! are zero, so that no bytes, however dense in `01`, cost a step more than
+//! three reads of its places. What a step finds is every code that begins
+//! in it, kept a bit a place and answered a code at a call: **a step is
+//! searched once, however many codes it holds.** A search begun anew behind
+//! each code would read a step again for every code in it, and over units a
+//! few bytes long that costs more than the scalar kernel does.
+//!
+//! Where a target's baseline holds no such vectors, the same loops read
+//! every byte where the scalar kernel reads one in three, so the search runs
+//! the vector kernel only where it is made of vectors, and the scalar one
+//! elsewhere and in any build made with `--cfg mediaspine_force_scalar`.
 //!
 //! The scalar kernel searches what the steps leave: the places past the last
 //! whole one, and so the whole of a run shorter than a step.
 //!
 //! **Every kernel answers what the scalar one answers.** The laws hold the
-//! NEON kernel to it at every length from none to past three steps, at every
-//! offset into its allocation, with a code at every place, with codes at
-//! every density, and over bytes that are all zeros, all ones and a mix of
-//! the three bytes a code is made of (`scan/tests.rs`). `benches/nal.rs`
-//! measures the gain. A target with no kernel of its own runs the scalar
-//! one, and so does any build made with `--cfg mediaspine_force_scalar`.
-//!
-//! # The one `unsafe`
-//!
-//! This crate denies `unsafe` everywhere but in this module's dispatch: a
-//! kernel compiled for a target feature is called only once that feature is
-//! known to be there, and Rust calls that call `unsafe`. The kernel itself
-//! holds none — it reads its bytes through slices and arrays, every index
-//! checked or proved by a type, and calls only the intrinsics that take
-//! values, never pointers. So it cannot read or write past its bytes whatever
-//! it is handed; the one obligation is the feature's presence, met at the one
-//! call below.
+//! vector kernel to it at every length from none to past three steps, at
+//! every offset into its allocation, with a code at every place, with codes
+//! at every density, and over bytes that are all zeros, all ones and a mix
+//! of the three bytes a code is made of (`scan/tests.rs`). `benches/nal.rs`
+//! measures the gain.
 
 use core::iter::FusedIterator;
 
@@ -57,7 +56,7 @@ use core::iter::FusedIterator;
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 mod tests;
 
-/// The places a vector kernel searches at a step, and the most a search
+/// The places the vector kernel searches at a step, and the most a search
 /// holds found at a time: a bit of a `u64` each.
 const STEP: usize = 64;
 
@@ -77,7 +76,7 @@ pub fn find_start_code(bytes: &[u8]) -> Option<usize> {
 /// No two overlap — a code's last byte is a one, and its first two are not
 /// — so these are the codes a search begun anew past each would find, and
 /// the bytes are read once for all of them. The search runs by the fastest
-/// kernel this build and this machine have, and every kernel answers alike.
+/// kernel this build has, and every kernel answers alike.
 #[cfg_attr(not(tarpaulin), inline)]
 pub fn start_codes(bytes: &[u8]) -> StartCodes<'_> {
   StartCodes::by(bytes, Kernel::fastest())
@@ -88,42 +87,35 @@ pub fn start_codes(bytes: &[u8]) -> StartCodes<'_> {
 enum Kernel {
   /// The reference, on every target.
   Scalar,
-  /// NEON's. Named by [`Kernel::fastest`] where NEON is present, and by
-  /// the laws, which ask the same first.
-  #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-  #[cfg_attr(mediaspine_force_scalar, allow(dead_code))]
-  Neon,
+  /// The one the compiler makes vectors of. Named by [`Kernel::fastest`]
+  /// where the target's own features make it vectors, and by the laws on
+  /// every target.
+  Vector,
 }
 
 impl Kernel {
-  /// The fastest this build and this machine have.
+  /// The fastest this build has: the vector kernel where the target's
+  /// baseline holds the vectors it compiles to — NEON on little-endian
+  /// `aarch64`, SSE2 on `x86_64` — and the scalar one elsewhere and under
+  /// `--cfg mediaspine_force_scalar`. Known as the build is made: the
+  /// baseline is the target's, so no machine it runs on lacks it.
   #[cfg_attr(not(tarpaulin), inline)]
-  fn fastest() -> Self {
-    #[cfg(all(
-      target_arch = "aarch64",
-      target_endian = "little",
-      not(mediaspine_force_scalar)
-    ))]
-    if neon_available() {
-      return Self::Neon;
+  const fn fastest() -> Self {
+    if cfg!(all(
+      not(mediaspine_force_scalar),
+      any(
+        all(
+          target_arch = "aarch64",
+          target_endian = "little",
+          target_feature = "neon"
+        ),
+        all(target_arch = "x86_64", target_feature = "sse2"),
+      )
+    )) {
+      Self::Vector
+    } else {
+      Self::Scalar
     }
-    Self::Scalar
-  }
-}
-
-/// Whether the NEON kernel may run: asked of the machine where `std` can
-/// ask, and of the target this build is for where it cannot.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[cfg_attr(mediaspine_force_scalar, allow(dead_code))]
-#[cfg_attr(not(tarpaulin), inline)]
-fn neon_available() -> bool {
-  #[cfg(feature = "std")]
-  {
-    std::arch::is_aarch64_feature_detected!("neon")
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    cfg!(target_feature = "neon")
   }
 }
 
@@ -143,7 +135,7 @@ pub struct StartCodes<'a> {
   at: usize,
   kernel: Kernel,
   /// The codes found and not yet answered: a bit a place, of the [`STEP`]
-  /// places before `at`. None but a vector kernel's.
+  /// places before `at`. None but the vector kernel's.
   found: u64,
 }
 
@@ -173,15 +165,9 @@ impl<'a> StartCodes<'a> {
     match self.kernel {
       Kernel::Scalar => {}
       // While a whole step is left to search.
-      #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-      Kernel::Neon => {
+      Kernel::Vector => {
         if self.bytes.len() - self.at >= STEP + 2 {
-          // SAFETY: the kernel is `Neon` only where NEON was found present
-          // — at run time, or as part of the target this build is for
-          // (`Kernel::fastest`). The kernel holds no `unsafe` of its own
-          // and reads `bytes` through checked indexes alone.
-          #[allow(unsafe_code)]
-          let (at, found) = unsafe { neon::search(self.bytes, self.at) };
+          let (at, found) = vector::search(self.bytes, self.at);
           (self.at, self.found) = (at, found);
           if found != 0 {
             return Some(self.answer());
@@ -244,75 +230,66 @@ pub(crate) mod scalar {
   }
 }
 
-/// The NEON kernel.
-// Compiled under `mediaspine_force_scalar` too, where nothing but the laws
-// calls it: they hold it to the scalar kernel on every build.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[cfg_attr(mediaspine_force_scalar, allow(dead_code))]
-pub(crate) mod neon {
-  use core::arch::aarch64::{
-    uint8x16_t, vandq_u8, vceqq_u8, vceqzq_u8, vcombine_u64, vcreate_u64, vdupq_n_u8, vdupq_n_u64,
-    vget_lane_u64, vgetq_lane_u64, vorrq_u8, vpaddq_u8, vreinterpret_u64_u8, vreinterpretq_u8_u64,
-    vreinterpretq_u16_u8, vreinterpretq_u64_u8, vshrn_n_u16,
-  };
-
+/// The vector kernel: plain Rust the compiler makes vectors of, on every
+/// target. Each loop below runs over a step's sixty-four bytes, holds no
+/// branch, and reads and writes only arrays whose length is the step's, so
+/// the compiler drops every bounds check in it and compares sixteen bytes
+/// an instruction where the target has the vectors.
+pub(crate) mod vector {
   use super::STEP;
 
-  /// The places one vector covers.
-  const LANES: usize = 16;
-
-  /// The most `01` bytes of a step whose places are read one at a time: a
-  /// step of more reads the two bytes before every place as vectors. Two,
-  /// because payload seldom sets more in a step — a `01` in 256 bytes is
-  /// three in sixty-four once in some five hundred steps — and a step that
-  /// holds more is as likely one of several codes, which the vectors read
-  /// at one cost for all of them.
-  const FEW: u32 = 2;
-
-  /// Sixteen bytes as a vector: two eight-byte words set side by side,
-  /// which compiles to the one load.
-  #[inline]
-  #[target_feature(enable = "neon")]
-  fn load(bytes: &[u8; LANES]) -> uint8x16_t {
-    let (low, high) = bytes.split_at(LANES / 2);
-    let word = |half: &[u8]| {
-      let mut word = [0_u8; LANES / 2];
-      word.copy_from_slice(half);
-      u64::from_le_bytes(word)
-    };
-    vreinterpretq_u8_u64(vcombine_u64(
-      vcreate_u64(word(low)),
-      vcreate_u64(word(high)),
-    ))
+  /// The step of bytes from the place `from`: one bounds check, and none
+  /// in the loops that read it.
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  fn step(bytes: &[u8], from: usize) -> &[u8; STEP] {
+    &bytes[from..from + STEP].as_chunks::<STEP>().0[0]
   }
 
-  /// The step's sixteen-byte vectors, of the sixty-four bytes from `from`.
-  #[inline]
-  #[target_feature(enable = "neon")]
-  fn vectors(bytes: &[u8], from: usize) -> &[[u8; LANES]] {
-    bytes[from..from + STEP].as_chunks::<LANES>().0
+  /// Whether any of a step's bytes is a `01`: a compare a byte, and the
+  /// answers `or`ed together.
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  fn any_one(bytes: &[u8; STEP]) -> bool {
+    let mut any = 0_u8;
+    for &byte in bytes {
+      any |= u8::from(byte == 1);
+    }
+    any != 0
   }
 
-  /// Whether none of a vector's bytes, each all ones or all zeros, is set:
-  /// each narrowed to a nibble, and the sixteen read as one word.
-  #[inline]
-  #[target_feature(enable = "neon")]
-  fn none(places: uint8x16_t) -> bool {
-    let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(places));
-    vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles)) == 0
+  /// A flag a place, one where a code begins — its first two bytes zero
+  /// and its third a one — and zero elsewhere.
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  fn codes(firsts: &[u8; STEP], seconds: &[u8; STEP], thirds: &[u8; STEP]) -> [u8; STEP] {
+    let mut codes = [0_u8; STEP];
+    for (((code, &first), &second), &third) in codes.iter_mut().zip(firsts).zip(seconds).zip(thirds)
+    {
+      *code = u8::from(first | second == 0) & u8::from(third == 1);
+    }
+    codes
   }
 
-  /// One bit a place, of a step's four vectors of bytes each all ones or
-  /// all zeros: place `n`'s is bit `n`.
-  #[inline]
-  #[target_feature(enable = "neon")]
-  fn bits(places: [uint8x16_t; STEP / LANES]) -> u64 {
-    // Each byte keeps the bit of its place among its eight; three sums of
-    // neighbours then gather eight places to a byte, in the places' order.
-    let weights = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-    let [a, b, c, d] = places.map(|places| vandq_u8(places, weights));
-    let fours = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
-    vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(fours, fours)))
+  /// Whether any of a step's flags is set: read eight to a word, as
+  /// [`packed`] reads them, and the words `or`ed together.
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  fn any(flags: &[u8; STEP]) -> bool {
+    let words = flags.as_chunks::<8>().0.iter();
+    words.fold(0, |any, eight| any | u64::from_le_bytes(*eight)) != 0
+  }
+
+  /// A step's flags, each a zero or a one, as a bit a place: place `n`'s
+  /// is bit `n`. Each eight flags are read as one little-endian word, and
+  /// one multiply gathers them into its top byte in their order: the flag
+  /// of byte `i`, at bit `8i`, meets the multiplier's byte `7 - i`, at bit
+  /// `7 + 7(7 - i)`, at bit `56 + i`. Every other product lands on a bit of
+  /// its own below bit 56 or past bit 63, so none carries into the top byte.
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  fn packed(flags: &[u8; STEP]) -> u64 {
+    let mut found = 0_u64;
+    for (eighth, flags) in flags.as_chunks::<8>().0.iter().enumerate() {
+      let word = u64::from_le_bytes(*flags);
+      found |= (word.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * eighth);
+    }
+    found
   }
 
   /// Searches `bytes` from the place `from`, a whole step at a time, to the
@@ -322,56 +299,26 @@ pub(crate) mod neon {
   /// last whole step and no bit.
   ///
   /// A code beginning at a place has its `01` two bytes on, so a step is
-  /// read as its places' third bytes, and searched for a `01`. A step that
-  /// finds none reads nothing more; one that finds one or two reads the two
-  /// bytes before each; one that finds more reads the two bytes before
-  /// every place as vectors and keeps the places where both are zero — so
-  /// that bytes dense in `01`, which no encoder writes and anyone may, cost
-  /// a step three reads of its places and no more.
-  #[target_feature(enable = "neon")]
+  /// read first as its places' third bytes, and searched for a `01`. A step
+  /// that finds none reads nothing more; one that finds any reads the two
+  /// bytes before every place and keeps the places where both are zero —
+  /// so that bytes dense in `01`, which no encoder writes and anyone may,
+  /// cost a step three reads of its places and no more.
   pub(crate) fn search(bytes: &[u8], from: usize) -> (usize, u64) {
     let (steps, _) = bytes
       .get(from + 2..)
       .unwrap_or_default()
       .as_chunks::<STEP>();
-    let one = vdupq_n_u8(1);
     for (step, thirds) in steps.iter().enumerate() {
-      let (vectors, _) = thirds.as_chunks::<LANES>();
-      let mut ones = [vdupq_n_u8(0); STEP / LANES];
-      for (ones, vector) in ones.iter_mut().zip(vectors) {
-        *ones = vceqq_u8(load(vector), one);
-      }
-      if none(vorrq_u8(
-        vorrq_u8(ones[0], ones[1]),
-        vorrq_u8(ones[2], ones[3]),
-      )) {
+      if !any_one(thirds) {
         continue;
       }
       // The step's places begin at `base`: their first bytes lie from
       // there, their second a byte on, and their third — `thirds` — two on.
       let base = from + step * STEP;
-      let mut found = bits(ones);
-      if found.count_ones() <= FEW {
-        let mut left = found;
-        while left != 0 {
-          let place = base + left.trailing_zeros() as usize;
-          let lowest = left & left.wrapping_neg();
-          if bytes[place] != 0 || bytes[place + 1] != 0 {
-            found ^= lowest;
-          }
-          left ^= lowest;
-        }
-      } else {
-        let (firsts, seconds) = (self::vectors(bytes, base), self::vectors(bytes, base + 1));
-        let mut codes = ones;
-        for ((codes, first), second) in codes.iter_mut().zip(firsts).zip(seconds) {
-          let zeros = vandq_u8(vceqzq_u8(load(first)), vceqzq_u8(load(second)));
-          *codes = vandq_u8(*codes, zeros);
-        }
-        found = bits(codes);
-      }
-      if found != 0 {
-        return (base + STEP, found);
+      let codes = codes(self::step(bytes, base), self::step(bytes, base + 1), thirds);
+      if any(&codes) {
+        return (base + STEP, packed(&codes));
       }
     }
     (from + steps.len() * STEP, 0)

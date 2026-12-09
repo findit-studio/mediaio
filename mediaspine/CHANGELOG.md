@@ -66,23 +66,22 @@ Its versions are its own: they do not move with the rest of the family's.
   four-byte lengths in two passes — the size, then the bytes into room of
   that size — allocating nothing.
 - **`nal::scan`**: `start_codes`, the search for every `00 00 01` of a
-  run of bytes, and `find_start_code`, the first of them; with a NEON
-  kernel on little-endian `aarch64` beside the scalar one, chosen by
-  feature detection and held equal to the scalar kernel at every length
-  and alignment and at every density of codes. The NEON kernel searches
-  sixty-four places at a step and keeps every code a step holds, so a
-  stream is read once however many units it holds. `benches/nal.rs`
-  measures it; a build made with `--cfg mediaspine_force_scalar` runs the
-  scalar kernel on every target. `annexb::units` runs by it; `NalStream`'s
-  own reading is as it was.
+  run of bytes, and `find_start_code`, the first of them. Beside the
+  scalar kernel, the reference, a vector kernel in plain, safe Rust — the
+  crate still forbids `unsafe` — written as loops with no branch over a
+  step of sixty-four places, which the compiler makes sixteen-byte
+  compares of on the target's own baseline: NEON on little-endian
+  `aarch64`, SSE2 on `x86_64`. The search runs it there, chosen by the
+  target's features as the build is made, and the scalar kernel on every
+  other target, where the same loops would read every byte. A step keeps
+  every code it holds, so a stream is read once however many units it
+  holds. Both kernels are compiled and held equal on every target, at
+  every length and alignment and at every density of codes;
+  `benches/nal.rs` measures the gain, and a build made with
+  `--cfg mediaspine_force_scalar` runs the scalar kernel on every target.
+  `annexb::units` runs by it; `NalStream`'s own reading is as it was.
 
 ### Changed
-
-- The crate denies `unsafe` where it forbade it (`#![deny(unsafe_code)]`):
-  `nal::scan` lifts the lint for one call, the dispatch to the NEON
-  kernel once the feature is known present. The kernel itself holds no
-  `unsafe` — it reads its bytes through slices and arrays and calls only
-  intrinsics that take values.
 
 - **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** The `mediaframe` this
   crate re-exports (`cfa`, `color`, `frame`, `demuxer`'s

@@ -1,10 +1,10 @@
 //! What the start-code search and the Annex B rewrite cost
-//! (`mediaspine::nal::scan`, `mediaspine::nal::annexb`), and what the SIMD
+//! (`mediaspine::nal::scan`, `mediaspine::nal::annexb`), and what the vector
 //! kernel gains over the scalar one.
 //!
-//! The search runs by the fastest kernel the build and the machine have, so
-//! the two kernels are measured by two runs of the same benchmarks: one as
-//! built, one with the scalar kernel forced. Criterion's baselines hold one
+//! The search runs by the fastest kernel the build has, so the two kernels
+//! are measured by two runs of the same benchmarks: one as built, one with
+//! the scalar kernel forced. Criterion's baselines hold one
 //! against the other:
 //!
 //! ```sh
@@ -14,7 +14,8 @@
 //! ```
 //!
 //! The second run prints each benchmark's change against the scalar
-//! kernel's. On a target with no SIMD kernel the two runs are the same.
+//! kernel's. On a target where the search runs the scalar kernel the two
+//! runs are the same.
 //!
 //! The bytes are made here, by a fixed generator, as an encoder's are: a
 //! payload of every byte value in which `00 00` is never followed by a byte
@@ -90,7 +91,7 @@ fn find_start_code(c: &mut Criterion) {
     });
   }
   // The kernels' own worst bytes: zeros, where the scalar kernel moves a
-  // place at a step; ones, where every place is the SIMD kernel's
+  // place at a step; ones, where every place is the vector kernel's
   // candidate; and zeros and ones mixed with no code among them.
   let len = 1_usize << 16;
   let mixed: Vec<u8> = (0..len).map(|at| u8::from(at % 2 == 0)).collect();
@@ -110,7 +111,7 @@ fn find_start_code(c: &mut Criterion) {
 
 /// The search for every start code of a stream, at every density of them:
 /// a megabyte of one unit, of slices an MTU long, and of units down to four
-/// bytes, where a step of the SIMD kernel holds several codes.
+/// bytes, where a step of the vector kernel holds several codes.
 #[cfg(not(miri))]
 fn start_codes(c: &mut Criterion) {
   let mut group = c.benchmark_group("start_codes");

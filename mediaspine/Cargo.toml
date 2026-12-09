@@ -45,7 +45,7 @@ serde_json = { workspace = true }
 criterion  = { workspace = true }
 
 # What the start-code search and the Annex B rewrite cost, and what the
-# SIMD kernel gains over the scalar one (`src/nal/scan.rs`).
+# vector kernel gains over the scalar one (`src/nal/scan.rs`).
 [[bench]]
 name    = "nal"
 path    = "benches/nal.rs"

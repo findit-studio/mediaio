@@ -20,10 +20,11 @@ fn naive(bytes: &[u8]) -> Vec<usize> {
 /// A search, by what it answers of a run of bytes: every code's place.
 type Search = fn(&[u8]) -> Vec<usize>;
 
-/// Every search this build holds, by name.
+/// Every search this build holds, by name: the vector kernel's on every
+/// target, whichever the dispatch runs, so that it is held to the reference
+/// in every build.
 fn searches() -> Vec<(&'static str, Search)> {
-  #[allow(unused_mut)]
-  let mut searches: Vec<(&'static str, Search)> = vec![
+  vec![
     // The reference kernel alone, begun anew past each code it finds.
     ("the scalar kernel, anew past each code", |bytes| {
       let (mut found, mut from) = (Vec::new(), 0);
@@ -36,18 +37,11 @@ fn searches() -> Vec<(&'static str, Search)> {
     ("scalar", |bytes| {
       StartCodes::by(bytes, Kernel::Scalar).collect()
     }),
+    ("vector", |bytes| {
+      StartCodes::by(bytes, Kernel::Vector).collect()
+    }),
     ("dispatch", |bytes| start_codes(bytes).collect()),
-  ];
-  // Asked as the dispatch asks — and asked here too where the dispatch is
-  // built to run the scalar kernel alone, so that the NEON kernel is held to
-  // the reference in that build as well.
-  #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-  if neon_available() {
-    searches.push(("neon", |bytes| {
-      StartCodes::by(bytes, Kernel::Neon).collect()
-    }));
-  }
-  searches
+  ]
 }
 
 /// A stream of bytes that repeats only after a long while, from a seed:
@@ -99,8 +93,8 @@ fn hold(bytes: &[u8]) -> Vec<usize> {
   expected
 }
 
-/// The lengths the laws run over: none to past three of the NEON kernel's
-/// steps, so that a code lies in the bytes before a step, in each vector of
+/// The lengths the laws run over: none to past three of the vector
+/// kernel's steps, so that a code lies in the bytes before a step, in each vector of
 /// one, across two and in what the last leaves.
 const LENGTHS: core::ops::RangeInclusive<usize> = 0..=3 * 64 + 5;
 
@@ -117,11 +111,25 @@ fn sampled(places: impl Iterator<Item = usize>, every: usize) -> impl Iterator<I
 }
 
 #[test]
-fn a_kernel_is_named_for_this_machine() {
+fn a_kernel_is_named_for_this_target() {
   let names: Vec<_> = searches().into_iter().map(|(name, _)| name).collect();
-  assert!(names.contains(&"scalar"));
-  #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-  assert!(names.contains(&"neon"), "NEON is every aarch64 machine's");
+  assert!(names.contains(&"scalar") && names.contains(&"vector"));
+  // The dispatch runs the vector kernel where the target's baseline makes
+  // it vectors, and only there.
+  let vectors = cfg!(any(
+    all(
+      target_arch = "aarch64",
+      target_endian = "little",
+      target_feature = "neon"
+    ),
+    all(target_arch = "x86_64", target_feature = "sse2"),
+  ));
+  let expected = if vectors && !cfg!(mediaspine_force_scalar) {
+    Kernel::Vector
+  } else {
+    Kernel::Scalar
+  };
+  assert_eq!(Kernel::fastest(), expected);
 }
 
 #[test]
@@ -152,9 +160,9 @@ fn a_code_is_found_at_every_place_of_every_length() {
 
 #[test]
 fn a_code_among_bytes_dense_in_ones_is_found_at_every_place() {
-  // Every place ends in a `01`, so every step holds more of them than the
-  // NEON kernel reads one at a time, and it reads the two bytes before
-  // every place as vectors: the code is found by those.
+  // Every place ends in a `01`, so every step of the vector kernel holds
+  // one, and it reads the two bytes before every place: the code is found
+  // by those.
   for length in lengths() {
     for place in sampled(0..length.saturating_sub(2), 61) {
       let mut bytes = vec![1; length];
@@ -166,11 +174,11 @@ fn a_code_among_bytes_dense_in_ones_is_found_at_every_place() {
 
 #[test]
 fn a_step_of_a_few_ones_and_a_step_of_many_are_read_alike() {
-  // About the count at which the NEON kernel turns from reading a step's
-  // places one at a time to reading them as vectors: a step of each count
-  // of `01` from none to sixteen, three places apart so that none lies
-  // behind two zeros — then each of them in turn made a code's, and then
-  // all of them at once.
+  // A step of each count of `01` from none to sixteen, three places apart
+  // so that none lies behind two zeros — then each of them in turn made a
+  // code's, and then all of them at once: a step that holds a `01` and no
+  // code, a step that holds one code among other `01`s, and a step of many
+  // codes.
   for ones in (0..=16).filter(|ones| !cfg!(miri) || matches!(ones, 2 | 3)) {
     for length in [66, 67, 130, 197] {
       if cfg!(miri) && !matches!(length, 67 | 197) {
@@ -218,7 +226,7 @@ fn two_codes_are_found_in_their_order() {
 
 #[test]
 fn codes_at_every_density_are_found_each_once() {
-  // A step of the NEON kernel holds as many codes as lie in it, and
+  // A step of the vector kernel holds as many codes as lie in it, and
   // answers each once: codes with from no byte to more than a step between
   // them, over lengths that leave the last code in a step, across two and
   // in what the last step leaves.
@@ -239,8 +247,8 @@ fn codes_at_every_density_are_found_each_once() {
 
 #[test]
 fn a_one_behind_a_single_zero_is_no_code() {
-  // The NEON kernel finds each `01` and reads the two bytes before it: one
-  // zero is not two, wherever the `01` lies.
+  // The vector kernel finds each `01` and reads the two bytes before it:
+  // one zero is not two, wherever the `01` lies.
   for length in lengths() {
     for place in sampled(2..length, 61) {
       let mut bytes = vec![0xFF; length];
@@ -371,12 +379,7 @@ fn a_search_left_part_way_goes_on_from_where_it_was() {
 /// ```sh
 /// cargo test -p mediaspine --release --lib the_kernels_timed -- --ignored --nocapture
 /// ```
-#[cfg(all(
-  feature = "std",
-  target_arch = "aarch64",
-  target_endian = "little",
-  not(miri)
-))]
+#[cfg(all(feature = "std", not(miri)))]
 #[test]
 #[ignore = "a measurement: run it by name, in release"]
 fn the_kernels_timed_against_each_other() {
@@ -431,15 +434,14 @@ fn the_kernels_timed_against_each_other() {
     annexb::write_length_prefixed(units, &mut room[..need]).expect("written")
   }
 
-  assert!(neon_available(), "NEON is every aarch64 machine's");
   type Count = fn(&[u8], &mut [u8]) -> usize;
   let counts: [Count; 6] = [
     |bytes, _| StartCodes::by(bytes, Kernel::Scalar).count(),
-    |bytes, _| StartCodes::by(bytes, Kernel::Neon).count(),
+    |bytes, _| StartCodes::by(bytes, Kernel::Vector).count(),
     |bytes, _| counted(bytes, Kernel::Scalar),
-    |bytes, _| counted(bytes, Kernel::Neon),
+    |bytes, _| counted(bytes, Kernel::Vector),
     |bytes, room| rewritten(bytes, Kernel::Scalar, room),
-    |bytes, room| rewritten(bytes, Kernel::Neon, room),
+    |bytes, room| rewritten(bytes, Kernel::Vector, room),
   ];
 
   let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
@@ -468,13 +470,13 @@ fn the_kernels_timed_against_each_other() {
     "{:<26} {:>7} {:>7} {:>7}  {:>7} {:>7} {:>7}  {:>7} {:>7} {:>7}",
     "GiB/s, the fastest of 30",
     "codes",
-    "by NEON",
+    "vector",
     "gain",
     "units",
-    "by NEON",
+    "vector",
     "gain",
     "rewrite",
-    "by NEON",
+    "vector",
     "gain"
   );
   for (name, bytes) in &cases {
