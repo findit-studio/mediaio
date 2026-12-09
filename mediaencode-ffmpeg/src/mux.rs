@@ -762,13 +762,17 @@
 //! pure layer holds the standard and FFmpeg's writer does not
 //! (`mediaspine::nal::record`) — HEVC's HRD parameters of a fixed picture
 //! rate and its `min_spatial_segmentation_idc` of 4096, VVC's VPS of one
-//! layer or one sub-layer, and VVC's sub-layers' level flags, written as
-//! FFmpeg's own readers read them (L255) — the record is not the
-//! conversion's, and the file holds it as this muxer made it: `hvcC`'s
-//! writer reads its fields back as they are, and `vvcC`'s writes it as it
-//! is. HEVC's is as long as the conversion's; VVC's of a one-layer VPS is
-//! of another length where the conversion reads its profile, tier and
-//! level otherwise, and the write audit expects the record's own. An SPS of
+//! layer or one sub-layer, VVC's sub-layers' level flags, written as
+//! FFmpeg's own readers read them (L255), and VVC's general constraint
+//! information, written as 14496-15 lays it out and read past in place by
+//! FFmpeg's readers (L256) — the record is not the conversion's, and the
+//! file holds it as this muxer made it: `hvcC`'s writer reads its fields
+//! back as they are, and `vvcC`'s writes it as it is. HEVC's is as long as
+//! the conversion's; VVC's of a one-layer VPS is of another length where
+//! the conversion reads its profile, tier and level otherwise, and so is
+//! VVC's of general constraint information — `num_bytes_constraint_info`
+//! bytes of it, where the conversion's are nine — and the write audit
+//! expects the record's own. An SPS of
 //! 32 long-term reference pictures, which the standard allows and the pure
 //! layer takes, is taken in MP4, FLV and Matroska alike (L115j): `hvcC`'s
 //! writer refuses it only as it parses Annex B (`hevc.c` 749–751), which

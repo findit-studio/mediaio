@@ -25631,7 +25631,12 @@ fn decoded_pictures(path: &Path) -> Option<usize> {
 /// conversion (the open's hook). The premise is asked of each muxer: the
 /// track's records its own, or libavformat's. Then:
 ///
-/// - the two files are one, byte for byte;
+/// - the two files are one, byte for byte. No stream here reaches a case
+///   where the pure layer's record is on purpose not FFmpeg's
+///   (`mediaspine::nal::record`'s table): VVenC's writes no general
+///   constraint information (`gci_present_flag` 0) and no sub-layer's
+///   level, of which the record is 14496-15's and not the conversion's
+///   (L256, L255);
 /// - the configuration FFmpeg's demuxer reads back is the record the pure
 ///   layer makes of the stated one, byte for byte — so that record is the
 ///   one FFmpeg's writer made of it here, in this process, of this
@@ -26654,21 +26659,58 @@ fn unescaped(escaped: &[u8]) -> Vec<u8> {
   rbsp
 }
 
+/// What [`Encoded::vvenc_edited`] writes into VVenC's SPS's profile, tier
+/// and level, which VVenC writes of none of them.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+struct VvencEdit {
+  /// The lower sub-layers, of five, each given a level.
+  levelled: &'static [usize],
+  /// Whether it writes its general constraint information
+  /// ([`vvenc_constraint_info`]).
+  gci: bool,
+  sub_profiles: &'static [u32],
+}
+
+/// VVenC's SPS's frame-only and multilayer flags, then the general
+/// constraint information [`VvencEdit`] writes, as the SPS writes it — the
+/// bytes 14496-15's `VvcPTLRecord` holds from the flags on
+/// (`general_constraint_info`): `gci_present_flag` 1, the 71 constraint
+/// bits 0 (H.266, 7.3.3.2), `gci_num_additional_bits` 13 — the six flags
+/// of H.266's second edition 0, and seven reserved bits, 1 and 0 by turns
+/// from a 1 — then zeros to the byte. Twelve bytes.
+#[cfg(feature = "test-support")]
+fn vvenc_constraint_info() -> Vec<u8> {
+  let mut bits = vec![true, false, true];
+  bits.extend([false; 71]);
+  bits.extend((0..8).rev().map(|bit| 13 >> bit & 1 == 1));
+  bits.extend([false; 6]);
+  bits.extend((0..7).map(|bit| bit % 2 == 0));
+  bits.resize(bits.len().div_ceil(8) * 8, false);
+  bits
+    .chunks(8)
+    .map(|byte| byte.iter().fold(0, |acc, &bit| acc << 1 | u8::from(bit)))
+    .collect()
+}
+
 #[cfg(feature = "test-support")]
 impl Encoded {
-  /// VVenC's stream ([`VVENC_STREAM`]), its SPS stating a level of each of
-  /// the lower sub-layers `levelled`, on the corpus's H.264 track's row:
-  /// its SPS and PPS stated and in no packet, and its four pictures a
-  /// packet each.
+  /// VVenC's stream ([`VVENC_STREAM`]), its SPS's profile, tier and level
+  /// edited as `edit` states, on the corpus's H.264 track's row: its SPS
+  /// and PPS stated and in no packet, and its four pictures a packet each.
   ///
-  /// VVenC's SPS is of six sub-layers, and its profile, tier and level of
-  /// no general constraint information and no sub-layer's level (H.266
-  /// 7.3.3.1), so its RBSP's sixth byte is the five sub-layers' level flags
-  /// and the reserved bits after them, all 0. The flag of sub-layer `i` is
-  /// set — at bit `3 + i`, the highest sub-layer's first — and a byte of
-  /// level 16, Level 1 (A.4.1), put after the flags of each set; the SPS
-  /// goes on in whole bytes after them.
-  fn vvenc_of_sub_layer_levels(corpus: &Corpus, name: &'static str, levelled: &[usize]) -> Self {
+  /// VVenC's SPS is of six sub-layers, and its profile, tier and level —
+  /// from the RBSP's third byte — frame only, of no general constraint
+  /// information, no sub-layer's level and no sub-profile (H.266 7.3.3.1):
+  /// its RBSP's fifth byte the frame-only flag and zeros, its sixth the five
+  /// sub-layers' level flags and the reserved bits after them, all 0, its
+  /// seventh `ptl_num_sub_profiles`, 0. Each edit is in whole bytes, the
+  /// SPS going on after them as it was: the sub-profiles counted and put
+  /// after their count; the flag of each sub-layer `i` levelled set — at
+  /// bit `3 + i`, the highest sub-layer's first — and a byte of level 16,
+  /// Level 1 (A.4.1), put after the flags of each set; and the fifth byte
+  /// [`vvenc_constraint_info`]'s bytes.
+  fn vvenc_edited(corpus: &Corpus, name: &'static str, edit: VvencEdit) -> Self {
     use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
     let stream = unhex(VVENC_STREAM);
     let units: Vec<&[u8]> = mediaencode::mediaspine::nal::annexb::units(&stream).collect();
@@ -26685,16 +26727,26 @@ impl Encoded {
       "the premise: the SPS's RBSP, escaped again, the SPS"
     );
     assert_eq!(
-      (rbsp[1] >> 5, rbsp[4] & 0x20, rbsp[5]),
-      (5, 0, 0),
-      "the premise: six sub-layers, no general constraint information, no sub-layer's level"
+      (rbsp[1] >> 5, rbsp[4], rbsp[5], rbsp[6]),
+      (5, 0x80, 0, 0),
+      "the premise: six sub-layers; frame only, no general constraint information; no \
+       sub-layer's level; no sub-profile"
     );
     assert!(
-      levelled.iter().all(|&i| i < 5),
+      edit.levelled.iter().all(|&i| i < 5),
       "the premise: lower sub-layers"
     );
-    rbsp[5] = levelled.iter().fold(0, |flags, &i| flags | 1 << (3 + i));
-    rbsp.splice(6..6, levelled.iter().map(|_| 16));
+    rbsp[6] = u8::try_from(edit.sub_profiles.len()).expect("the premise: a count of a byte");
+    let idcs = edit.sub_profiles.iter().flat_map(|idc| idc.to_be_bytes());
+    rbsp.splice(7..7, idcs);
+    rbsp[5] = edit
+      .levelled
+      .iter()
+      .fold(0, |flags, &i| flags | 1 << (3 + i));
+    rbsp.splice(6..6, edit.levelled.iter().map(|_| 16));
+    if edit.gci {
+      rbsp.splice(4..5, vvenc_constraint_info());
+    }
     let sps = escaped(header, &rbsp);
     let stated = start_coded(&[&sps, units[1]]);
     let (row, frames, ..) = h264_fixture(corpus);
@@ -26735,7 +26787,10 @@ impl Encoded {
 /// decoder's (`cbs_h266.c` 287–295) and its bitstream filter's
 /// (`vvc_mp4toannexb.c` 103–109) — where FFmpeg's writer sets them at the
 /// byte's low bits, the lowest sub-layer's at bit 0 (`vvc.c` 740–748).
-/// Then, of each:
+/// (The bitstream filter then skips none of the levels the flags count —
+/// the skip is left out, `vvc_mp4toannexb.c` 110–115 — and reads any
+/// record that writes a level out of place, FFmpeg's own among them; the
+/// decoder's reading is the one held here.) Then, of each:
 ///
 /// - the premise: the track's records the muxer's own;
 /// - the configuration FFmpeg's demuxer reads back is the record the pure
@@ -26760,7 +26815,12 @@ fn l255_a_vvc_streams_sub_layer_levels_in_the_record_alone_are_read_by_ffmpegs_d
     ("vvenc-levels-1-3", &[1, 3]),
     ("vvenc-levels-all", &[0, 1, 2, 3, 4]),
   ] {
-    let stream = Encoded::vvenc_of_sub_layer_levels(&corpus, name, levelled);
+    let edit = VvencEdit {
+      levelled,
+      gci: false,
+      sub_profiles: &[],
+    };
+    let stream = Encoded::vvenc_edited(&corpus, name, edit);
     for (road, container, tag, complete) in roads(stream.codec) {
       let what = format!("{name}, {road}");
       let own = output(&corpus, &format!("l255-{name}.{road}"));
@@ -26796,5 +26856,177 @@ fn l255_a_vvc_streams_sub_layer_levels_in_the_record_alone_are_read_by_ffmpegs_d
   }
   if !decodable {
     eprintln!("skip: no VVC decoder in this libavcodec, the files not decoded");
+  }
+}
+
+/// What FFmpeg's `vvc_mp4toannexb` makes of the `vvcC` `record` as it
+/// opens (`vvc_extradata_to_annexb`, `libavcodec/bsf/vvc_mp4toannexb.c`
+/// 40–191): the parameter sets it finds, behind four-byte start codes —
+/// the configuration it states in its output's — or the error it opens
+/// with. `None` where this libavcodec holds no such filter.
+#[cfg(feature = "test-support")]
+fn vvc_mp4toannexb(record: &[u8]) -> Option<Result<Vec<u8>, i32>> {
+  use ffmpeg_next::ffi::{
+    AV_INPUT_BUFFER_PADDING_SIZE, AVBSFContext, AVCodecID, AVMediaType, av_bsf_alloc, av_bsf_free,
+    av_bsf_get_by_name, av_bsf_init, av_mallocz,
+  };
+  // SAFETY: the filter is libavcodec's own, looked up by its name; the
+  // context is allocated by `av_bsf_alloc`, which owns its parameters, and
+  // freed by `av_bsf_free` once read. The input's extradata is allocated
+  // zeroed with its padding by `av_mallocz`, as the parameters' own
+  // allocation is, the context freeing it with them. The output's
+  // extradata is read, while the context lives, for the length it states,
+  // and only where it states one.
+  unsafe {
+    let filter = av_bsf_get_by_name(c"vvc_mp4toannexb".as_ptr());
+    if filter.is_null() {
+      return None;
+    }
+    let mut context: *mut AVBSFContext = core::ptr::null_mut();
+    assert_eq!(av_bsf_alloc(filter, &raw mut context), 0, "allocated");
+    let input = (*context).par_in;
+    (*input).codec_type = AVMediaType::AVMEDIA_TYPE_VIDEO;
+    (*input).codec_id = AVCodecID::AV_CODEC_ID_VVC;
+    let data = av_mallocz(record.len() + AV_INPUT_BUFFER_PADDING_SIZE as usize).cast::<u8>();
+    assert!(!data.is_null(), "allocated");
+    core::ptr::copy_nonoverlapping(record.as_ptr(), data, record.len());
+    (*input).extradata = data;
+    (*input).extradata_size = i32::try_from(record.len()).expect("small");
+    let opened = av_bsf_init(context);
+    let made = if opened < 0 {
+      Err(opened)
+    } else {
+      let output = (*context).par_out;
+      let len = usize::try_from((*output).extradata_size).expect("a length");
+      if (*output).extradata.is_null() || len == 0 {
+        Ok(Vec::new())
+      } else {
+        Ok(core::slice::from_raw_parts((*output).extradata, len).to_vec())
+      }
+    };
+    av_bsf_free(&raw mut context);
+    Some(made)
+  }
+}
+
+/// **L256 — a VVC stream's general constraint information, written as
+/// 14496-15 lays it out, is read past in place by FFmpeg's readers**
+/// (findit-studio/mediaio#94). VVenC writes none (`gci_present_flag` 0);
+/// its SPS edited to write one — no constraint, thirteen additional bits
+/// ([`vvenc_constraint_info`]) — and a sub-profile, under no sub-layer's
+/// level and under two, its packets its pictures alone, into every
+/// container that holds VVC as a record and length prefixes, by this
+/// muxer's own record. Of each:
+///
+/// - the premise: the track's records the muxer's own;
+/// - the configuration FFmpeg's demuxer reads back is the record the pure
+///   layer makes of the stated one, byte for byte: its
+///   `num_bytes_constraint_info` 12 and its `general_constraint_info` the
+///   SPS's own bytes from its frame-only flag to its constraint
+///   information's alignment, as 14496-15 lays the field out — where
+///   FFmpeg's writer writes nine bytes, of no `gci_present_flag` and no
+///   additional bit (`vvc.c` 194–202, 717–738);
+/// - FFmpeg's decoder, where this libavcodec holds one, opens of that
+///   record and makes a picture of each packet: its reader skipped the
+///   field by its count, and read the sub-layers' level flags, the levels,
+///   the sub-profile and the arrays after it in place (`cbs_h266.c`
+///   283–300);
+/// - FFmpeg's `vvc_mp4toannexb` ([`vvc_mp4toannexb`]), where no level is
+///   written, finds the stated SPS and PPS in it. Where levels are, it
+///   reads them for what follows them (it skips none,
+///   `vvc_mp4toannexb.c` 110–115), and makes of the record what it makes
+///   of the record of the same stream of no general constraint
+///   information: the field moves nothing it reads.
+///
+/// PLANT: the count written a byte short of the field: the decoder's
+/// reader takes the field's last byte for the level flags and the rest out
+/// of place, and the decoder refuses the first packet, of no parameter set
+/// (`AVERROR_INVALIDDATA`). FFmpeg's nine bytes; the additional bits
+/// written 0; no `gci_present_flag`: the count, or the field not the SPS's
+/// bytes.
+#[cfg(feature = "test-support")]
+#[test]
+fn l256_a_vvc_streams_general_constraint_information_is_read_past_in_place() {
+  let Some(corpus) = Corpus::new() else { return };
+  let decodable = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::from(
+    ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC,
+  ))
+  .is_some();
+  let field = vvenc_constraint_info();
+  assert_eq!(field.len(), 12, "the premise: twelve bytes");
+  for (name, levelled) in [("vvenc-gci", &[][..]), ("vvenc-gci-levels-1-3", &[1, 3])] {
+    let edit = VvencEdit {
+      levelled,
+      gci: true,
+      sub_profiles: &[0x1234_5678],
+    };
+    let stream = Encoded::vvenc_edited(&corpus, name, edit);
+    let plain = Encoded::vvenc_edited(&corpus, name, VvencEdit { gci: false, ..edit });
+    for (road, container, tag, complete) in roads(stream.codec) {
+      let what = format!("{name}, {road}");
+      let own = output(&corpus, &format!("l256-{name}.{road}"));
+      let mut muxer = muxer_into(&own, container, vec![(stream.row)(tag)]);
+      assert_eq!(
+        muxer.records_made(),
+        [Some(true)],
+        "{what}: the premise: the track's records the muxer's own"
+      );
+      for packet in &stream.packets {
+        wrote(muxer.write_video(packet.clone()), &what);
+      }
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      let stated = stream_extradata_of(&(stream.row)(tag));
+      let record = table_of(&own, TrackKind::Video)
+        .remove(0)
+        .side_data()
+        .extradata()
+        .to_vec();
+      assert_eq!(
+        record,
+        pure_record(stream.codec, &stated, complete),
+        "{what}: the record read back, the pure layer's of the stated configuration"
+      );
+      if decodable {
+        assert_eq!(
+          decoded_pictures(&own),
+          Some(stream.packets.len()),
+          "{what}: FFmpeg's decoder opens of the record, and makes a picture of each packet"
+        );
+      }
+      match vvc_mp4toannexb(&record) {
+        None => {}
+        Some(converted) if levelled.is_empty() => assert_eq!(
+          converted,
+          Ok(stated.clone()),
+          "{what}: vvc_mp4toannexb finds the stated SPS and PPS"
+        ),
+        Some(converted) => {
+          let none = pure_record(
+            plain.codec,
+            &stream_extradata_of(&(plain.row)(tag)),
+            complete,
+          );
+          assert_eq!(
+            converted,
+            vvc_mp4toannexb(&none).expect("the filter"),
+            "{what}: vvc_mp4toannexb makes of it what it makes of the stream's of none"
+          );
+        }
+      }
+      assert_eq!(record[4], 12, "{what}: num_bytes_constraint_info");
+      assert_eq!(
+        record[7..19],
+        field,
+        "{what}: general_constraint_info, the SPS's bytes"
+      );
+    }
+  }
+  if !decodable {
+    eprintln!("skip: no VVC decoder in this libavcodec, the files not decoded");
+  }
+  if vvc_mp4toannexb(&[]).is_none() {
+    eprintln!("skip: no vvc_mp4toannexb in this libavcodec, the records not converted");
   }
 }

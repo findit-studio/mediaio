@@ -39,9 +39,54 @@ const SUBPICTURES_MOST: u32 = 999;
 /// The most bit depth less 8 the record's three bits hold.
 const BIT_DEPTH_MOST: u8 = 7;
 
-/// The bytes of general constraint information a profile, tier and level
-/// that writes it holds, as FFmpeg counts them (`vvc.c` 194–202).
-const CONSTRAINT_BYTES: usize = 9;
+/// The constraint bits `general_constraints_info()` writes before its
+/// `gci_num_additional_bits` (H.266, 7.3.3.2).
+const CONSTRAINT_BITS: u32 = 71;
+
+/// The most bytes `VvcPTLRecord`'s `num_bytes_constraint_info` counts: the
+/// frame-only and multilayer flags, then `general_constraints_info()` as
+/// the stream writes it at its longest — its `gci_present_flag`, the 71
+/// constraint bits, `gci_num_additional_bits` and 255 bits more, and zeros
+/// to the byte — 337 bits, in 43 bytes; within the count's six bits.
+const CONSTRAINT_BYTES_MOST: usize = 43;
+
+/// `general_constraint_info` as 14496-15's `VvcPTLRecord` holds it, its
+/// bits written in their order from the byte's third: the two before them,
+/// the frame-only and multilayer flags, are folded apart, and left 0.
+struct Constraints {
+  bytes: [u8; CONSTRAINT_BYTES_MOST],
+  /// The bits written, the two flags' among them.
+  at: usize,
+}
+
+impl Constraints {
+  const fn new() -> Self {
+    Self {
+      bytes: [0; CONSTRAINT_BYTES_MOST],
+      at: 2,
+    }
+  }
+
+  /// `value`'s low `count` bits, the highest first.
+  fn put(&mut self, value: u32, count: u32) {
+    for bit in (0..count).rev() {
+      if value >> bit & 1 == 1 {
+        self.bytes[self.at / 8] |= 0x80 >> (self.at % 8);
+      }
+      self.at += 1;
+    }
+  }
+
+  /// `count` bits of `bits`, copied in their order.
+  fn copy(&mut self, bits: &mut Bits<'_>, mut count: u32) -> Result<(), Stop> {
+    while count > 0 {
+      let step = count.min(32);
+      self.put(bits.bits(step)?, step);
+      count -= step;
+    }
+    Ok(())
+  }
+}
 
 /// The array a unit is kept in, by its header's `nal_unit_type`; `None` for
 /// a unit the record leaves out, one of no header among them.
@@ -78,18 +123,31 @@ fn array(unit: &[u8]) -> Option<usize> {
 /// `vvi1` nor Matroska's (`movenc.c` 1716–1721; `flvenc.c` 891;
 /// `matroskaenc.c` 1179). The record must hold an SPS and a PPS either way.
 ///
-/// # FFmpeg's layout, where it is not 14496-15's
-///
-/// **The general constraint information** of a parameter set that writes
-/// it (`gci_present_flag` 1) is written as FFmpeg writes it, so that the
-/// record is the one FFmpeg makes: in nine bytes — the frame-only and
-/// multilayer flags, the first 64 constraint bits, and the low six of the
-/// seven after them — without the `gci_present_flag` 14496-15's field opens
-/// on (`vvc.c` 194–202, 717–738). FFmpeg's readers skip the field by its
-/// count of bytes (`libavcodec/cbs_h266.c` 284–285,
-/// `bsf/vvc_mp4toannexb.c` 90–97), so either layout reads back.
-///
 /// # 14496-15's layout, where it is not FFmpeg's
+///
+/// Two fields of `VvcPTLRecord` are laid out as 14496-15 lays them out,
+/// where FFmpeg's writer lays them out otherwise; a record of a stream that
+/// reaches either is not FFmpeg's, byte for byte, on purpose.
+///
+/// **The general constraint information** of a profile, tier and level
+/// that writes it (`gci_present_flag` 1) is written as 14496-15 writes
+/// `general_constraint_info`: after the frame-only and multilayer flags,
+/// `general_constraints_info()` as the stream writes it (H.266, 7.3.3.2) —
+/// its `gci_present_flag`, the 71 constraint bits in their order,
+/// `gci_num_additional_bits` and the bits it counts, and zeros to the byte
+/// — `num_bytes_constraint_info` bytes in all, eleven where it counts no
+/// additional bit. FFmpeg's writer keeps the 71 bits in nine bytes, drops
+/// the rest, and writes nine bytes: the two flags, the first 64 constraint
+/// bits, and the low six of the seven after them (`vvc.c` 194–202,
+/// 717–738) — no `gci_present_flag`, so that a reader of 14496-15's field
+/// reads each constraint bit a place off, and the 65th and every
+/// additional bit not at all. FFmpeg's readers and GPAC's skip the field by
+/// its count and read what follows it in place, either way
+/// (`libavcodec/cbs_h266.c` 285–286, `bsf/vvc_mp4toannexb.c` 91–97; GPAC's
+/// `gf_odf_vvc_cfg_read_bs`, `src/odf/descriptors.c` 1316–1331). Where
+/// none writes it, the field is a byte of the two flags and zeros, as
+/// FFmpeg's; where several profiles, tiers and levels are folded, it is the
+/// last one's, as FFmpeg's (`vvcc_update_ptl`, 133–141).
 ///
 /// **The sub-layers' level flags** are written as 14496-15 writes them
 /// (`VvcPTLRecord`: `ptl_sublayer_level_present_flag[i]` for `i` from
@@ -97,11 +155,14 @@ fn array(unit: &[u8]) -> Option<usize> {
 /// highest lower sub-layer's at bit 7, and on down. FFmpeg's writer sets
 /// them at the low bits, the lowest sub-layer's at bit 0 (`vvc.c` 740–748),
 /// where its own readers read them from the high bit down
-/// (`libavcodec/cbs_h266.c` 287–295, `bsf/vvc_mp4toannexb.c` 103–109): they
-/// read other sub-layers' flags than it set and, where those count other
-/// levels than it wrote, the arrays out of place. A record of a stream that
-/// writes a sub-layer's level differs from FFmpeg's in that byte, and is
-/// the one FFmpeg reads.
+/// (`libavcodec/cbs_h266.c` 287–295, `bsf/vvc_mp4toannexb.c` 103–109): its
+/// decoder's reader reads other sub-layers' flags than it set and, where
+/// those count other levels than it wrote, the arrays out of place. A
+/// record of a stream that writes a sub-layer's level differs from FFmpeg's
+/// in that byte, and is the one its decoder reads. (Its bitstream filter
+/// reads the flags and then skips none of the levels they count — the skip
+/// is left out, `vvc_mp4toannexb.c` 110–115 — so it reads any record that
+/// writes a sub-layer's level out of place, FFmpeg's own among them.)
 ///
 /// Neither is reached by a stream whose parameter sets write no general
 /// constraint information and no sub-layer level, which is what VVenC
@@ -120,10 +181,12 @@ pub struct Vvcc<'a> {
   level: u8,
   frame_only: bool,
   multilayer: bool,
-  /// The bytes of general constraint information the record writes: one,
-  /// of zeros, or [`CONSTRAINT_BYTES`].
+  /// `num_bytes_constraint_info`: one, where no general constraint
+  /// information is written, to [`CONSTRAINT_BYTES_MOST`].
   constraint_bytes: usize,
-  constraints: [u8; CONSTRAINT_BYTES],
+  /// Its bytes, the first's top two bits — the frame-only and multilayer
+  /// flags, folded apart — left 0.
+  constraints: [u8; CONSTRAINT_BYTES_MOST],
   /// Each sub-layer's level, where the last profile, tier and level wrote
   /// one.
   sub_layer_levels: [Option<u8>; SUB_LAYERS_MOST as usize],
@@ -171,7 +234,7 @@ impl<'a> Vvcc<'a> {
       frame_only: true,
       multilayer: true,
       constraint_bytes: 0,
-      constraints: [0; CONSTRAINT_BYTES],
+      constraints: [0; CONSTRAINT_BYTES_MOST],
       sub_layer_levels: [None; SUB_LAYERS_MOST as usize],
       sub_profile_count: 0,
       sub_profiles: [0; u8::MAX as usize],
@@ -314,16 +377,15 @@ impl<'a> Vvcc<'a> {
     if profile_present {
       // general_constraints_info() (7.3.3.2): gci_present_flag, and where
       // it is 1 the 71 constraint bits, gci_num_additional_bits and that
-      // many bits more.
+      // many bits more — copied as they are, after the two flags' places.
       if bits.flag()? {
-        let mut bytes = [0_u8; CONSTRAINT_BYTES];
-        for byte in &mut bytes[..CONSTRAINT_BYTES - 1] {
-          *byte = bits.bits(8)? as u8;
-        }
-        bytes[CONSTRAINT_BYTES - 1] = bits.bits(7)? as u8;
+        let mut field = Constraints::new();
+        field.put(1, 1);
+        field.copy(bits, CONSTRAINT_BITS)?;
         let additional = bits.bits(8)?;
-        bits.skip(u64::from(additional))?;
-        constraints = Some(bytes);
+        field.put(additional, 8);
+        field.copy(bits, additional)?;
+        constraints = Some(field);
       }
       bits.align(); // gci_alignment_zero_bit
     }
@@ -348,11 +410,11 @@ impl<'a> Vvcc<'a> {
     self.profile = self.profile.max(profile);
     self.frame_only &= frame_only;
     self.multilayer &= multilayer;
-    // The last one's constraint information: a byte of zeros where it
-    // writes none.
+    // The last one's constraint information, to its last byte's end: a
+    // byte of zeros where it writes none.
     (self.constraint_bytes, self.constraints) = match constraints {
-      Some(bytes) => (CONSTRAINT_BYTES, bytes),
-      None => (1, [0; CONSTRAINT_BYTES]),
+      Some(field) => (field.at.div_ceil(8), field.bytes),
+      None => (1, [0; CONSTRAINT_BYTES_MOST]),
     };
     // The last one's sub-layer levels, of the sub-layers the record has
     // counted so far; those above them written by none.
@@ -553,10 +615,11 @@ impl<'a> Vvcc<'a> {
   /// — as of two that are one. Nothing is allocated.
   pub fn same_record(&self, other: &Self) -> bool {
     // The most a record frames: its first byte; a profile, tier and level
-    // of nine bytes of constraint information, six sub-layer levels and 255
-    // sub-profiles, 1 049 bytes; the arrays' count; and of each of six
-    // arrays its type and count.
-    let frame = |record: &Self| Frame::<1072>::of(|frame| record.put(frame));
+    // of 43 bytes of constraint information, six sub-layer levels and 255
+    // sub-profiles, 1 083 bytes; the arrays' count; and of each of six
+    // arrays its type, and its count but the operating point
+    // information's: 1 101 bytes.
+    let frame = |record: &Self| Frame::<1101>::of(|frame| record.put(frame));
     frame(self).as_bytes() == frame(other).as_bytes() && self.kept().eq(other.kept())
   }
 
@@ -580,16 +643,10 @@ impl<'a> Vvcc<'a> {
       put.u8(self.profile << 1 | self.tier);
       put.u8(self.level);
       // The frame-only and multilayer flags, then the constraint
-      // information: each byte's bits but the last's, whose low six.
-      let mut carried = u8::from(self.frame_only) << 1 | u8::from(self.multilayer);
-      for (index, &byte) in self.constraints[..self.constraint_bytes].iter().enumerate() {
-        if index + 1 == self.constraint_bytes {
-          put.u8(carried << 6 | (byte & 0x3F));
-        } else {
-          put.u8(carried << 6 | byte >> 2);
-          carried = byte & 3;
-        }
-      }
+      // information in the six bits after them and the bytes after that.
+      let flags = u8::from(self.frame_only) << 7 | u8::from(self.multilayer) << 6;
+      put.u8(flags | self.constraints[0]);
+      put.bytes(&self.constraints[1..self.constraint_bytes]);
       let lower = self.lower_sub_layers();
       if !lower.is_empty() {
         // ptl_sublayer_level_present_flag, from the highest lower

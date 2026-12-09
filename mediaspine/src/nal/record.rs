@@ -44,13 +44,18 @@
 //! | HEVC | an SPS whose VUI declares `min_spatial_segmentation_idc` 4096, past the 0 to 4095 the standard allows (E.3.1) and the record's 12 bits | takes 4096 for within the field (`MAX_SPATIAL_SEGMENTATION`, `hevc.c` 32, 979–980), writes its low 12 bits — 0, no segmentation — and keeps the PPS's `parallelismType`, which it writes only of a segmentation (983–988) | no segmentation and no parallelism type, as of any value past the field |
 //! | VVC | a VPS of one layer, or of one sub-layer, whose `vps_default_ptl_dpb_hrd_max_tid_flag` is therefore not written and inferred 1 (7.4.3.3) | takes it for 0 and reads three bits for each `vps_ptl_max_tid` (`vvc.c` 260–263, 313–316) | the standard's reading |
 //! | VVC | a profile, tier and level that writes a sub-layer's level (`ptl_sublayer_level_present_flag` 1, 7.3.3.1) | writes the record's level flags at the low bits of their byte, the lowest sub-layer's at bit 0 (`vvc.c` 740–748), where 14496-15's `VvcPTLRecord` and FFmpeg's own readers (`cbs_h266.c` 287–295, `bsf/vvc_mp4toannexb.c` 103–109) read them from the high bit down: a reader reads other sub-layers' flags than were set and, where those count other levels than were written, the arrays out of place, and finds no parameter set | 14496-15's layout |
+//! | VVC | a profile, tier and level that writes its general constraint information (`gci_present_flag` 1, 7.3.3.2) | writes nine bytes of it: the frame-only and multilayer flags, the first 64 constraint bits and the low six of the seven after them (`vvc.c` 194–202, 717–738) — no `gci_present_flag`, no 65th constraint bit, no `gci_num_additional_bits` and none of the bits it counts — where 14496-15's `VvcPTLRecord` holds `general_constraints_info()` whole: a reader of that field reads each constraint bit a place off, and the 65th and every additional bit not at all | 14496-15's layout, `num_bytes_constraint_info` bytes: eleven where no additional bit is counted, to 43 |
 //!
 //! **Written as FFmpeg writes.** How the fields are laid out, and how
 //! several parameter sets fold into one, is FFmpeg's throughout but for the
-//! last row above, so that a record is never another size than FFmpeg's.
-//! One layout of `vvcC`'s profile, tier and level, its general constraint
-//! information, is FFmpeg's own and not 14496-15's, kept so — FFmpeg's
-//! readers skip it by its count — and [`Vvcc`] names it.
+//! last two rows above: `vvcC`'s sub-layers' level flags and its general
+//! constraint information are laid out as 14496-15 lays them out, where
+//! FFmpeg's writer lays them out otherwise, on purpose, and [`Vvcc`] names
+//! both. The flags are a byte either way; the constraint information is
+//! `num_bytes_constraint_info` bytes, where FFmpeg's is nine. FFmpeg's
+//! readers and GPAC's skip it by its count and read what follows it in
+//! place. A record of a stream that writes neither — what VVenC writes by
+//! default — is FFmpeg's, byte for byte.
 //!
 //! **Refused by name.** A configuration FFmpeg's writer makes a broken
 //! record of is refused here, by the name of what breaks it: a parameter

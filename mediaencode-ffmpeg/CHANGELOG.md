@@ -41,9 +41,13 @@ crate moves only when it changes.
   `min_spatial_segmentation_idc` of 4096, the record as long as the
   conversion's; a VVC VPS of one layer or one sub-layer, the record of
   another length where the conversion reads its profile, tier and level
-  otherwise; and VVC's sub-layers' level flags, written as FFmpeg's own
+  otherwise; VVC's sub-layers' level flags, written as FFmpeg's own
   readers read them, so that a file whose parameter sets are in its
-  record alone decodes (L255). A configuration no record is made of is
+  record alone decodes (L255); and VVC's general constraint information,
+  written whole as 14496-15 lays it out, the record of another length
+  than the conversion's nine bytes of it, and read past in place by
+  FFmpeg's decoder and `vvc_mp4toannexb` (L256). A configuration no
+  record is made of is
   refused by name, at open (`MuxOpenError::ConfigurationInvalid`) and as
   a packet's new extradata (`PayloadRule::NewExtradata`) — a parameter
   set that ends before the fields its record is made of among them, which

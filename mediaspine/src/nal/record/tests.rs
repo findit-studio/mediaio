@@ -149,15 +149,20 @@ impl Syntax {
     (0..count).fold(self, |syntax, _| more(syntax))
   }
 
-  /// The RBSP: its stop bit and zeros to its byte's end.
-  fn rbsp(mut self) -> Vec<u8> {
-    self.0.push(true);
+  /// The bits so far and zeros to their byte's end, as bytes.
+  fn bytes(self) -> Vec<u8> {
     self
       .aligned()
       .0
       .chunks(8)
       .map(|byte| byte.iter().fold(0, |acc, &bit| (acc << 1) | u8::from(bit)))
       .collect()
+  }
+
+  /// The RBSP: its stop bit and zeros to its byte's end.
+  fn rbsp(mut self) -> Vec<u8> {
+    self.0.push(true);
+    self.bytes()
   }
 }
 
@@ -1443,18 +1448,78 @@ fn vvc_header(kind: u8) -> [u8; 2] {
   [0, kind << 3 | 1]
 }
 
+/// A `general_constraints_info()` that writes its constraints (H.266,
+/// 7.3.3.2: `gci_present_flag` 1).
+#[derive(Clone, Copy, Debug)]
+struct Gci {
+  /// The 71 constraint bits, the first the highest.
+  constraints: u128,
+  /// `gci_num_additional_bits`: each bit it counts 1, but every third from
+  /// the first.
+  additional: u32,
+}
+
+impl Gci {
+  /// `syntax`, then the structure's bits from its `gci_present_flag` to its
+  /// last additional bit: its alignment is the caller's.
+  fn syntax(self, syntax: Syntax) -> Syntax {
+    let syntax = syntax
+      .u(1, 1)
+      .u((self.constraints >> 64) as u64, 7)
+      .u(self.constraints as u64, 64)
+      .u(u64::from(self.additional), 8);
+    (0..self.additional).fold(syntax, |syntax, bit| syntax.u(u64::from(bit % 3 != 0), 1))
+  }
+
+  /// Its bits from its `gci_present_flag` to its last additional bit.
+  fn bits(self) -> Vec<bool> {
+    self.syntax(Syntax::default()).0
+  }
+}
+
+/// The laws' general constraint information: of no constraint, and of
+/// constraints whose first and last bits are 1 and of no additional bit,
+/// of six — `gci_num_additional_bits` past 5, the six flags of H.266's
+/// second edition — of thirteen, and of 255, the most.
+const GCIS: [Gci; 5] = [
+  Gci {
+    constraints: 0,
+    additional: 0,
+  },
+  Gci {
+    constraints: 0x6C_D3A5_0F96_E187_2B4D,
+    additional: 0,
+  },
+  Gci {
+    constraints: 0x6C_D3A5_0F96_E187_2B4D,
+    additional: 6,
+  },
+  Gci {
+    constraints: 0x6C_D3A5_0F96_E187_2B4D,
+    additional: 13,
+  },
+  Gci {
+    constraints: 0x6C_D3A5_0F96_E187_2B4D,
+    additional: 255,
+  },
+];
+
 /// `profile_tier_level(1, max_tid)` (H.266, 7.3.3.1): Main 10 at level
-/// 3.1, frame only, no general constraint information, the level of each
-/// sub-layer in `levels` — from the lowest — and `sub_profiles`.
-fn vvc_ptl(syntax: Syntax, levels: &[Option<u8>], sub_profiles: &[u32]) -> Syntax {
-  let mut syntax = syntax
-    .u(1, 7)
-    .u(0, 1)
-    .u(51, 8)
-    .u(1, 1)
-    .u(0, 1)
-    .u(0, 1)
-    .aligned();
+/// 3.1, frame only, the general constraint information `gci` where it
+/// writes one, the level of each sub-layer in `levels` — from the lowest —
+/// and `sub_profiles`.
+fn vvc_ptl(
+  syntax: Syntax,
+  gci: Option<Gci>,
+  levels: &[Option<u8>],
+  sub_profiles: &[u32],
+) -> Syntax {
+  let syntax = syntax.u(1, 7).u(0, 1).u(51, 8).u(1, 1).u(0, 1);
+  let mut syntax = match gci {
+    None => syntax.u(0, 1),
+    Some(gci) => gci.syntax(syntax),
+  }
+  .aligned();
   for level in levels.iter().rev() {
     syntax = syntax.u(u64::from(level.is_some()), 1);
   }
@@ -1474,13 +1539,22 @@ fn vvc_ptl(syntax: Syntax, levels: &[Option<u8>], sub_profiles: &[u32]) -> Synta
 /// `vps_ptl_max_tid` is written of one layer, and its profile, tier and
 /// level is of every sub-layer.
 fn vvc_vps(levels: &[Option<u8>]) -> Vec<u8> {
+  vvc_vps_of(levels, None, &[])
+}
+
+/// [`vvc_vps`], its profile, tier and level of the general constraint
+/// information `gci` where it writes one, and of `sub_profiles`.
+fn vvc_vps_of(levels: &[Option<u8>], gci: Option<Gci>, sub_profiles: &[u32]) -> Vec<u8> {
   let syntax = Syntax::default()
     .u(1, 4)
     .u(0, 6)
     .u(levels.len() as u64, 3)
     .u(0, 6)
     .aligned();
-  unit(&vvc_header(14), vvc_ptl(syntax, levels, &[]).u(0, 8))
+  unit(
+    &vvc_header(14),
+    vvc_ptl(syntax, gci, levels, sub_profiles).u(0, 8),
+  )
 }
 
 /// What a VVC SPS of the laws' writes.
@@ -1496,6 +1570,9 @@ struct VvcSps {
   subpictures: Option<u32>,
   /// Its profile, tier and level's sub-profiles, where it writes one.
   sub_profiles: &'static [u32],
+  /// Its profile, tier and level's general constraint information, where
+  /// it writes one.
+  gci: Option<Gci>,
 }
 
 impl VvcSps {
@@ -1507,6 +1584,7 @@ impl VvcSps {
     depth: 2,
     subpictures: None,
     sub_profiles: &[],
+    gci: None,
   };
 
   /// The SPS (H.266, 7.3.2.4), 4:2:0 in coding tree blocks of 128.
@@ -1519,7 +1597,7 @@ impl VvcSps {
       .u(u64::from(self.profile), 1);
     if self.profile {
       let levels = vec![None; self.sub_layers as usize];
-      syntax = vvc_ptl(syntax, &levels, self.sub_profiles);
+      syntax = vvc_ptl(syntax, self.gci, &levels, self.sub_profiles);
     }
     // No gradual decoding refresh, no reference picture resampling; the
     // picture; no conformance window.
@@ -1647,49 +1725,155 @@ fn vvcc_reads_a_one_layer_vps_as_the_standard_writes_it() {
   assert_eq!(record[11..18], [0, 0, 64, 0, 64, 0, 0]);
 }
 
-/// The arrays FFmpeg's reader finds in a `vvcC`, by their units' type:
-/// `cbs_h266_split_fragment`'s walk of the record (`libavcodec/cbs_h266.c`
-/// 274–320, FFmpeg 9.0.2), which counts the sub-layers' levels by their
-/// flags read from the high bit down. `None` where the walk runs out of
-/// bytes or does not end at the record's end.
-fn ffmpegs_reading(record: &[u8]) -> Option<Vec<u8>> {
-  let mut at = 0;
-  let byte = |at: &mut usize| {
-    let byte = *record.get(*at)?;
-    *at += 1;
-    Some(byte)
-  };
-  let first = byte(&mut at)?;
-  if first & 1 == 1 {
-    let sub_layers = (u16::from_be_bytes([byte(&mut at)?, byte(&mut at)?]) >> 4) & 7;
-    at += 1;
-    let constraint_bytes = usize::from(byte(&mut at)? & 0x3F);
-    at += 2 + constraint_bytes;
-    if sub_layers > 1 {
-      let flags = byte(&mut at)?;
-      let present = (0..sub_layers - 1)
-        .filter(|i| (flags >> (7 - (sub_layers - 2 - i))) & 1 == 1)
-        .count();
-      at += present;
+/// A reader of a `vvcC`, transcribed by [`vvcc_reading`].
+#[derive(Clone, Copy, Debug)]
+enum VvccReader {
+  /// `cbs_h266_split_fragment` (`libavcodec/cbs_h266.c` 274–320, FFmpeg
+  /// 9.0.1 and 9.0.2): its decoder's, which skips what it does not need.
+  Cbs,
+  /// `vvc_extradata_to_annexb` (`libavcodec/bsf/vvc_mp4toannexb.c` 40–191,
+  /// FFmpeg 9.0.1 and 9.0.2): its bitstream filter's, which reads the
+  /// sub-layers' level flags and skips none of the levels they count.
+  Bsf,
+  /// `gf_odf_vvc_cfg_read_bs` (GPAC `src/odf/descriptors.c` 1295–1400, at
+  /// 9477477031be).
+  Gpac,
+}
+
+/// What a reader of a `vvcC` takes each field for: the bytes it reads
+/// there, or skips.
+#[derive(Debug, PartialEq, Eq)]
+struct VvccReading {
+  /// `num_bytes_constraint_info`.
+  constraint_bytes: u8,
+  /// `general_constraint_info` as GPAC holds it: its first
+  /// `num_bytes_constraint_info - 1` bytes, then its last six bits. Empty
+  /// of FFmpeg's readers, which hold none of it.
+  constraints: Vec<u8>,
+  /// The sub-layers' level flags, of a record of more than one sub-layer.
+  flags: Option<u8>,
+  /// The levels the flags count, from the highest sub-layer's down.
+  levels: Vec<u8>,
+  sub_profiles: Vec<u32>,
+  /// The picture's width and height, and the average frame rate.
+  picture: [u16; 3],
+  /// Each array's type, and its units.
+  arrays: Vec<(u8, Vec<Vec<u8>>)>,
+}
+
+/// `reader`'s reading of the `vvcC` `record`: `None` where it runs out of
+/// bytes, refuses the record, or does not end at the record's end.
+fn vvcc_reading(record: &[u8], reader: VvccReader) -> Option<VvccReading> {
+  use VvccReader::{Bsf, Cbs, Gpac};
+  // The record's bits, from the first byte's highest.
+  let mut at = 0_usize;
+  let mut bits = |count: usize| -> Option<u64> {
+    let mut value = 0;
+    for _ in 0..count {
+      let bit = record.get(at / 8)? >> (7 - at % 8) & 1;
+      value = value << 1 | u64::from(bit);
+      at += 1;
     }
-    at += 4 * usize::from(byte(&mut at)?);
-    at += 3 * 2;
+    Some(value)
+  };
+  let mut reading = VvccReading {
+    constraint_bytes: 0,
+    constraints: Vec::new(),
+    flags: None,
+    levels: Vec::new(),
+    sub_profiles: Vec::new(),
+    picture: [0; 3],
+    arrays: Vec::new(),
+  };
+  // reserved, LengthSizeMinusOne, ptl_present_flag.
+  if bits(8)? & 1 == 1 {
+    // ols_idx, num_sublayers, constant_frame_rate, chroma_format_idc.
+    let sub_layers = bits(16)? >> 4 & 7;
+    bits(8)?; // bit_depth_minus8, reserved
+    reading.constraint_bytes = (bits(8)? & 0x3F) as u8;
+    let count = usize::from(reading.constraint_bytes);
+    bits(16)?; // general_profile_idc, general_tier_flag, general_level_idc
+    match reader {
+      // The field by its count.
+      Cbs => {
+        bits(8 * count)?;
+      }
+      // The two flags' byte, then the field's count less one bytes.
+      Bsf => {
+        bits(8 * count.max(1))?;
+      }
+      // The two flags; then the field's first count less one bytes and its
+      // last six bits; or, of a count of 0, six bits.
+      Gpac => {
+        bits(2)?;
+        for _ in 1..count {
+          reading.constraints.push(bits(8)? as u8);
+        }
+        let last = bits(6)? as u8;
+        if count > 0 {
+          reading.constraints.push(last);
+        }
+      }
+    }
+    if sub_layers > 1 {
+      let flags = bits(8)? as u8;
+      reading.flags = Some(flags);
+      if !matches!(reader, Bsf) {
+        // Of sub-layer `i` from the highest lower one down: its flag at
+        // bit `7 - (num_sublayers - 2 - i)`, and its level where that is 1.
+        let present = (0..sub_layers - 1).filter(|i| flags >> (7 - (sub_layers - 2 - i)) & 1 == 1);
+        for _ in present {
+          reading.levels.push(bits(8)? as u8);
+        }
+      }
+    }
+    for _ in 0..bits(8)? {
+      reading.sub_profiles.push(bits(32)? as u32);
+    }
+    for field in &mut reading.picture {
+      *field = bits(16)? as u16;
+    }
   }
-  let mut kinds = Vec::new();
-  for _ in 0..byte(&mut at)? {
-    let kind = byte(&mut at)? & 0x1F;
+  for _ in 0..bits(8)? {
+    // array_completeness, reserved, NAL_unit_type.
+    let kind = (bits(8)? & 0x1F) as u8;
+    if matches!(reader, Bsf) && !matches!(kind, 12..=16 | 23 | 24) {
+      return None;
+    }
+    // Of the decoding capability information and the operating point
+    // information, one unit and no count.
     let units = if matches!(kind, 12 | 13) {
       1
     } else {
-      u16::from_be_bytes([byte(&mut at)?, byte(&mut at)?])
+      bits(16)?
     };
+    let mut array = Vec::new();
     for _ in 0..units {
-      let len = u16::from_be_bytes([byte(&mut at)?, byte(&mut at)?]);
-      at += usize::from(len);
+      let len = bits(16)? as usize;
+      let refused = match reader {
+        Cbs => false,
+        Bsf => len == 0,
+        Gpac => len < 2,
+      };
+      if refused {
+        return None;
+      }
+      let mut unit = Vec::with_capacity(len);
+      for _ in 0..len {
+        unit.push(bits(8)? as u8);
+      }
+      array.push(unit);
     }
-    kinds.push(kind);
+    reading.arrays.push((kind, array));
   }
-  (at == record.len()).then_some(kinds)
+  (at == 8 * record.len()).then_some(reading)
+}
+
+/// The arrays FFmpeg's decoder's reader finds in a `vvcC`, by their units'
+/// type ([`VvccReader::Cbs`]).
+fn ffmpegs_reading(record: &[u8]) -> Option<Vec<u8>> {
+  let reading = vvcc_reading(record, VvccReader::Cbs)?;
+  Some(reading.arrays.iter().map(|&(kind, _)| kind).collect())
 }
 
 /// **Written as 14496-15 writes it, and as FFmpeg reads it.** The lower
@@ -1769,6 +1953,188 @@ fn vvcc_holds_the_most_sub_profiles_as_ffmpeg_folds_them() {
     // Two sub-profiles: the second SPS's, then a zero.
     assert_eq!(made[8..17], [2, 0x33, 0x33, 0x33, 0x33, 0, 0, 0, 0]);
   }
+}
+
+/// **Written as 14496-15 lays it out** (`VvcPTLRecord`: after the
+/// frame-only and multilayer flags, `general_constraint_info` of
+/// `8 * num_bytes_constraint_info - 2` bits): the general constraint
+/// information of a profile, tier and level that writes it is
+/// `general_constraints_info()` as the stream writes it (H.266, 7.3.3.2) —
+/// its `gci_present_flag`, the 71 constraint bits,
+/// `gci_num_additional_bits` and the bits it counts — then zeros to the
+/// byte; and the fields past it, to the arrays, are those of the record of
+/// the same stream with no general constraint information, moved. Of
+/// several profiles, tiers and
+/// levels, the last one's, and a byte of the two flags where the last
+/// writes none (`vvcc_update_ptl`, `vvc.c` 133–141).
+///
+/// PLANT: FFmpeg's nine bytes (`vvc.c` 194–202, 717–738); the count a byte
+/// short; the additional bits dropped.
+#[test]
+fn vvcc_writes_the_general_constraint_information_as_14496_15_lays_it_out() {
+  let sps = VvcSps::PLAIN.unit();
+  let levels = [Some(35), None, Some(19)];
+  let sub_profiles = [0x1234_5678, 0x9ABC_DEF0];
+  let record_of = |gci| {
+    let vps = vvc_vps_of(&levels, gci, &sub_profiles);
+    vvcc_of(&[&vps, &sps, VVC_PPS]).expect("a record")
+  };
+  let without = record_of(None);
+  // A byte of constraint information; Main 10, level 3.1; the flags' byte,
+  // frame only. Then the sub-layers' level flags, two levels, the
+  // sub-profiles' count and two, the picture and the frame rate: 18 bytes
+  // to the arrays.
+  assert_eq!(without[4..8], [1, 2, 51, 0x80]);
+  let fields = &without[8..8 + 18];
+  assert_eq!(fields[..4], [0b1010_0000, 19, 35, 2]);
+  for (gci, count) in GCIS.into_iter().zip([11, 11, 11, 12, 43]) {
+    let what = format!("{gci:?}");
+    let record = record_of(Some(gci));
+    assert_eq!(record[4], count as u8, "{what}: num_bytes_constraint_info");
+    assert_eq!(
+      record[5..7],
+      [2, 51],
+      "{what}: the profile and tier, the level"
+    );
+    // Frame only, not multilayer; then the structure's bits.
+    let field = gci.syntax(Syntax::default().u(1, 1).u(0, 1)).bytes();
+    assert_eq!(record[7..7 + count], field, "{what}: the field");
+    let past = 7 + count;
+    assert_eq!(
+      record[past..past + 18],
+      *fields,
+      "{what}: the fields past it"
+    );
+  }
+
+  // The last profile, tier and level's: a VPS's of none and an SPS's of
+  // one, in either order.
+  let gci = GCIS[3];
+  let field = gci.syntax(Syntax::default().u(1, 1).u(0, 1)).bytes();
+  let vps = vvc_vps(&[]);
+  let sps = VvcSps {
+    profile: true,
+    gci: Some(gci),
+    ..VvcSps::PLAIN
+  }
+  .unit();
+  let record = vvcc_of(&[&vps, &sps, VVC_PPS]).expect("a record");
+  assert_eq!(record[4..7], [12, 2, 51]);
+  assert_eq!(record[7..19], field);
+  let record = vvcc_of(&[&sps, &vps, VVC_PPS]).expect("a record");
+  assert_eq!(record[4..8], [1, 2, 51, 0x80]);
+}
+
+/// **Read past in place, by FFmpeg's readers and GPAC's**, each of which
+/// reads `num_bytes_constraint_info` and skips or holds the field by it
+/// ([`VvccReader`]). Of each general constraint information of the laws —
+/// under one sub-layer, under sub-layers of no level, and under levels
+/// written; beside sub-profiles and not — FFmpeg's decoder's reader and
+/// GPAC's read the sub-layers' level flags, the levels, the sub-profiles,
+/// the picture and the arrays the stream writes, and GPAC holds the
+/// constraint information's bits the stream writes. FFmpeg's bitstream
+/// filter reads them so where no level is written; where one is, it reads
+/// the levels for what follows them (it skips none, `vvc_mp4toannexb.c`
+/// 110–115), and reads the record of the same stream of no general
+/// constraint information as it reads this one: the layout moves nothing
+/// it reads.
+///
+/// PLANT: FFmpeg's nine bytes; the count a byte short.
+#[test]
+fn vvcc_general_constraint_information_is_read_past_in_place() {
+  use VvccReader::{Bsf, Cbs, Gpac};
+  let sps = VvcSps::PLAIN.unit();
+  let level_sets: [&[Option<u8>]; 3] = [&[], &[None, None], &[Some(35), None, Some(19)]];
+  // A reading but its count, which the field's layout sets.
+  let past = |reading: Option<VvccReading>| {
+    reading.map(|reading| VvccReading {
+      constraint_bytes: 0,
+      ..reading
+    })
+  };
+  for gci in GCIS {
+    // GPAC's holding of the stream's bits: of the field's 8n − 2 bits past
+    // the two flags, the first 8(n − 1) as bytes, then the last six.
+    let mut bits = gci.bits();
+    let count = (2 + bits.len()).div_ceil(8);
+    bits.resize(8 * count - 2, false);
+    bits.splice(8 * (count - 1)..8 * (count - 1), [false; 2]);
+    let held = Syntax(bits).bytes();
+    for levels in level_sets {
+      for sub_profiles in [&[][..], &[0x1234_5678, 0x9ABC_DEF0]] {
+        let what = format!("{gci:?}, levels {levels:?}, sub-profiles {sub_profiles:x?}");
+        let vps = vvc_vps_of(levels, Some(gci), sub_profiles);
+        let record = vvcc_of(&[&vps, &sps, VVC_PPS]).expect("a record");
+        let lower = levels.len();
+        let expected = |reader| VvccReading {
+          constraint_bytes: count as u8,
+          constraints: match reader {
+            Gpac => held.clone(),
+            Cbs | Bsf => Vec::new(),
+          },
+          flags: (lower > 0).then(|| {
+            (0..lower)
+              .filter(|&i| levels[i].is_some())
+              .fold(0, |flags, i| flags | 0x80 >> (lower - 1 - i))
+          }),
+          levels: levels.iter().rev().flatten().copied().collect(),
+          sub_profiles: sub_profiles.to_vec(),
+          picture: [64, 64, 0],
+          arrays: vec![
+            (14, vec![vps.clone()]),
+            (15, vec![sps.clone()]),
+            (16, vec![VVC_PPS.to_vec()]),
+          ],
+        };
+        for reader in [Cbs, Gpac] {
+          assert_eq!(
+            vvcc_reading(&record, reader),
+            Some(expected(reader)),
+            "{what}: {reader:?}"
+          );
+        }
+        let reading = vvcc_reading(&record, Bsf);
+        if levels.iter().all(Option::is_none) {
+          assert_eq!(reading, Some(expected(Bsf)), "{what}: Bsf");
+        } else {
+          assert_ne!(reading, Some(expected(Bsf)), "{what}: Bsf");
+          let vps = vvc_vps_of(levels, None, sub_profiles);
+          let without = vvcc_of(&[&vps, &sps, VVC_PPS]).expect("a record");
+          assert_eq!(
+            past(reading),
+            past(vvcc_reading(&without, Bsf)),
+            "{what}: Bsf, of the stream of none"
+          );
+        }
+      }
+    }
+  }
+}
+
+/// **The largest frame of a `vvcC`** — general constraint information of
+/// 255 additional bits, 43 bytes of it; six sub-layers' levels; 255
+/// sub-profiles; an array of each of the six kinds — is 1 101 bytes, and
+/// `same_record` frames it whole.
+///
+/// PLANT: `same_record`'s frame a byte short: it panics.
+#[test]
+fn vvcc_frames_its_largest_record_whole() {
+  let sub_profiles: Vec<u32> = (0..255).collect();
+  let vps = vvc_vps_of(&[Some(16); 6], Some(GCIS[4]), &sub_profiles);
+  let other = |kind| unit(&vvc_header(kind), Syntax::default().u(0x55, 8));
+  let units = [
+    other(12),
+    vps,
+    VvcSps::PLAIN.unit(),
+    VVC_PPS.to_vec(),
+    other(23),
+    other(24),
+  ];
+  let config = annex_b(&units.iter().map(Vec::as_slice).collect::<Vec<_>>());
+  let record = Vvcc::of(&config, true).expect("a record");
+  let held: usize = units.iter().map(|unit| 2 + unit.len()).sum();
+  assert_eq!(record.len() - held, 1101, "the frame");
+  assert!(record.same_record(&Vvcc::of(&config, true).expect("a record")));
 }
 
 #[test]
