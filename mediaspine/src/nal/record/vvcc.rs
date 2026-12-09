@@ -80,18 +80,28 @@ fn array(unit: &[u8]) -> Option<usize> {
 ///
 /// # FFmpeg's layout, where it is not 14496-15's
 ///
-/// Two fields of the profile, tier and level are written as FFmpeg writes
-/// them, so that the record is the one FFmpeg makes, where 14496-15 writes
-/// them otherwise:
+/// **The general constraint information** of a parameter set that writes
+/// it (`gci_present_flag` 1) is written as FFmpeg writes it, so that the
+/// record is the one FFmpeg makes: in nine bytes — the frame-only and
+/// multilayer flags, the first 64 constraint bits, and the low six of the
+/// seven after them — without the `gci_present_flag` 14496-15's field opens
+/// on (`vvc.c` 194–202, 717–738). FFmpeg's readers skip the field by its
+/// count of bytes (`libavcodec/cbs_h266.c` 284–285,
+/// `bsf/vvc_mp4toannexb.c` 90–97), so either layout reads back.
 ///
-/// - **the general constraint information** of a parameter set that writes
-///   it (`gci_present_flag` 1) is written in nine bytes — the frame-only
-///   and multilayer flags, the first 64 constraint bits, and the low six of
-///   the seven after them — without the `gci_present_flag` 14496-15's field
-///   opens on (`vvc.c` 194–202, 717–738);
-/// - **the sub-layers' level flags** are written at the low bits of their
-///   byte, the lowest sub-layer's at bit 0, where 14496-15 writes them from
-///   the high bit down (`vvc.c` 740–748).
+/// # 14496-15's layout, where it is not FFmpeg's
+///
+/// **The sub-layers' level flags** are written as 14496-15 writes them
+/// (`VvcPTLRecord`: `ptl_sublayer_level_present_flag[i]` for `i` from
+/// `num_sublayers - 2` down to 0, then `ptl_reserved_zero_bit`s): the
+/// highest lower sub-layer's at bit 7, and on down. FFmpeg's writer sets
+/// them at the low bits, the lowest sub-layer's at bit 0 (`vvc.c` 740–748),
+/// where its own readers read them from the high bit down
+/// (`libavcodec/cbs_h266.c` 287–295, `bsf/vvc_mp4toannexb.c` 103–109): they
+/// read other sub-layers' flags than it set and, where those count other
+/// levels than it wrote, the arrays out of place. A record of a stream that
+/// writes a sub-layer's level differs from FFmpeg's in that byte, and is
+/// the one FFmpeg reads.
 ///
 /// Neither is reached by a stream whose parameter sets write no general
 /// constraint information and no sub-layer level, which is what VVenC
@@ -582,10 +592,17 @@ impl<'a> Vvcc<'a> {
       }
       let lower = self.lower_sub_layers();
       if !lower.is_empty() {
-        // ptl_sublayer_level_present_flag: the lowest sub-layer's at bit 0.
-        put.u8(lower.iter().enumerate().fold(0, |flags, (index, level)| {
-          flags | u8::from(level.is_some()) << index
-        }));
+        // ptl_sublayer_level_present_flag, from the highest lower
+        // sub-layer's at bit 7 down; then ptl_reserved_zero_bit.
+        put.u8(
+          lower
+            .iter()
+            .rev()
+            .enumerate()
+            .fold(0, |flags, (down, level)| {
+              flags | u8::from(level.is_some()) << (7 - down)
+            }),
+        );
       }
       for &level in lower.iter().rev().flatten() {
         put.u8(level); // sublayer_level_idc, from the highest written down

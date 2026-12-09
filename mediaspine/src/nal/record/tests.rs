@@ -1,10 +1,10 @@
 //! The laws of the configuration records: each record against the one
 //! FFmpeg's own muxer wrote of a real encoder's parameter sets, the two
 //! passes against each other, a record's sameness against its bytes, every
-//! refusal by its name, and the three places the parameter sets are read by
-//! the standard where FFmpeg's writer reads them otherwise.
+//! refusal by its name, and the places the record holds the standard where
+//! FFmpeg's writer does not.
 
-use std::{vec, vec::Vec};
+use std::{format, vec, vec::Vec};
 
 use super::{super::annexb, *};
 
@@ -1075,6 +1075,11 @@ fn hvcc_takes_the_standards_most_long_term_pictures() {
 /// The parallelism type is the last PPS's — tiles 2, wavefronts 3, both 0,
 /// neither 1 — and 0, with no segmentation, where no SPS declares one
 /// within the record's twelve bits; the segmentation is the least declared.
+/// **Read by the standard** at 4096, the first value past the field and
+/// past the 4095 the standard allows (H.265, E.3.1): FFmpeg's writer takes
+/// it for within the field (`MAX_SPATIAL_SEGMENTATION`, `hevc.c` 32),
+/// writes its low twelve bits, 0, and keeps the parallelism type it writes
+/// only of a segmentation (983–988); the record writes neither.
 #[test]
 fn hvcc_folds_the_segmentation_and_the_parallelism() {
   let record = |segmentations: &[Option<u32>], pps: &[(bool, bool)]| {
@@ -1567,11 +1572,93 @@ fn vvcc_reads_a_one_layer_vps_as_the_standard_writes_it() {
   // tier, the level, the flags.
   assert_eq!(record[..7], [0xFF, 0x00, 0x45, 2 << 5 | 0x1F, 1, 2, 51]);
   assert_eq!(record[7], 0x80);
-  // The lower sub-layers' level flags, the lowest at bit 0, and the levels
-  // from the highest written down.
-  assert_eq!(record[8..11], [0b101, 19, 35]);
+  // The lower sub-layers' level flags, the highest's at bit 7 and on down,
+  // and the levels from the highest written down.
+  assert_eq!(record[8..11], [0b1010_0000, 19, 35]);
   // No sub-profile; the picture; no frame rate.
   assert_eq!(record[11..18], [0, 0, 64, 0, 64, 0, 0]);
+}
+
+/// The arrays FFmpeg's reader finds in a `vvcC`, by their units' type:
+/// `cbs_h266_split_fragment`'s walk of the record (`libavcodec/cbs_h266.c`
+/// 274–320, FFmpeg 9.0.2), which counts the sub-layers' levels by their
+/// flags read from the high bit down. `None` where the walk runs out of
+/// bytes or does not end at the record's end.
+fn ffmpegs_reading(record: &[u8]) -> Option<Vec<u8>> {
+  let mut at = 0;
+  let byte = |at: &mut usize| {
+    let byte = *record.get(*at)?;
+    *at += 1;
+    Some(byte)
+  };
+  let first = byte(&mut at)?;
+  if first & 1 == 1 {
+    let sub_layers = (u16::from_be_bytes([byte(&mut at)?, byte(&mut at)?]) >> 4) & 7;
+    at += 1;
+    let constraint_bytes = usize::from(byte(&mut at)? & 0x3F);
+    at += 2 + constraint_bytes;
+    if sub_layers > 1 {
+      let flags = byte(&mut at)?;
+      let present = (0..sub_layers - 1)
+        .filter(|i| (flags >> (7 - (sub_layers - 2 - i))) & 1 == 1)
+        .count();
+      at += present;
+    }
+    at += 4 * usize::from(byte(&mut at)?);
+    at += 3 * 2;
+  }
+  let mut kinds = Vec::new();
+  for _ in 0..byte(&mut at)? {
+    let kind = byte(&mut at)? & 0x1F;
+    let units = if matches!(kind, 12 | 13) {
+      1
+    } else {
+      u16::from_be_bytes([byte(&mut at)?, byte(&mut at)?])
+    };
+    for _ in 0..units {
+      let len = u16::from_be_bytes([byte(&mut at)?, byte(&mut at)?]);
+      at += usize::from(len);
+    }
+    kinds.push(kind);
+  }
+  (at == record.len()).then_some(kinds)
+}
+
+/// **Written as 14496-15 writes it, and as FFmpeg reads it.** The lower
+/// sub-layers' level flags of `VvcPTLRecord` are written from the highest
+/// sub-layer's, at bit 7, down, then `ptl_reserved_zero_bit`s — as GPAC
+/// writes them, and as FFmpeg's readers read them (`cbs_h266.c` 287–295,
+/// `bsf/vvc_mp4toannexb.c` 103–109). FFmpeg's writer sets them at the low
+/// bits (`vvc.c` 740–748), and its own reader then counts other levels than
+/// it wrote and loses the parameter sets. Of every count of sub-layers and
+/// every set of levels written, FFmpeg's reading of the record finds its
+/// VPS, its SPS and its PPS, and nothing after them.
+#[test]
+fn vvcc_writes_the_sub_layers_level_flags_as_ffmpegs_readers_read_them() {
+  let sps = VvcSps::PLAIN.unit();
+  // One lower sub-layer to six, the most a parameter set declares less one.
+  for lower in 1..=6 {
+    for present in 0..1_u32 << lower {
+      // Sub-layer `i`'s level, of those below the highest, where `present`
+      // sets bit `i`.
+      let levels: Vec<Option<u8>> = (0..lower)
+        .map(|i| (present >> i & 1 == 1).then_some(16 + i as u8))
+        .collect();
+      let record = vvcc_of(&[&vvc_vps(&levels), &sps, VVC_PPS]).expect("a record");
+      let what = format!("{} sub-layers, levels {levels:?}", lower + 1);
+      assert_eq!(
+        ffmpegs_reading(&record),
+        Some(vec![14, 15, 16]),
+        "{what}: FFmpeg's reader finds the parameter sets"
+      );
+      let expected_flags = (0..lower)
+        .filter(|&i| levels[i].is_some())
+        .fold(0_u8, |flags, i| flags | 0x80 >> (lower - 1 - i));
+      assert_eq!(record[8], expected_flags, "{what}: the flags");
+      let written: Vec<u8> = levels.iter().rev().flatten().copied().collect();
+      assert_eq!(record[9..9 + written.len()], written, "{what}: the levels");
+    }
+  }
 }
 
 #[test]

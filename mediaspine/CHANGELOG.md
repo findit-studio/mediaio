@@ -52,14 +52,21 @@ Its versions are its own: they do not move with the rest of the family's.
   record is, byte for byte, the one libavformat's writer makes of the
   same configuration (FFmpeg 9.0.2), held to it on x264's, x265's,
   VideoToolbox's and VVenC's output. Where that writer reads a field
-  otherwise than the standard writes it, the record holds the standard's
-  reading — three cases, tabled in the module: HEVC's HRD parameters of a
-  fixed picture rate, an HEVC SPS of 32 long-term reference pictures, and
-  a VVC VPS of one layer or one sub-layer. A configuration no sound record
-  is made of is refused by name (`RecordError`: `NotAnnexB`, `Missing`,
-  `Truncated`, `Invalid`, `UnitTooLong`, `TooMany`, `Unrepresentable`,
-  `UpperLayer`), where FFmpeg reads zeros past a parameter set's end or
-  cuts a unit's length to 16 bits.
+  otherwise than the standard writes it, or writes one where neither the
+  standard nor FFmpeg's own readers read it, the record holds the
+  standard — five cases, tabled in the module, and there the record is
+  not FFmpeg's byte for byte: HEVC's HRD parameters of a fixed picture
+  rate, an HEVC SPS of 32 long-term reference pictures, an HEVC
+  `min_spatial_segmentation_idc` of 4096, a VVC VPS of one layer or one
+  sub-layer, and VVC's sub-layer level flags, written from the high bit
+  down as 14496-15's `VvcPTLRecord` writes them and FFmpeg's readers read
+  them, where FFmpeg's writer sets them at the low bits — so that, but
+  where the flags' count comes out the same, FFmpeg's decoder reads its
+  record's arrays out of place and finds no parameter set. A configuration
+  no sound record is made of is refused by name (`RecordError`:
+  `NotAnnexB`, `Missing`, `Truncated`, `Invalid`, `UnitTooLong`,
+  `TooMany`, `Unrepresentable`, `UpperLayer`), where FFmpeg reads zeros
+  past a parameter set's end or cuts a unit's length to 16 bits.
 - **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
   as libavformat's splitter does (`nal_parse_units`), and
   `length_prefixed_len` and `write_length_prefixed` rewrite them behind

@@ -26556,3 +26556,165 @@ fn l254_in_a_process_of_its_own() {
   muxer.finish().expect("finished");
   assert_eq!(differing(&own, &converted), None, "byte for byte");
 }
+
+/// `escaped`'s bytes, each emulation prevention byte — a 3 after two zeros
+/// — dropped: a NAL unit's RBSP of its payload ([`escaped`]'s inverse).
+#[cfg(feature = "test-support")]
+fn unescaped(escaped: &[u8]) -> Vec<u8> {
+  let mut rbsp = Vec::with_capacity(escaped.len());
+  let mut zeros = 0;
+  for &byte in escaped {
+    if zeros >= 2 && byte == 3 {
+      zeros = 0;
+      continue;
+    }
+    rbsp.push(byte);
+    zeros = if byte == 0 { zeros + 1 } else { 0 };
+  }
+  rbsp
+}
+
+#[cfg(feature = "test-support")]
+impl Encoded {
+  /// VVenC's stream ([`VVENC_STREAM`]), its SPS stating a level of each of
+  /// the lower sub-layers `levelled`, on the corpus's H.264 track's row:
+  /// its SPS and PPS stated and in no packet, and its four pictures a
+  /// packet each.
+  ///
+  /// VVenC's SPS is of six sub-layers, and its profile, tier and level of
+  /// no general constraint information and no sub-layer's level (H.266
+  /// 7.3.3.1), so its RBSP's sixth byte is the five sub-layers' level flags
+  /// and the reserved bits after them, all 0. The flag of sub-layer `i` is
+  /// set — at bit `3 + i`, the highest sub-layer's first — and a byte of
+  /// level 16, Level 1 (A.4.1), put after the flags of each set; the SPS
+  /// goes on in whole bytes after them.
+  fn vvenc_of_sub_layer_levels(corpus: &Corpus, name: &'static str, levelled: &[usize]) -> Self {
+    use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+    let stream = unhex(VVENC_STREAM);
+    let units: Vec<&[u8]> = mediaencode::mediaspine::nal::annexb::units(&stream).collect();
+    assert_eq!(
+      units.iter().map(|unit| unit[1] >> 3).collect::<Vec<_>>(),
+      [15, 16, 7, 2, 2, 2],
+      "the premise: an SPS, a PPS, an IDR picture and three after it"
+    );
+    let (header, payload) = units[0].split_at(2);
+    let mut rbsp = unescaped(payload);
+    assert_eq!(
+      escaped(header, &rbsp),
+      units[0],
+      "the premise: the SPS's RBSP, escaped again, the SPS"
+    );
+    assert_eq!(
+      (rbsp[1] >> 5, rbsp[4] & 0x20, rbsp[5]),
+      (5, 0, 0),
+      "the premise: six sub-layers, no general constraint information, no sub-layer's level"
+    );
+    assert!(
+      levelled.iter().all(|&i| i < 5),
+      "the premise: lower sub-layers"
+    );
+    rbsp[5] = levelled.iter().fold(0, |flags, &i| flags | 1 << (3 + i));
+    rbsp.splice(6..6, levelled.iter().map(|_| 16));
+    let sps = escaped(header, &rbsp);
+    let stated = start_coded(&[&sps, units[1]]);
+    let (row, frames, ..) = h264_fixture(corpus);
+    let packets = units[2..]
+      .iter()
+      .enumerate()
+      .map(|(index, unit)| {
+        let flags = if index == 0 {
+          PacketFlags::KEY
+        } else {
+          PacketFlags::empty()
+        };
+        let at = index as i64 * 40;
+        video_at(
+          &video_holding(&frames[0], &start_coded(&[unit])).with_flags(flags),
+          Some(at),
+          at,
+        )
+      })
+      .collect();
+    Self {
+      name,
+      codec: VVC,
+      row: Box::new(move |tag| restated(&row, VVC, &stated, tag, None)),
+      packets,
+    }
+  }
+}
+
+/// **L255 — a VVC stream's sub-layers' levels, its parameter sets in the
+/// record alone, are read by FFmpeg's decoder** (findit-studio/mediaio#94).
+/// VVenC's stream, its SPS stating the levels of some of its lower
+/// sub-layers — the lowest, two apart, all five — and its packets its
+/// pictures alone, into every container that holds VVC as a record and
+/// length prefixes, by this muxer's own record. 14496-15's `VvcPTLRecord`
+/// writes the sub-layers' level flags from the highest lower sub-layer's
+/// at the byte's top bit down, and FFmpeg's readers read them so — its
+/// decoder's (`cbs_h266.c` 287–295) and its bitstream filter's
+/// (`vvc_mp4toannexb.c` 103–109) — where FFmpeg's writer sets them at the
+/// byte's low bits, the lowest sub-layer's at bit 0 (`vvc.c` 740–748).
+/// Then, of each:
+///
+/// - the premise: the track's records the muxer's own;
+/// - the configuration FFmpeg's demuxer reads back is the record the pure
+///   layer makes of the stated one, byte for byte;
+/// - FFmpeg's decoder, where this libavcodec holds one, opens of that
+///   record and makes a picture of each packet: it found the parameter
+///   sets in the record, where alone they are.
+///
+/// PLANT: the flags written at the byte's low bits, as `vvc.c` writes them:
+/// the decoder reads other levels than were written, then the arrays out
+/// of place, and does not open (`vvc_decode_init`, `dec.c` 1280–1283).
+#[cfg(feature = "test-support")]
+#[test]
+fn l255_a_vvc_streams_sub_layer_levels_in_the_record_alone_are_read_by_ffmpegs_decoder() {
+  let Some(corpus) = Corpus::new() else { return };
+  let decodable = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::from(
+    ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC,
+  ))
+  .is_some();
+  for (name, levelled) in [
+    ("vvenc-level-0", &[0][..]),
+    ("vvenc-levels-1-3", &[1, 3]),
+    ("vvenc-levels-all", &[0, 1, 2, 3, 4]),
+  ] {
+    let stream = Encoded::vvenc_of_sub_layer_levels(&corpus, name, levelled);
+    for (road, container, tag, complete) in roads(stream.codec) {
+      let what = format!("{name}, {road}");
+      let own = output(&corpus, &format!("l255-{name}.{road}"));
+      let mut muxer = muxer_into(&own, container, vec![(stream.row)(tag)]);
+      assert_eq!(
+        muxer.records_made(),
+        [Some(true)],
+        "{what}: the premise: the track's records the muxer's own"
+      );
+      for packet in &stream.packets {
+        wrote(muxer.write_video(packet.clone()), &what);
+      }
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      let stated = stream_extradata_of(&(stream.row)(tag));
+      assert_eq!(
+        table_of(&own, TrackKind::Video)
+          .remove(0)
+          .side_data()
+          .extradata(),
+        pure_record(stream.codec, &stated, complete),
+        "{what}: the record read back, the pure layer's of the stated configuration"
+      );
+      if decodable {
+        assert_eq!(
+          decoded_pictures(&own),
+          Some(stream.packets.len()),
+          "{what}: FFmpeg's decoder opens of the record, and makes a picture of each packet"
+        );
+      }
+    }
+  }
+  if !decodable {
+    eprintln!("skip: no VVC decoder in this libavcodec, the files not decoded");
+  }
+}
