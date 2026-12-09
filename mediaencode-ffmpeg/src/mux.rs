@@ -640,7 +640,7 @@
 //! | A1 | the MOV family's `pssh` boxes (`mov_write_pssh_tag`, `movenc.c` 5175–5210; 5449–5451) | the encryption initialization parsed again at the `moov`, its allocation's failure answered as none, 0 returned and discarded besides: the file written without its DRM initialization | omission: no entry, no box (5184–5206) | out of reach: the parse's allocations, each within the side data's own bytes — its key ids' array a pointer a key id, of CENC's 16-byte ids at most an eighth of the ticket's budget (`encryption_info.c` 176–211, 231–290; `mov.c` 8082–8083); a key id of no bytes leaves that array null, the parse copying each key id through it and the free reading it again (190, 280, 216–229): refused at open by name before any of it is parsed ([`MuxOpenError::KeyIdWithoutBytes`]; R22, the coordinator's ruling: a bad declaration, refused) — L194 | detected at `finish` by the write audit (#95): the `moov`'s `pssh` boxes, their count and bytes against each stream's initializations as libavutil parses them, all or none ([`WrittenPart::ProtectionHeaders`]; [`pssh_written`]) — L225; lifted by R21, the owner's ruling on letter 1, Q2 (refused at open since R19), its boxes counted in the `moov`'s bound ([`pssh_bytes`]) — L165, L153, L158 |
 //! | A2 | the MOV family's `stts` (`mov_write_stts_tag`, 3241–3288; discarded at 3411) | its 8 bytes a sample, their allocation's failure returned and discarded: the track written without its time-to-sample table — every track but constant-size audio's, whose one entry's allocation the same | omission: returned before any write (3249–3251, 3257–3259) | out of reach: the table's entries, at most [`MOV_SAMPLES_MAX`] — 29 826 048 × 8 = 238 608 384 bytes, 33 553 408 × 8 = 268 427 264 of 64-byte entries — and `ctts`'s one more (3208) | detected at `finish` by the write audit (#95): every `stbl` written holds its `stts`, its runs folded against the muxer's ([`WrittenPart::TimeToSample`]) — L217 |
 //! | A3 | AAC's and Opus's roll groups (`mov_preroll_write_stbl_atoms`, 3305–3400; 3436) | `sgpd` and `sbgp` left out | omission: returned before any write (3326–3328) | out of reach: 12 bytes an entry, 357 912 576 at the table's bound, 402 640 896 of 64-byte entries | detected at `finish` by the write audit (#95): each `stbl`'s `sgpd` and `sbgp`, against AAC's one group or Opus's distances as movenc counts them ([`WrittenPart::RollGroups`]) — L233 |
-//! | A4 | the MOV family's configuration records, FLV's beside them (A22) | the helpers' allocations — `hvcC`'s every configuration parsed again, `lhvC`'s arrays as `hvcC`'s, its failure answered by a seek back over its open box (1665–1671; F6), `av1C`'s OBU buffer, `avcC`'s, `vvcC`'s, `evcC`'s and `lvcC`'s of an Annex B configuration, `dvc1`'s unescaped copy — their failures returned to `mov_write_*_tag`, which answers its box's size whatever (1573–1738), and `mov_write_video_tag` discards that besides (2880–2930): the box written empty or cut, the track undecodable; Matroska returns them, its fault at the header — `avcC`'s growth there named a malformed configuration — but for `av1C`'s OBU buffer's growth, its record written cut | omission: each helper returns before it writes, or writes what it parsed; after an Annex B buffer's failed close, `avcC`'s, `hvcC`'s and `vvcC`'s walks sum a null pointer and `-64` (`avc.c` 53–54; `hevc.c` 1377–1378; `vvc.c` 904–905) — arithmetic ISO C leaves undefined, no access: each loop's guard reads `-64` | reachable past a budget the caller raises (`CodecTicket::mirror_with`), a configuration of up to `INT_MAX` less its padding, each bounded exactly at open (r2): the Annex B rewrite, its dynamic buffer's `INT_MAX` with its padding (S7); `dvc1`'s units' bits and its sequence header's reader (S9); LCEVC's split — its RBSP buffer, its list of `INT_MAX` over an `H2645NAL`'s 88 bytes, its units' emulation prevention positions (`h2645_parse.c` 480–606; S10); `hvcC`'s read whole within `init_get_bits8`'s 268 435 391 bytes, mirrored ([`records`]); out of reach whatever the budget: `av1C`'s OBUs, `evcC`'s arrays and `dvc1`'s unescaped copy, each within the configuration's own `int` and the allocation it was copied in | Q6's ruling (R21), which the write audit cannot lift — it catches the outcome at `finish`, not the arithmetic: after an Annex B buffer's failed close, the walks' arithmetic on the null pointer and `-64` is undefined in ISO C; no memory is read or written, each loop's guard reading `-64`; the record written empty, success answered — the MOV family's part detected at `finish` by the write audit (#95): each sample description's record, present and as long as its writer makes it of the description's configuration, `vvcC` and `evcC` longer than their header, AVIF's item's `av1C` of no sequence header among them ([`WrittenPart::Configuration`]) — L221, L222, L223; `lhvC`'s rewind past its flushed header unfollowed (F6); Matroska's and WebM's cut `av1C` detected too: the AV1 track's CodecPrivate, read as the trailer writes Tracks again, as long as its writer makes it ([`WrittenPart::Configuration`]) — L237. **The Annex B road of `avcC`, `hvcC` and `vvcC` is retired** (findit-studio/mediaio#94; [`OwnRecords`]): the record is this muxer's, made at open and of a packet's new configuration at its write, so their writers are handed a record — `avcC`'s and `vvcC`'s written as it is, nothing allocated (`avc.c` 43–48; `vvc.c` 889–892), `hvcC`'s parsed again, a parameter set's copy and its array's entry each allocated (`hevc.c` 1303–1365, 840–860, 877–899), a failure answered as before, the record written empty and named at `finish`; no dynamic buffer opened and none of the walks' arithmetic reached — L249, L250, L221. Left on the road, as they were: the configurations no record is made of ([`OwnRecords::of`]; L251), and `lhvC`, `lvcC`, `av1C`, `evcC` and `dvc1` |
+//! | A4 | the MOV family's configuration records, FLV's beside them (A22) | the helpers' allocations — `hvcC`'s every configuration parsed again, `lhvC`'s arrays as `hvcC`'s, its failure answered by a seek back over its open box (1665–1671; F6), `av1C`'s OBU buffer, `avcC`'s, `vvcC`'s, `evcC`'s and `lvcC`'s of an Annex B configuration, `dvc1`'s unescaped copy — their failures returned to `mov_write_*_tag`, which answers its box's size whatever (1573–1738), and `mov_write_video_tag` discards that besides (2880–2930): the box written empty or cut, the track undecodable; Matroska returns them, its fault at the header — `avcC`'s growth there named a malformed configuration — but for `av1C`'s OBU buffer's growth, its record written cut | omission: each helper returns before it writes, or writes what it parsed; after an Annex B buffer's failed close, `avcC`'s, `hvcC`'s and `vvcC`'s walks sum a null pointer and `-64` (`avc.c` 53–54; `hevc.c` 1377–1378; `vvc.c` 904–905) — arithmetic ISO C leaves undefined, no access: each loop's guard reads `-64` | reachable past a budget the caller raises (`CodecTicket::mirror_with`), a configuration of up to `INT_MAX` less its padding, each bounded exactly at open (r2): the Annex B rewrite, its dynamic buffer's `INT_MAX` with its padding (S7); `dvc1`'s units' bits and its sequence header's reader (S9); LCEVC's split — its RBSP buffer, its list of `INT_MAX` over an `H2645NAL`'s 88 bytes, its units' emulation prevention positions (`h2645_parse.c` 480–606; S10); `hvcC`'s read whole within `init_get_bits8`'s 268 435 391 bytes, mirrored ([`records`]); out of reach whatever the budget: `av1C`'s OBUs, `evcC`'s arrays and `dvc1`'s unescaped copy, each within the configuration's own `int` and the allocation it was copied in | Q6's ruling (R21), which the write audit cannot lift — it catches the outcome at `finish`, not the arithmetic: after an Annex B buffer's failed close, the walks' arithmetic on the null pointer and `-64` is undefined in ISO C; no memory is read or written, each loop's guard reading `-64`; the record written empty, success answered — the MOV family's part detected at `finish` by the write audit (#95): each sample description's record, present and as long as its writer makes it of the description's configuration, `vvcC` and `evcC` longer than their header, AVIF's item's `av1C` of no sequence header among them ([`WrittenPart::Configuration`]) — L221, L222, L223; `lhvC`'s rewind past its flushed header unfollowed (F6); Matroska's and WebM's cut `av1C` detected too: the AV1 track's CodecPrivate, read as the trailer writes Tracks again, as long as its writer makes it ([`WrittenPart::Configuration`]) — L237. **The Annex B road of `avcC`, `hvcC` and `vvcC` is retired** (findit-studio/mediaio#94; [`OwnRecords`]): the record is this muxer's, made at open and of a packet's new configuration at its write, so their writers are handed a record — `avcC`'s and `vvcC`'s written as it is, nothing allocated (`avc.c` 43–48; `vvc.c` 889–892), `hvcC`'s walked again, each unit's RBSP copy and its array's entry allocated, none of its parameter sets parsed (`hevc.c` 1303–1365, 840–860, 877–899, 917–919), a failure answered as before, the record written empty and named at `finish`; no dynamic buffer opened and none of the walks' arithmetic reached — L249, L250, L221. Left on the road, as they were: the configurations no record is made of ([`OwnRecords::of`]; L251), and `lhvC`, `lvcC`, `av1C`, `evcC` and `dvc1` |
 //! | A5 | APV's `apvC` entries (`ff_isom_parse_apvc`, `apv.c` 217–245; discarded at `movenc.c` 7199) | an entry's allocation at a packet: the record written without it | omission: the array kept, returned before the write (`apv.c` 474–478, 496–500) | out of reach: five entries (473) of 255 informations (493) | detected at `finish` by the write audit (#95): the `apvC`'s length, of every frame information the packets recorded ([`WrittenPart::Configuration`]) — L227 |
 //! | A6 | MP4's track `udta` (4358–4389; discarded at 4441) | its buffer's open: the DASH roles left out, the dispositions read back without them | omission: no box (4369–4371, 4381) | out of reach: the roles' fixed strings alone — the base sets a stream no title (`Output::add_stream`) | detected at `finish` by the write audit (#95): each `trak`'s `udta`, of its DASH roles' `kind` boxes exactly, or none ([`WrittenPart::TrackUserData`]) — L232 |
 //! | A7 | the movie `udta` (5066–5122; discarded at 5448) | its buffer's open, its growth past 1024 bytes read as none (5114): the covers, the Nero list and the iTunes metadata left out; its `INT_MAX` bounded exactly at open ([`MuxOpenError::CoversTooLarge`]) | omission: no box (5114) | bounded exactly at open ([`UDTA_BYTES_MAX`]) | detected at `finish` by the write audit (#95): the `moov`'s `udta` — MP4's and iPod's of exactly [`udta_bytes`], MOV's of its Nero list, libavformat's `©swr` beside it or not by the owner's ruling on letter 1, (b) ([`WrittenPart::MovieUserData`]) — L231 |
@@ -732,8 +732,11 @@
 //! failed (L253); under MP4's `hvc1` the units movenc's walk keeps. So
 //! libavformat is handed a record and length-prefixed packets and converts
 //! nothing, and the file is the one its conversion writes, byte for byte,
-//! on real encoders' streams (L249–L254). Every other rule of the track's
-//! reads the configuration as its caller stated it, Annex B.
+//! on real encoders' streams (L249–L254) — but where the record holds the
+//! standard, below. What the record's writers do with it, and what the
+//! write audit expects of it, are judged of the record handed them
+//! ([`handed_writes`], [`audit::Carried::Made`]); every other rule of the
+//! track's reads the configuration as its caller stated it, Annex B.
 //!
 //! What takes libavformat's conversion still, as it did, each row's
 //! detection at `finish` standing for it: a track that states no
@@ -741,12 +744,13 @@
 //! Annex B; MP4's HEVC handed the multilayer flag, whose `lhvC` this muxer
 //! does not make; an HEVC configuration of a layer above the base, at open
 //! or brought by a packet, the packets under it libavformat's to rewrite
-//! (L251); and LCEVC. `hvcC`'s writer, handed a record, parses it again
-//! (`write_configuration_record`, `hevc.c` 1303–1365 in FFmpeg 9.0.2): a
-//! parameter set's copy and its array's entry are each allocated, and a
-//! failure is returned to the caller that drops it, as A4 says — the
-//! record written empty, named at `finish` — with no dynamic buffer and no
-//! arithmetic on a null pointer.
+//! (L251); and LCEVC. `hvcC`'s writer, handed a record, walks it again
+//! (`write_configuration_record`, `hevc.c` 1303–1365 in FFmpeg 9.0.2): it
+//! reads the record's fields back as they are, and of each unit allocates
+//! a copy of its RBSP and its array's entry, a failure returned to the
+//! caller that drops it, as A4 says — the record written empty, named at
+//! `finish` — but parses none of its parameter sets (917–919); no dynamic
+//! buffer, and no arithmetic on a null pointer.
 //!
 //! What the conversion's retirement changes of what is taken: a
 //! configuration the pure layer makes no record of is refused by name, at
@@ -755,16 +759,21 @@
 //! before the fields its record is made of among them, which FFmpeg's
 //! writer read as zeros past its end; and MP4's packet of bytes whose
 //! rewrite is none is refused ([`PayloadRule::NoUnit`]; L252). Where the
-//! pure layer reads a parameter set as the standard writes it and FFmpeg's
-//! writer does not — HEVC's HRD parameters of a fixed picture rate, VVC's
-//! VPS of one layer or one sub-layer (`mediaspine::nal::record`) — the
-//! record is not the conversion's: VVC's holds the standard's reading, as
-//! this muxer wrote it, and HEVC's that reading folded with FFmpeg's own,
-//! as its writer parses the record again; each as long as the
-//! conversion's, which is all the write audit judges of it. An SPS of 32
-//! long-term reference pictures, which the pure layer takes, stays refused
-//! here: `hvcC`'s writer, parsing the record again, refuses it (`hevc.c`
-//! 749–751).
+//! pure layer holds the standard and FFmpeg's writer does not
+//! (`mediaspine::nal::record`) — HEVC's HRD parameters of a fixed picture
+//! rate and its `min_spatial_segmentation_idc` of 4096, VVC's VPS of one
+//! layer or one sub-layer, and VVC's sub-layers' level flags, written as
+//! FFmpeg's own readers read them (L255) — the record is not the
+//! conversion's, and the file holds it as this muxer made it: `hvcC`'s
+//! writer reads its fields back as they are, and `vvcC`'s writes it as it
+//! is. HEVC's is as long as the conversion's; VVC's of a one-layer VPS is
+//! of another length where the conversion reads its profile, tier and
+//! level otherwise, and the write audit expects the record's own. An SPS of
+//! 32 long-term reference pictures, which the standard allows and the pure
+//! layer takes, is taken in MP4, FLV and Matroska alike (L115j): `hvcC`'s
+//! writer refuses it only as it parses Annex B (`hevc.c` 749–751), which
+//! it is not handed. Where the open's hook leaves libavformat its
+//! conversion, MP4 and FLV refuse it as before.
 //!
 //! **R20's rulings** (the coordinator's, under the class rules ruled
 //! before). **r1, the write-failure poison:** a write that failed — the
@@ -1279,7 +1288,7 @@
 //! | | | Annex B: a kept unit past 65 535 bytes, its 16-bit length cut, success answered | a | refused, Matroska's too — L115h |
 //! | | | a unit of a layer but the base's and the alpha layer's a VPS extension names before it, of Annex B — of an `hvcC`, of any layer but the base's, its VPSs unparsed — skipped, the record written without it, the layer's parameter sets lost (888–889, 393–458, 1340–1360) | a | refused, Matroska's and FLV's too — but in MP4 of a stream flagged multilayer, whose `lhvC` writes them, below (R11, ruling 1; [`records::hvcc_drops_layers`]) — L141 |
 //! | | | Annex B: a multilayer SPS whose VPS the record holds not before it (642–652) | a | refused — L115i |
-//! | | | Annex B: an SPS of more than 31 long-term reference pictures, which the standard allows to 32 (750–751; `hevc/ps.c` 1524) | a | refused — L115j |
+//! | | | Annex B: an SPS of more than 31 long-term reference pictures, which the standard allows to 32 (750–751; `hevc/ps.c` 1524) | a | refused where libavformat converts; of a record this muxer makes, unparsed (917–919), taken — L115j |
 //! | | | Annex B: an SPS of more than 64 short-term reference picture sets, or of a set whose pictures' bits run past it (739–740, 609–610) | b | not refused — L122 |
 //! | | | Annex B: a set predicted from one past the count; the VPS's, PPS's and VUI's parses, whose failures are read and ignored | — | never reached; none |
 //! | | | complete: no VPS, SPS or PPS, or more than 16, 16 and 64 (1087–1093) | a | refused — L115e, L115f |
@@ -7706,20 +7715,28 @@ impl FlvTag {
 /// first, by the record's own rule.
 fn flv_sequence_bytes(
   kind: TrackKind,
-  codec: CodecId,
+  (codec, own): (CodecId, Option<OwnRecords>),
   extradata: &[u8],
   index: usize,
 ) -> Option<u64> {
   let header = flv_sequence_header(kind, codec, index)?;
-  Some(header + flv_record_bytes(codec, extradata))
+  Some(header + flv_record_bytes(own, codec, extradata))
 }
 
 /// The record FLV's sequence header holds of `codec`'s configuration
 /// `extradata` ([`flv_sequence_bytes`]): AAC's, Opus's and FLAC's as it is;
 /// H.264's `avcC`, HEVC's `hvcC`, VVC's `vvcC` — at its most — and AV1's
 /// `av1C` as their writers make them; VP9's `vpcC`, twelve bytes; none of
-/// another codec's.
-fn flv_record_bytes(codec: CodecId, extradata: &[u8]) -> u64 {
+/// another codec's. Of an Annex B configuration of a track whose records
+/// are this muxer's (`own`), the record it makes, which the writer is
+/// handed and writes as it is ([`records::Writer::writes_made`]).
+fn flv_record_bytes(own: Option<OwnRecords>, codec: CodecId, extradata: &[u8]) -> u64 {
+  if let Some(own) = own
+    && flv_rewrites(codec, extradata)
+    && let Ok(record) = own.form.record(extradata)
+  {
+    return record.len() as u64;
+  }
   match codec {
     _ if [CodecId::AAC, CodecId::OPUS, CodecId::FLAC, CodecId::MPEG4].contains(&codec) => {
       extradata.len() as u64
@@ -7739,8 +7756,8 @@ fn flv_record_bytes(codec: CodecId, extradata: &[u8]) -> u64 {
 /// `extradata` as the write audit folds it ([`flv_record_bytes`]): its
 /// length; VVC's, whose length the muxer bounds alone, 1 of a record and 0
 /// of none (A22).
-fn flv_record(codec: CodecId, extradata: &[u8]) -> u64 {
-  let record = flv_record_bytes(codec, extradata);
+fn flv_record(own: Option<OwnRecords>, codec: CodecId, extradata: &[u8]) -> u64 {
+  let record = flv_record_bytes(own, codec, extradata);
   if codec == CodecId::VVC {
     u64::from(record > 0)
   } else {
@@ -11957,7 +11974,7 @@ where
         sites,
         track,
         description,
-        filters,
+        (filters, hooks.ffmpeg_converts),
         limits,
       )?;
       // FLV's sequence header, its tag's size written in 24 bits, cut past
@@ -11966,7 +11983,10 @@ where
         && road == Road::Timed
         && flv_sequence_bytes(
           description.kind(),
-          description.codec(),
+          (
+            description.codec(),
+            OwnRecords::of_track((family, audited), description, hooks.ffmpeg_converts),
+          ),
           stream_extradata(description),
           kind_index(&tracks, index),
         )
@@ -12540,7 +12560,9 @@ where
             let extradata = codec.extradata();
             flv.config = record_identity(own, codec.codec(), extradata);
             if flv_sequence_header(kind, codec.codec(), number).is_some() {
-              flv.sequences.push(flv_record(codec.codec(), extradata), 1);
+              flv
+                .sequences
+                .push(flv_record(own, codec.codec(), extradata), 1);
               flv.trusted = rules
                 .writer
                 .is_some_and(|writer| records::rests_on_trust(writer, extradata));
@@ -12585,7 +12607,7 @@ where
           }
           if family == Family::Mp4 {
             descriptions = Descriptions::of(&codec);
-            carried = carried_of(audited, &codec, rules.writer);
+            carried = carried_of(audited, &codec, (rules.writer, own));
           }
           // What the `moov` its trailer writes holds of the track (R14), and
           // its `udta` (A6).
@@ -15169,7 +15191,7 @@ fn check_packet_rules<'p>(
         return Some((
           len as u64,
           config_fold(CONFIG_SEED, made),
-          flv_record(tag.codec, made),
+          flv_record(None, tag.codec, made),
           false,
         ));
       }
@@ -15206,7 +15228,7 @@ fn check_packet_rules<'p>(
           (
             len,
             fold,
-            flv_record(tag.codec, new),
+            flv_record(rules.own, tag.codec, new),
             trusted(records::Config::Bytes(new)),
           )
         }),
@@ -15416,10 +15438,14 @@ fn check_packet_rules<'p>(
       ExtradataRule::Any => true,
       ExtradataRule::OpusHead => opus_head_written(new),
       // FLV's, unless `extract_extradata` replaces it with its own, judged
-      // above.
+      // above. Of a track whose records are this muxer's, the record made
+      // of it below, which the writer is handed ([`handed_writes`]).
       ExtradataRule::Writer { writer, form } => {
+        let own = rules
+          .own
+          .filter(|own| own.converts_new && (rules.mp4 || flv_rewrites == Some(true)));
         form.is_none_or(|(codec, annex_b)| length_prefixed(Family::Mp4, codec, new) == annex_b)
-          && (flv_made.is_some() || writer.writes(new).whole())
+          && (flv_made.is_some() || handed_writes(own, writer, new).whole())
       }
       ExtradataRule::Refused => false,
       ExtradataRule::AudioSpecificConfig {
@@ -16645,7 +16671,7 @@ fn judge<W, D: AsRef<[u8]>>(
   sites: Sites,
   track: TrackIndex,
   description: &TrackDescription<Ffmpeg, D, CodecTicket>,
-  filters: bool,
+  (filters, converts): (bool, bool),
   limits: PacketLimits,
 ) -> Result<(Road, Vec<Uncarried>), MuxOpenError> {
   let codec = description.codec();
@@ -16732,12 +16758,15 @@ fn judge<W, D: AsRef<[u8]>>(
         return Err(MuxOpenError::ConfigurationMissing { track, codec });
       }
       let ticket = description.side_data();
+      let multilayer = handed_multilayer((family, audited), Road::Timed, description);
+      let own = OwnRecords::of_track((family, audited), description, converts);
       if configuration_invalid(
         (family, audited),
         codec,
         (
           (ticket.codec_tag(), ticket.format(), ticket.profile()),
-          handed_multilayer((family, audited), Road::Timed, description),
+          multilayer,
+          own,
         ),
         stream_extradata(description),
       ) {
@@ -16759,7 +16788,7 @@ fn judge<W, D: AsRef<[u8]>>(
       if audited == Audited::Mov(MovMode::Mp4) && !mp4_pcm_layout_written(codec, layout) {
         return Err(MuxOpenError::ChannelLayout { track });
       }
-      if let Some(refusal) = audited_refusal(audited, track, description, filters) {
+      if let Some(refusal) = audited_refusal(audited, track, description, (filters, own)) {
         return Err(refusal);
       }
       Road::Timed
@@ -17181,7 +17210,7 @@ fn audited_refusal<D>(
   audited: Audited,
   track: TrackIndex,
   description: &TrackDescription<Ffmpeg, D, CodecTicket>,
-  filters: bool,
+  (filters, own): (bool, Option<OwnRecords>),
 ) -> Option<MuxOpenError>
 where
   D: AsRef<[u8]>,
@@ -17229,8 +17258,10 @@ where
     // through libavformat's writers, ignoring their answers, the sequence
     // header left short or empty (`flvenc.c` 886–899; R9: ruling 4c; R10,
     // Codex R9 [high]): one they would not write whole is refused — VP9's
-    // `vpcC` read of the stream's pixel format, configured or not; a track
-    // of none is the filter's, or refused as missing, above.
+    // `vpcC` read of the stream's pixel format, configured or not; a
+    // track's whose records are this muxer's judged of the record it hands
+    // them ([`handed_writes`]); a track of none is the filter's, or refused
+    // as missing, above.
     Audited::Flv
       if config_writer(
         (Family::Other, audited),
@@ -17240,7 +17271,7 @@ where
       )
       .is_some_and(|writer| {
         (!extradata.is_empty() || matches!(writer, Writer::Vpcc { .. }))
-          && !writer.writes(extradata).whole()
+          && !handed_writes(own, writer, extradata).whole()
       }) =>
     {
       Some(MuxOpenError::ConfigurationInvalid { track, codec })
@@ -18199,15 +18230,24 @@ fn webm_stereo_mode_refused(ticket: &CodecTicket) -> bool {
 /// data's parsers' (`matroskaenc.c` 1160–1180): what they answer success
 /// of and write otherwise — an HEVC record whose array runs past it, an
 /// HEVC or VVC unit past its 16-bit length, a VVC count wrapped — is
-/// refused here. A missing configuration is [`configuration_missing`]'s;
-/// FLV's are [`audited_refusal`]'s.
+/// refused here. MP4's track whose records are this muxer's (`own`) is
+/// judged of the record its writer is handed ([`handed_writes`]). A
+/// missing configuration is [`configuration_missing`]'s; FLV's are
+/// [`audited_refusal`]'s.
 fn configuration_invalid(
   (family, audited): (Family, Audited),
   codec: CodecId,
-  (stream, multilayer): ((u32, i32, i32), bool),
+  (stream, multilayer, own): ((u32, i32, i32), bool, Option<OwnRecords>),
   extradata: &[u8],
 ) -> bool {
   if family == Family::Matroska {
+    // Judged of the Annex B whoever makes the record. What Matroska
+    // refuses is what the writer corrupts on that road — a unit past its
+    // 16-bit length, a count wrapped, a bit depth past its 3 bits, a
+    // picture past `vvcC`'s 16 — each of which the pure layer refuses by
+    // name ([`RecordError`]), so that no record this muxer makes is refused
+    // here; and a unit of a layer above the base leaves the track to
+    // libavformat.
     let wrote = if codec == CodecId::HEVC {
       records::hvcc(extradata, false)
     } else if codec == CodecId::VVC {
@@ -18225,7 +18265,7 @@ fn configuration_invalid(
   }
   if let Some(writer) = config_writer((family, audited), codec, stream, multilayer)
     && (!extradata.is_empty() || matches!(writer, Writer::Vpcc { .. }))
-    && !writer.writes(extradata).whole()
+    && !handed_writes(own, writer, extradata).whole()
   {
     return true;
   }
@@ -18680,13 +18720,15 @@ fn length_prefixed(family: Family, codec: CodecId, extradata: &[u8]) -> bool {
 /// dynamic buffers and their unanswered failures (rows A4, A22, A26 and A27
 /// of the census) are never reached.
 ///
-/// The file is the one FFmpeg's conversion writes, byte for byte — but for
-/// a record's fields where the pure layer reads a parameter set as the
-/// standard writes it and FFmpeg's writer does not, the record as long
-/// either way (`mediaspine::nal::record`; see [the module](self)) — so
-/// every other rule of the track's reads the configuration as its caller
-/// stated it, Annex B, and counts the packets as rewritten
-/// ([`length_prefixed`], [`flv_rewrites`], [`mp4_sample_bytes`]).
+/// The file is the one FFmpeg's conversion writes, byte for byte, but
+/// where the record holds the standard and FFmpeg's writer does not
+/// (`mediaspine::nal::record`; see [the module](self)). What the record's
+/// writers do with it and what the write audit expects of it are judged of
+/// the record ([`handed_writes`], [`flv_record_bytes`],
+/// [`audit::Carried::Made`]); every other rule of the track's reads the
+/// configuration as its caller stated it, Annex B, and counts the packets
+/// as rewritten ([`length_prefixed`], [`flv_rewrites`],
+/// [`mp4_sample_bytes`]).
 /// libavformat holds the records, and compares two configurations as their
 /// records; where the muxer mirrors that comparison, it compares the
 /// records too ([`nal::Form::same`]; [`record_identity`]).
@@ -18723,7 +18765,44 @@ impl OwnRecords {
     codec: &StreamCodec,
     multilayer: bool,
   ) -> Option<Self> {
-    let (id, config) = (codec.codec(), codec.extradata());
+    Self::stated(
+      (family, audited),
+      (codec.codec(), codec.codec_tag(), codec.extradata()),
+      multilayer,
+    )
+  }
+
+  /// [`Self::of`] the timed track `description`, as its caller states it —
+  /// what the open judges the track by, before its stream is added — whose
+  /// writers are handed the record this muxer makes, not the Annex B
+  /// stated; none where the open's hook leaves the conversion to
+  /// libavformat (`converts`).
+  fn of_track<D: AsRef<[u8]>>(
+    (family, audited): (Family, Audited),
+    description: &TrackDescription<Ffmpeg, D, CodecTicket>,
+    converts: bool,
+  ) -> Option<Self> {
+    if converts {
+      return None;
+    }
+    Self::stated(
+      (family, audited),
+      (
+        description.codec(),
+        description.side_data().codec_tag(),
+        stream_extradata(description),
+      ),
+      handed_multilayer((family, audited), Road::Timed, description),
+    )
+  }
+
+  /// [`Self::of`] the stream of `id`, of the codec tag `tag` and the
+  /// configuration `config`.
+  fn stated(
+    (family, audited): (Family, Audited),
+    (id, tag, config): (CodecId, u32, &[u8]),
+    multilayer: bool,
+  ) -> Option<Self> {
     let flv = audited == Audited::Flv;
     let mp4 = family == Family::Mp4;
     let converted = if flv {
@@ -18737,10 +18816,10 @@ impl OwnRecords {
     let form = match id {
       id if id == CodecId::H264 => nal::Form::Avcc,
       id if id == CodecId::HEVC && !(mp4 && multilayer) => nal::Form::Hvcc {
-        complete: mp4 && hvc1(audited, codec.codec_tag()),
+        complete: mp4 && hvc1(audited, tag),
       },
       id if id == CodecId::VVC => nal::Form::Vvcc {
-        complete: flv || (mp4 && vvc1(audited, codec.codec_tag())),
+        complete: flv || (mp4 && vvc1(audited, tag)),
       },
       _ => return None,
     };
@@ -18748,6 +18827,26 @@ impl OwnRecords {
       form,
       converts_new: mp4 || flv,
     })
+  }
+}
+
+/// What `writer` does with the configuration libavformat holds of a
+/// track's stated one, `config`. Of a track whose records are this
+/// muxer's (`own`), where it makes one of `config`, that record, which the
+/// writer is handed ([`records::Writer::writes_made`]): so that what
+/// FFmpeg's Annex B conversion alone refuses, a conversion that is never
+/// run, refuses nothing here — an HEVC SPS of 32 long-term reference
+/// pictures, which the pure layer takes and `hvcC`'s writer parses only
+/// of Annex B (`hevc.c` 749–751, 917–919). Else `config` itself
+/// ([`records::Writer::writes`]): the track's whose records are
+/// libavformat's; an HEVC configuration of a layer above the base, whose
+/// record libavformat's writer makes; and one the pure layer makes no
+/// record of, refused by name besides, at the stream's creation and at the
+/// packet.
+fn handed_writes(own: Option<OwnRecords>, writer: Writer, config: &[u8]) -> Wrote {
+  match own.map(|own| own.form.record(config)) {
+    Some(Ok(record)) => writer.writes_made(config, record.len()),
+    _ => writer.writes(config),
   }
 }
 
@@ -19889,8 +19988,14 @@ fn writes_trak(state: &TrackState) -> bool {
 /// `av1C` of no sequence header; of MP4, MOV and iPod, APV's `apvC`; E-AC-3's `dec3` in MOV's `wave` alone —
 /// MP4's mode reads its writer's answer (`movenc.c` 1530–1531); DVD
 /// subtitles' palette, where movenc makes one ([`dvd_sub_palette_yuv`]);
-/// and the record its configuration writer makes ([`config_writer`]).
-fn carried_of(audited: Audited, codec: &StreamCodec, writer: Option<Writer>) -> Carried {
+/// and the record its configuration writer makes ([`config_writer`]) — of
+/// the record this muxer makes, where the track's records are its own
+/// (`own`; [`Carried::Made`]).
+fn carried_of(
+  audited: Audited,
+  codec: &StreamCodec,
+  (writer, own): (Option<Writer>, Option<OwnRecords>),
+) -> Carried {
   let id = codec.codec();
   if audited == Audited::Mov(MovMode::Avif) {
     if id == CodecId::AV1 {
@@ -19914,7 +20019,10 @@ fn carried_of(audited: Audited, codec: &StreamCodec, writer: Option<Writer>) -> 
   } else if id == CodecId::DVD_SUBTITLE {
     dvd_sub_palette_yuv(codec.extradata()).map_or(Carried::Count, Carried::Palette)
   } else {
-    writer.map_or(Carried::Count, Carried::Record)
+    writer.map_or(Carried::Count, |writer| match own {
+      Some(own) => Carried::Made(own.form, writer),
+      None => Carried::Record(writer),
+    })
   }
 }
 

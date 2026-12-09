@@ -2528,8 +2528,8 @@ fn the_configurations_mp4s_trailer_refuses_are_known_at_open() {
   const MP4: (Family, Audited) = (Family::Mp4, Audited::Mov(MovMode::Mp4));
   const MATROSKA: (Family, Audited) = (Family::Matroska, Audited::Matroska);
   // A stream of no tag, no pixel format, an unknown profile, not flagged
-  // multilayer.
-  const NONE: ((u32, i32, i32), bool) = ((0, -1, -99), false);
+  // multilayer, its records libavformat's.
+  const NONE: ((u32, i32, i32), bool, Option<OwnRecords>) = ((0, -1, -99), false, None);
   let flac = [0u8; 34];
   assert!(!configuration_invalid(MP4, CodecId::FLAC, NONE, &flac));
   assert!(configuration_invalid(MP4, CodecId::FLAC, NONE, &flac[..33]));
@@ -3681,6 +3681,72 @@ fn hevcs_configuration_is_judged_as_ff_isom_write_hvcc_writes_it() {
   );
 }
 
+/// **A record this muxer makes is judged as its writer writes a record**
+/// ([`records::Writer::writes_made`]; findit-studio/mediaio#94): `hvcC`'s
+/// of the Annex B the record is made of, its units walked and none parsed
+/// (`hevc.c` 917–919) — an SPS of 32 long-term reference pictures written
+/// whole, which the Annex B road refuses (`hevc.c` 749–751) — complete
+/// arrays judged by their counts (1087–1093), and a record under 23 bytes
+/// or past `init_get_bits8` refused (1303–1312); `avcC`'s and `vvcC`'s
+/// written as they are, of more than 6 bytes and of 6 or more (`avc.c`
+/// 40–47; `vvc.c` 886–892).
+#[test]
+fn a_record_this_muxer_makes_is_judged_as_its_writer_writes_a_record() {
+  use records::{GET_BITS_BYTES_MAX, Writer, Wrote, hvcc};
+  let (vps, sps, pps) = (hevc_vps(0, None), hevc_sps(0, 0, 1, None), hevc_pps());
+  let writer = |complete| Writer::Hvcc {
+    complete,
+    lhvc: false,
+  };
+  let made = |config: &[u8], complete: bool| {
+    let record = super::nal::Form::Hvcc { complete }
+      .record(config)
+      .expect("a record");
+    writer(complete).writes_made(config, record.len())
+  };
+  let long_term = start_coded(&[&vps, &hevc_sps(0, 0, 1, Some(32)), &pps]);
+  assert_eq!(
+    hvcc(&long_term, false),
+    Wrote::Failed,
+    "the premise: the Annex B road refuses 32 long-term pictures"
+  );
+  assert_eq!(
+    made(&long_term, false),
+    Wrote::Whole,
+    "32 long-term pictures"
+  );
+  assert_eq!(
+    made(&long_term, true),
+    Wrote::Whole,
+    "32 long-term pictures, complete"
+  );
+  let base = start_coded(&[&vps, &sps, &pps]);
+  let len = super::nal::Form::Hvcc { complete: false }
+    .record(&base)
+    .expect("a record")
+    .len();
+  let of_no_vps = start_coded(&[&sps, &pps]);
+  let seventeen = start_coded(&[&[&vps[..]][..], &[&sps[..]; 17], &[&pps[..]]].concat());
+  #[rustfmt::skip]
+  let cases: Vec<(&str, Writer, &[u8], usize, Wrote)> = vec![
+    ("the record", writer(true), &base, len, Wrote::Whole),
+    ("of no VPS, complete", writer(true), &of_no_vps, len, Wrote::Failed),
+    ("of no VPS, incomplete", writer(false), &of_no_vps, len, Wrote::Whole),
+    ("17 SPSs, complete", writer(true), &seventeen, len, Wrote::Failed),
+    ("of 22 bytes", writer(false), &base, 22, Wrote::Failed),
+    ("of 23 bytes", writer(false), &base, 23, Wrote::Whole),
+    ("past the reader", writer(false), &base, GET_BITS_BYTES_MAX + 1, Wrote::Failed),
+    ("of what the reader takes", writer(false), &base, GET_BITS_BYTES_MAX, Wrote::Whole),
+    ("an avcC of 6 bytes", Writer::Avcc, &[], 6, Wrote::Failed),
+    ("an avcC of 7 bytes", Writer::Avcc, &[], 7, Wrote::Whole),
+    ("a vvcC of 5 bytes", Writer::Vvcc, &[], 5, Wrote::Failed),
+    ("a vvcC of 6 bytes", Writer::Vvcc, &[], 6, Wrote::Whole),
+  ];
+  for (name, writer, config, len, wrote) in cases {
+    assert_eq!(writer.writes_made(config, len), wrote, "{name}");
+  }
+}
+
 /// A VVC NAL unit of `kind`, of a byte past its header.
 pub(super) fn vvc_unit(kind: u8) -> Vec<u8> {
   vec![0x00, (kind << 3) | 1, 0x80]
@@ -4546,32 +4612,32 @@ fn flvs_sequence_header_holds_its_bits() {
   assert_eq!(real.sequence, (1 << 24) - 1, "FLV's tag size, 24 bits");
   let aac = [0x12, 0x10];
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::AAC, &aac, 0),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::AAC, None), &aac, 0),
     Some(2 + 2),
     "AAC's legacy header"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::AAC, &aac, 1),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::AAC, None), &aac, 1),
     Some(7 + 2),
     "AAC past the first: extended, multitrack"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::MP3, &[], 0),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::MP3, None), &[], 0),
     None,
     "the first MP3: no sequence header"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::MP3, &[], 1),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::MP3, None), &[], 1),
     Some(7),
     "MP3 past the first: its header alone"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::EAC3, &[], 0),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::EAC3, None), &[], 0),
     Some(5),
     "E-AC-3's extended header, no record"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Video, CodecId::VP9, &[], 0),
+    super::flv_sequence_bytes(TrackKind::Video, (CodecId::VP9, None), &[], 0),
     Some(5 + 12),
     "VP9's vpcC"
   );
@@ -4580,7 +4646,7 @@ fn flvs_sequence_header_holds_its_bits() {
     1, 0x64, 0, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0x64, 1, 0, 2, 0x68, 0xEE,
   ];
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Video, CodecId::H264, &avcc, 0),
+    super::flv_sequence_bytes(TrackKind::Video, (CodecId::H264, None), &avcc, 0),
     Some(5 + avcc.len() as u64)
   );
   // Of Annex B units: six bytes, the SPS behind its length, the count and

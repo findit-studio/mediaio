@@ -34,19 +34,34 @@ crate moves only when it changes.
   handed a record and length-prefixed packets and converts nothing; the
   file is the one its conversion writes, byte for byte, held so on
   x264's, x265's, VideoToolbox's and VVenC's streams into every container
-  (L249–L254), each read back by FFmpeg's demuxers and decoded. A
-  configuration no record is made of is refused by name, at open
-  (`MuxOpenError::ConfigurationInvalid`) and as a packet's new extradata
-  (`PayloadRule::NewExtradata`) — a parameter set that ends before the
-  fields its record is made of among them, which FFmpeg's writer reads as
-  zeros past its end.
+  (L249–L254), each read back by FFmpeg's demuxers and decoded — except
+  where `mediaspine::nal::record` holds the standard and FFmpeg's writer
+  does not, and the file holds that record: HEVC's HRD parameters of a
+  fixed picture rate (x265's `hrd=1` with temporal layers) and its
+  `min_spatial_segmentation_idc` of 4096, the record as long as the
+  conversion's; a VVC VPS of one layer or one sub-layer, the record of
+  another length where the conversion reads its profile, tier and level
+  otherwise; and VVC's sub-layers' level flags, written as FFmpeg's own
+  readers read them, so that a file whose parameter sets are in its
+  record alone decodes (L255). A configuration no record is made of is
+  refused by name, at open (`MuxOpenError::ConfigurationInvalid`) and as
+  a packet's new extradata (`PayloadRule::NewExtradata`) — a parameter
+  set that ends before the fields its record is made of among them, which
+  FFmpeg's writer reads as zeros past its end. A configuration only the
+  conversion refuses is taken, the record's writers and the write audit
+  judging the record they are handed: an HEVC SPS of 32 long-term
+  reference pictures, which the standard allows and libavformat's
+  conversion refuses (`hevc.c` 749–751), is written into MP4, FLV and
+  Matroska alike, where MP4 and FLV refused it at open and Matroska's
+  header failed (L115j).
   Left to libavformat's conversion, as they were: a track that states no
   configuration; an H.264 configuration that is neither a record nor
   Annex B; MP4's HEVC handed the multilayer flag (`lhvC`); an HEVC
   configuration of a layer above the base, at open or brought by a
-  packet; and LCEVC. `hvcC`'s writer still parses the record it is handed
-  again, each parameter set's copy a small allocation whose failure the
-  write audit names at `finish`.
+  packet; and LCEVC. `hvcC`'s writer still walks the record it is handed —
+  its fields read back, each unit's RBSP copied, a small allocation whose
+  failure the write audit names at `finish` — but parses none of its
+  parameter sets (`hevc.c` 917–919).
 - `PayloadRule::NoUnit`: MP4's packet of bytes whose rewrite is none — no
   start code, or under `hvc1` parameter sets alone — on a track whose
   packets this muxer rewrites. movenc drops a packet of no bytes before

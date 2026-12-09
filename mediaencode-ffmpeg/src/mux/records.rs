@@ -795,10 +795,47 @@ pub(super) fn hvcc(config: &[u8], complete: bool) -> Wrote {
 
 /// [`hvcc`] of a configuration read in place.
 fn hvcc_config(config: Config<'_>, complete: bool) -> Wrote {
-  let record = match hvcc_walk(config, false) {
-    Ok(record) => record,
-    Err(wrote) => return wrote,
-  };
+  match hvcc_walk(config, false) {
+    Ok(record) => hvcc_answer(&record, complete),
+    Err(wrote) => wrote,
+  }
+}
+
+/// What `ff_isom_write_hvcc` does with the record this muxer makes of the
+/// Annex B configuration `config`, `len` bytes long, its parameter set
+/// arrays `complete` or not ([`Writer::writes_made`]). Handed an `hvcC`,
+/// the writer refuses one of fewer than 23 bytes or of more than
+/// `init_get_bits8` takes, and walks its arrays, each unit read whole as
+/// an RBSP and an array's 65 536th refused — parsing none of their
+/// parameter sets (`hevc.c` 1303–1360, 847–848, 917–919), so that neither an
+/// SPS's long-term reference pictures nor its bit depths are judged; then,
+/// complete, it refuses arrays of no VPS, SPS or PPS, or of more than 16,
+/// 16 and 64 (1087–1093). The record's arrays hold `config`'s units of the
+/// five kinds it keeps, each whole and of the base layer, grouped by kind:
+/// the walk's answer is of their counts and lengths alone, so it is walked
+/// of `config`'s units, in their own order.
+fn hvcc_made(config: &[u8], len: usize, complete: bool) -> Wrote {
+  if !(23..=GET_BITS_BYTES_MAX).contains(&len) {
+    return Wrote::Failed;
+  }
+  let mut record = Hvcc::default();
+  for (unit, [first, _]) in walked(Config::Bytes(config).units()) {
+    let kind = (first >> 1) & 0x3F;
+    if let Some(array) = HEVC_ARRAYS.iter().position(|&kept| kept == kind)
+      && hvcc_add(&mut record, unit, array, (false, false)) == Parse::Failed
+    {
+      return Wrote::Failed;
+    }
+  }
+  hvcc_answer(&record, complete)
+}
+
+/// What `hvcc_write` answers of the walked `record`, its parameter set
+/// arrays `complete` or not (`hevc.c` 1084–1150): complete, arrays of no
+/// VPS, SPS or PPS, or of more than 16, 16 and 64, refused (1087–1093); a
+/// unit's length cut to its 16 bits, or a bit depth past the record's 3
+/// bits, written so.
+fn hvcc_answer(record: &Hvcc, complete: bool) -> Wrote {
   let [vps, sps, pps, ..] = record.counts;
   if complete && (vps == 0 || vps > 16 || sps == 0 || sps > 16 || pps == 0 || pps > 64) {
     Wrote::Failed
@@ -2776,6 +2813,23 @@ pub(super) enum Writer {
 }
 
 impl Writer {
+  /// What the writer does with the record this muxer makes of the Annex B
+  /// configuration `config`, `len` bytes long — what it is handed of a
+  /// track whose records are the muxer's ([`super::OwnRecords`]): `avcC`'s
+  /// writes a record of more than 6 bytes as it is (`avc.c` 40–47),
+  /// `vvcC`'s one of 6 or more, its first byte's reserved bits set
+  /// (`vvc.c` 886–892), and `hvcC`'s walks it ([`hvcc_made`]). No other
+  /// writer is handed one, nor `lhvC`'s: a multilayer track's records are
+  /// libavformat's.
+  pub(super) fn writes_made(self, config: &[u8], len: usize) -> Wrote {
+    match self {
+      Self::Avcc if len > 6 => Wrote::Whole,
+      Self::Vvcc if len >= 6 => Wrote::Whole,
+      Self::Hvcc { complete, .. } => hvcc_made(config, len, complete),
+      _ => Wrote::Failed,
+    }
+  }
+
   /// What the writer does with `config`.
   pub(super) fn writes(self, config: &[u8]) -> Wrote {
     match self {

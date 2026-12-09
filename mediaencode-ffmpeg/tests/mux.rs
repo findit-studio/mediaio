@@ -10799,28 +10799,108 @@ fn l115i_an_alpha_layers_sps_of_no_vps_is_refused() {
   );
 }
 
-/// **L115j — an HEVC SPS of 32 long-term reference pictures is refused**
-/// (`hevc.c` 724–733): the standard allows 32, libavcodec reads 32
-/// (`hevc/ps.c` 1522–1528), and `ff_isom_write_hvcc` refuses more than 31;
-/// 31 taken.
+/// L115j's configuration: a VPS, an SPS of `count` long-term reference
+/// pictures, and a PPS, Annex B.
+fn long_term_pictures(count: u32) -> Vec<u8> {
+  start_coded(&[
+    &hevc_vps(0, None),
+    &hevc_sps(0, 0, 1, Some(count)),
+    &hevc_pps(),
+  ])
+}
+
+/// **L115j — an HEVC SPS of 32 long-term reference pictures is taken where
+/// the record is this muxer's** (findit-studio/mediaio#94). The standard
+/// allows 32 (H.265 7.4.3.2.1), libavcodec reads 32 (`hevc/ps.c`
+/// 1522–1528), and the pure layer makes its record. `ff_isom_write_hvcc`
+/// refuses more than 31 only as it parses an Annex B configuration's SPS
+/// (`hevc.c` 749–751); handed a record, it parses no parameter set
+/// (917–919). So MP4 — under `hev1` and `hvc1` — FLV and Matroska take it,
+/// at open and as a packet's new extradata, and finish the file, as they
+/// take 31. Where libavformat converts, MP4 and FLV refuse it
+/// (`l115j_where_libavformat_converts_mp4_and_flv_refuse_it`).
 ///
-/// PLANT: the count unjudged opens, and takes the packet.
+/// PLANT: the record judged of the stated Annex B, as the conversion
+/// reads it: MP4 and FLV refuse 32 at open.
 #[test]
-fn l115j_an_hevc_sps_of_32_long_term_pictures_is_refused() {
-  let with = |count: u32| {
-    start_coded(&[
-      &hevc_vps(0, None),
-      &hevc_sps(0, 0, 1, Some(count)),
-      &hevc_pps(),
-    ])
-  };
+fn l115j_an_hevc_sps_of_32_long_term_pictures_is_taken_where_the_record_is_this_muxers() {
+  let cases = [
+    ("32", long_term_pictures(32), false),
+    ("31", long_term_pictures(31), false),
+  ];
   hvcc_law(
     "l115j",
-    &mp4_and_flv(),
+    &[mp4_and_flv(), matroska()].concat(),
     None,
     (&hevc_base(), true),
-    &[("32", with(32), true), ("31", with(31), false)],
+    &cases,
   );
+  hvcc_law(
+    "l115j-hvc1",
+    &[(ContainerName::MP4, "mp4")],
+    Some(b"hvc1"),
+    (&hevc_base(), true),
+    &cases,
+  );
+}
+
+/// **L115j, where libavformat converts** — the open's hook leaving it the
+/// conversion of the Annex B its caller states: MP4 and FLV refuse the SPS
+/// of 32 long-term reference pictures by name, of which its writer would
+/// write the record empty (`hevc.c` 749–751), nothing written; 31 taken,
+/// and the file finished.
+///
+/// PLANT: the track's records judged this muxer's whatever the hook: 32
+/// opens, and its `hvcC` is written empty.
+#[cfg(feature = "test-support")]
+#[test]
+fn l115j_where_libavformat_converts_mp4_and_flv_refuse_it() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC as HEVC;
+  let Some(corpus) = Corpus::new() else { return };
+  let slice = start_coded(&[&escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42])]);
+  let (row, frames) = recoded_fixture(&corpus, &slice);
+  for (container, extension) in mp4_and_flv() {
+    for (count, refused) in [(32, true), (31, false)] {
+      let what = format!("l115j converted {count}, {extension}");
+      let target = output(&corpus, &format!("l115j-converted-{count}.{extension}"));
+      let opened = FfmpegOwnedMuxer::open_hooked(
+        File::create(&target).expect("create"),
+        container.clone(),
+        vec![restated(&row, HEVC, &long_term_pictures(count), None, None)],
+        &[],
+        MuxOptions::new(),
+        mediaencode_ffmpeg::mux::OpenHooks::default().with_ffmpeg_conversion(),
+      );
+      if refused {
+        assert!(
+          matches!(opened, Err(MuxOpenError::ConfigurationInvalid { .. })),
+          "{what}: {:?}",
+          opened.map(drop)
+        );
+        assert_eq!(
+          std::fs::metadata(&target).expect("the file").len(),
+          0,
+          "{what}: nothing written"
+        );
+        continue;
+      }
+      let (mut muxer, _) = opened.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+      assert_eq!(
+        muxer.records_made(),
+        [None],
+        "{what}: the premise: the track's records libavformat's"
+      );
+      for frame in &frames {
+        wrote(
+          muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone())),
+          &what,
+        );
+      }
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+    }
+  }
 }
 
 /// **L122 — an HEVC SPS past the standard's cap is refused by name**
