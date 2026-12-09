@@ -361,11 +361,12 @@ fn a_search_left_part_way_goes_on_from_where_it_was() {
 /// set one against the other; this is the one table of both.
 ///
 /// It holds the kernels to one answer and to nothing else: a time is no
-/// law. The search alone (`codes`), and the split of a stream that runs by
-/// it, counted as the rewrite counts it (`units`); over payload that holds
-/// no code, the bytes each kernel passes slowest, and streams of units from
-/// a megabyte to four bytes, of one length and of lengths from one byte to
-/// twice that.
+/// law. The search alone (`codes`); the split of a stream that runs by it,
+/// counted as the rewrite counts it (`units`); and the whole rewrite as a
+/// muxer makes it, counted and then written into room of that size
+/// (`rewrite`). Over payload that holds no code, the bytes each kernel
+/// passes slowest, and streams of units from a megabyte to four bytes, of
+/// one length and of lengths from one byte to twice that.
 ///
 /// ```sh
 /// cargo test -p mediaspine --release --lib the_kernels_timed -- --ignored --nocapture
@@ -417,19 +418,28 @@ fn the_kernels_timed_against_each_other() {
     out
   }
 
+  /// The bytes `bytes`' rewrite takes, its units split by `kernel`.
+  fn counted(bytes: &[u8], kernel: Kernel) -> usize {
+    let units = annexb::units_by(bytes, StartCodes::by(bytes, kernel));
+    annexb::length_prefixed_len(units).expect("counted")
+  }
+
+  /// `bytes` rewritten into `room`, counted first: the bytes written.
+  fn rewritten(bytes: &[u8], kernel: Kernel, room: &mut [u8]) -> usize {
+    let need = counted(bytes, kernel);
+    let units = annexb::units_by(bytes, StartCodes::by(bytes, kernel));
+    annexb::write_length_prefixed(units, &mut room[..need]).expect("written")
+  }
+
   assert!(neon_available(), "NEON is every aarch64 machine's");
-  type Count = fn(&[u8]) -> usize;
-  let counts: [Count; 4] = [
-    |bytes| StartCodes::by(bytes, Kernel::Scalar).count(),
-    |bytes| StartCodes::by(bytes, Kernel::Neon).count(),
-    |bytes| {
-      let codes = StartCodes::by(bytes, Kernel::Scalar);
-      annexb::length_prefixed_len(annexb::units_by(bytes, codes)).expect("counted")
-    },
-    |bytes| {
-      let codes = StartCodes::by(bytes, Kernel::Neon);
-      annexb::length_prefixed_len(annexb::units_by(bytes, codes)).expect("counted")
-    },
+  type Count = fn(&[u8], &mut [u8]) -> usize;
+  let counts: [Count; 6] = [
+    |bytes, _| StartCodes::by(bytes, Kernel::Scalar).count(),
+    |bytes, _| StartCodes::by(bytes, Kernel::Neon).count(),
+    |bytes, _| counted(bytes, Kernel::Scalar),
+    |bytes, _| counted(bytes, Kernel::Neon),
+    |bytes, room| rewritten(bytes, Kernel::Scalar, room),
+    |bytes, room| rewritten(bytes, Kernel::Neon, room),
   ];
 
   let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
@@ -455,33 +465,52 @@ fn the_kernels_timed_against_each_other() {
   }
 
   println!(
-    "{:<28} {:>9} {:>9} {:>7}   {:>9} {:>9} {:>7}",
-    "GiB/s, the fastest of 30", "codes", "by NEON", "gain", "units", "by NEON", "gain"
+    "{:<26} {:>7} {:>7} {:>7}  {:>7} {:>7} {:>7}  {:>7} {:>7} {:>7}",
+    "GiB/s, the fastest of 30",
+    "codes",
+    "by NEON",
+    "gain",
+    "units",
+    "by NEON",
+    "gain",
+    "rewrite",
+    "by NEON",
+    "gain"
   );
   for (name, bytes) in &cases {
-    let answers = [counts[0](bytes), counts[2](bytes)];
+    // A rewrite is no longer than its stream and a byte a code of three.
+    let mut room = vec![0_u8; bytes.len() + bytes.len() / 3 + 1];
+    let answers = [
+      counts[0](bytes, &mut room),
+      counts[2](bytes, &mut room),
+      counts[4](bytes, &mut room),
+    ];
     // Some 16 MiB a run, so that a run outlasts the clock's grain.
     let passes = ((16 << 20) / bytes.len()).max(1);
-    let mut best = [f64::MAX; 4];
+    let mut best = [f64::MAX; 6];
     for _ in 0..30 {
       for (index, count) in counts.iter().enumerate() {
         let start = Instant::now();
         for _ in 0..passes {
-          assert_eq!(count(black_box(bytes)), answers[index / 2], "{name}");
+          assert_eq!(
+            count(black_box(bytes), &mut room),
+            answers[index / 2],
+            "{name}"
+          );
         }
         best[index] = best[index].min(start.elapsed().as_secs_f64() / passes as f64);
       }
     }
     let rate = |spent: f64| bytes.len() as f64 / spent / (1_u64 << 30) as f64;
-    println!(
-      "{:<28} {:>9.2} {:>9.2} {:>6.2}x   {:>9.2} {:>9.2} {:>6.2}x",
-      name,
-      rate(best[0]),
-      rate(best[1]),
-      best[0] / best[1],
-      rate(best[2]),
-      rate(best[3]),
-      best[2] / best[3],
-    );
+    let mut line = format!("{name:<26}");
+    for pair in best.chunks(2) {
+      line += &format!(
+        " {:>7.2} {:>7.2} {:>6.2}x ",
+        rate(pair[0]),
+        rate(pair[1]),
+        pair[0] / pair[1]
+      );
+    }
+    println!("{}", line.trim_end());
   }
 }
