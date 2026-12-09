@@ -3,7 +3,10 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
-#![forbid(unsafe_code)]
+// Denied, not forbidden: one module may lift it, for the one call Rust
+// names `unsafe` in it — the dispatch to a kernel compiled for a target
+// feature, once that feature is known present (`nal::scan`).
+#![deny(unsafe_code)]
 #![allow(clippy::type_complexity)]
 
 // Workspace pattern (mirrors mediatime / colconv / scenesdetect) — alias

@@ -570,8 +570,23 @@
 //!
 //! The citations are FFmpeg 9.0.1's sources, and Rec. ITU-T H.264 (V16,
 //! 06/2026) and H.265 (V11, 01/2026) by clause.
+//!
+//! # Annex B, and the configuration records
+//!
+//! Three modules stand beside the reading, each of pure functions over
+//! bytes: they perform no I/O, allocate nothing and know nothing of
+//! FFmpeg. [`scan`] finds the start codes; [`annexb`] splits an Annex B
+//! stream into its NAL units and writes them behind lengths, the size
+//! counted first; [`record`] makes the `avcC`, `hvcC` and `vvcC` of
+//! ISO/IEC 14496-15 of a stream's parameter sets, likewise in two steps.
+//! Together they are what a writer of MP4, Matroska or FLV needs of an
+//! encoder's Annex B output. Their citations are FFmpeg 9.0.2's sources.
 
 use core::fmt;
+
+pub mod annexb;
+pub mod record;
+pub mod scan;
 
 /// The codecs whose bitstream [`NalStream`] reads.
 ///

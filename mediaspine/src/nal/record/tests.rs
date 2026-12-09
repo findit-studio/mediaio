@@ -1,0 +1,1769 @@
+//! The laws of the configuration records: each record against the one
+//! FFmpeg's own muxer wrote of a real encoder's parameter sets, the two
+//! passes against each other, a record's sameness against its bytes, every
+//! refusal by its name, and the three places the parameter sets are read by
+//! the standard where FFmpeg's writer reads them otherwise.
+
+use std::{vec, vec::Vec};
+
+use super::{super::annexb, *};
+
+/// The bytes a string of hexadecimal digits writes.
+fn hex(digits: &str) -> Vec<u8> {
+  let nibbles: Vec<u8> = digits
+    .chars()
+    .map(|digit| digit.to_digit(16).expect("a hexadecimal digit") as u8)
+    .collect();
+  assert!(nibbles.len().is_multiple_of(2), "a whole byte a pair");
+  nibbles
+    .chunks(2)
+    .map(|pair| pair[0] << 4 | pair[1])
+    .collect()
+}
+
+/// A record's kind, and whether its parameter sets' arrays are declared
+/// complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+  Avcc,
+  Hvcc { complete: bool },
+  Vvcc { complete: bool },
+}
+
+/// A record of any kind.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+enum Made<'a> {
+  Avcc(Avcc<'a>),
+  Hvcc(Hvcc<'a>),
+  Vvcc(Vvcc<'a>),
+}
+
+impl Kind {
+  fn of(self, config: &[u8]) -> Result<Made<'_>, RecordError> {
+    Ok(match self {
+      Self::Avcc => Made::Avcc(Avcc::of(config)?),
+      Self::Hvcc { complete } => Made::Hvcc(Hvcc::of(config, complete)?),
+      Self::Vvcc { complete } => Made::Vvcc(Vvcc::of(config, complete)?),
+    })
+  }
+
+  /// The record's bytes, or what refuses the configuration.
+  fn record(self, config: &[u8]) -> Result<Vec<u8>, RecordError> {
+    self.of(config).map(|made| made.bytes())
+  }
+
+  /// The refusal of `config`.
+  fn refusal(self, config: &[u8]) -> RecordError {
+    self
+      .record(config)
+      .expect_err("the configuration is refused")
+  }
+}
+
+impl Made<'_> {
+  fn len(&self) -> usize {
+    match self {
+      Self::Avcc(record) => record.len(),
+      Self::Hvcc(record) => record.len(),
+      Self::Vvcc(record) => record.len(),
+    }
+  }
+
+  fn is_empty(&self) -> bool {
+    match self {
+      Self::Avcc(record) => record.is_empty(),
+      Self::Hvcc(record) => record.is_empty(),
+      Self::Vvcc(record) => record.is_empty(),
+    }
+  }
+
+  fn write(&self, out: &mut [u8]) -> Result<usize, ShortBuffer> {
+    match self {
+      Self::Avcc(record) => record.write(out),
+      Self::Hvcc(record) => record.write(out),
+      Self::Vvcc(record) => record.write(out),
+    }
+  }
+
+  fn feed(&self, sink: impl FnMut(&[u8])) {
+    match self {
+      Self::Avcc(record) => record.feed(sink),
+      Self::Hvcc(record) => record.feed(sink),
+      Self::Vvcc(record) => record.feed(sink),
+    }
+  }
+
+  fn same_record(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Avcc(record), Self::Avcc(other)) => record.same_record(other),
+      (Self::Hvcc(record), Self::Hvcc(other)) => record.same_record(other),
+      (Self::Vvcc(record), Self::Vvcc(other)) => record.same_record(other),
+      _ => panic!("two records of one kind"),
+    }
+  }
+
+  /// The record, written: into a buffer longer than it by a few bytes,
+  /// which are held untouched, and its length held to what was counted.
+  fn bytes(&self) -> Vec<u8> {
+    const PAST: usize = 5;
+    let len = self.len();
+    let mut out = vec![0xA5_u8; len + PAST];
+    assert_eq!(self.write(&mut out), Ok(len), "the length written");
+    assert_eq!(out[len..], [0xA5; PAST], "nothing past the record touched");
+    out.truncate(len);
+    out
+  }
+}
+
+/// Bits as the standards' syntax writes them.
+#[derive(Clone, Default)]
+struct Syntax(Vec<bool>);
+
+impl Syntax {
+  /// `u(n)`.
+  fn u(mut self, value: u64, count: u32) -> Self {
+    for bit in (0..count).rev() {
+      self.0.push((value >> bit) & 1 == 1);
+    }
+    self
+  }
+
+  /// `ue(v)`.
+  fn ue(self, value: u32) -> Self {
+    let code = u64::from(value) + 1;
+    let len = 64 - code.leading_zeros();
+    self.u(0, len - 1).u(code, len)
+  }
+
+  /// Zeros to the byte's end.
+  fn aligned(mut self) -> Self {
+    while !self.0.len().is_multiple_of(8) {
+      self.0.push(false);
+    }
+    self
+  }
+
+  /// The syntax so far, `more` applied to it `count` times.
+  fn times(self, count: u32, more: impl Fn(Self) -> Self) -> Self {
+    (0..count).fold(self, |syntax, _| more(syntax))
+  }
+
+  /// The RBSP: its stop bit and zeros to its byte's end.
+  fn rbsp(mut self) -> Vec<u8> {
+    self.0.push(true);
+    self
+      .aligned()
+      .0
+      .chunks(8)
+      .map(|byte| byte.iter().fold(0, |acc, &bit| (acc << 1) | u8::from(bit)))
+      .collect()
+  }
+}
+
+/// A NAL unit of `header` and the RBSP `syntax` writes, an emulation
+/// prevention byte before every byte of 3 or less that two zeros precede.
+fn unit(header: &[u8], syntax: Syntax) -> Vec<u8> {
+  let mut out = header.to_vec();
+  let mut zeros = 0;
+  for byte in syntax.rbsp() {
+    if zeros >= 2 && byte <= 3 {
+      out.push(3);
+      zeros = 0;
+    }
+    out.push(byte);
+    zeros = if byte == 0 { zeros + 1 } else { 0 };
+  }
+  out
+}
+
+/// `units`, each behind a start code of `zeros` zeros and a one.
+fn coded(units: &[&[u8]], zeros: usize) -> Vec<u8> {
+  let mut out = Vec::new();
+  for unit in units {
+    out.extend(core::iter::repeat_n(0, zeros));
+    out.push(1);
+    out.extend_from_slice(unit);
+  }
+  out
+}
+
+/// `units`, each behind a four-byte start code.
+fn annex_b(units: &[&[u8]]) -> Vec<u8> {
+  coded(units, 3)
+}
+
+/// `count` copies of `unit`.
+fn copies(unit: &[u8], count: usize) -> Vec<&[u8]> {
+  vec![unit; count]
+}
+
+/// A unit of `header` and as many bytes of 0x11 after it as make `len`.
+fn sized(header: &[u8], len: usize) -> Vec<u8> {
+  let mut unit = header.to_vec();
+  unit.resize(len, 0x11);
+  unit
+}
+
+/// Each encoder's Annex B configuration and the record FFmpeg's own muxer
+/// wrote of it (`ffmpeg -i <the elementary stream> -c copy`, FFmpeg 9.0.2;
+/// the record read back off the file's sample entry): x264's and x265's
+/// through FFmpeg's `libx264` and `libx265`, Apple VideoToolbox's (`vt_`)
+/// through `h264_videotoolbox` and `hevc_videotoolbox`, and VVenC 1.13.1's
+/// through `vvencapp`. A complete `hvcC` is MP4's under `hvc1` and an
+/// incomplete one under `hev1`; a complete `vvcC` MP4's under `vvc1` and an
+/// incomplete one under `vvi1`.
+const VECTORS: &[(&str, Kind, &str, &str)] = &[
+  (
+    "x264_baseline",
+    Kind::Avcc,
+    "000000016742c00bd902c4ec0440000003004000000c83c50a92000000000168cb83cb20",
+    "0142c00bffe100166742c00bd902c4ec0440000003004000000c83c50a9201000568cb83cb20",
+  ),
+  (
+    "x264_main",
+    Kind::Avcc,
+    "00000001674d400beca162760220000003002000000641e28532c0000000000168ebe3cb20",
+    "014d400bffe10017674d400beca162760220000003002000000641e28532c001000568ebe3cb20",
+  ),
+  (
+    "x264_high",
+    Kind::Avcc,
+    "000000016764000bacd942c4ec0440000003004000000c83c50a6580000000000168ebe3cb22c0",
+    "0164000bffe100186764000bacd942c4ec0440000003004000000c83c50a658001000668ebe3cb22c0fdf8f8\
+     00",
+  ),
+  (
+    "x264_high10",
+    Kind::Avcc,
+    "00000001676e000ba6cd942c4ec044000003000400000300c83c50a658000000000168ebe3cb22c0",
+    "016e000bffe10019676e000ba6cd942c4ec044000003000400000300c83c50a65801000668ebe3cb22c0fdfa\
+     fa00",
+  ),
+  (
+    "x264_high422_10",
+    Kind::Avcc,
+    "00000001677a000bb6cd942c4ec044000003000400000300c83c50a658000000000168ebe3cb22c0",
+    "017a000bffe10019677a000bb6cd942c4ec044000003000400000300c83c50a65801000668ebe3cb22c0fefa\
+     fa00",
+  ),
+  (
+    "x264_high444",
+    Kind::Avcc,
+    "0000000167f4000b919b28589d80880000030008000003019078a14cb0000000000168ebe3c44844",
+    "01f4000bffe1001967f4000b919b28589d80880000030008000003019078a14cb001000668ebe3c44844fff8\
+     f800",
+  ),
+  (
+    "x264_gray",
+    Kind::Avcc,
+    "000000016764000bf3650b13b016c80000030008000003019078a14cb0000000000168ebe3cb22c0",
+    "0164000bffe100196764000bf3650b13b016c80000030008000003019078a14cb001000668ebe3cb22c0fcf8\
+     f800",
+  ),
+  (
+    "x264_cqm_jvt",
+    Kind::Avcc,
+    "000000016764000bacd942c4ec0440000003004000000c83c50a6580000000000168ebe3cb3002c0",
+    "0164000bffe100186764000bacd942c4ec0440000003004000000c83c50a658001000768ebe3cb3002c0fdf8\
+     f800",
+  ),
+  (
+    "x264_vui",
+    Kind::Avcc,
+    "000000016764000dacd942c4ec05a808080a00000300020000030064c04003d08000f425261803c50a658000\
+     0000000168ebe3cb22c0",
+    "0164000dffe100276764000dacd942c4ec05a808080a00000300020000030064c04003d08000f425261803c5\
+     0a658001000668ebe3cb22c0fdf8f800",
+  ),
+  (
+    "vt_h264",
+    Kind::Avcc,
+    "000000012764000cac568304f89d000000000128ee3cb000",
+    "0164000cffe1000a2764000cac568304f89d01000428ee3cb0fdf8f800",
+  ),
+  (
+    "vt_h264_baseline",
+    Kind::Avcc,
+    "000000012742000cab41827c4e80000000000128ce3c8000",
+    "0142000cffe1000a2742000cab41827c4e8001000428ce3c80",
+  ),
+  (
+    "x265_main",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff01600000030090000003000003003c95980900000000014201010160000003009000\
+     0003000003003ca0162024596566924caf016808000003000800000300c84000000000014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003\
+     000003003c959809a10001002a42010101600000030090000003000003003ca0162024596566924caf016808\
+     000003000800000300c840a2000100074401c172b46240",
+  ),
+  (
+    "x265_main",
+    Kind::Hvcc { complete: false },
+    "0000000140010c01ffff01600000030090000003000003003c95980900000000014201010160000003009000\
+     0003000003003ca0162024596566924caf016808000003000800000300c84000000000014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800000f03200001001840010c01ffff01600000030090000003\
+     000003003c959809210001002a42010101600000030090000003000003003ca0162024596566924caf016808\
+     000003000800000300c84022000100074401c172b46240",
+  ),
+  (
+    "x265_main10",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff02200000030090000003000003003c95980900000000014201010220000003009000\
+     0003000003003ca01620244d96566924caf0168080000003008000000c8400000000014401c172b46240",
+    "0102200000009000000000003cf000fcfdfafa00000f03a00001001840010c01ffff02200000030090000003\
+     000003003c959809a10001002942010102200000030090000003000003003ca01620244d96566924caf01680\
+     80000003008000000c84a2000100074401c172b46240",
+  ),
+  (
+    "x265_hdr10",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff02200000030090000003000003003c95980900000000014201010220000003009000\
+     0003000003003ca01620244d96566924caf016a122012080000003008000000c8400000000014401c172b462\
+     40",
+    "0102200000009000000000003cf000fcfdfafa00000f03a00001001840010c01ffff02200000030090000003\
+     000003003c959809a10001002c42010102200000030090000003000003003ca01620244d96566924caf016a1\
+     22012080000003008000000c84a2000100074401c172b46240",
+  ),
+  (
+    "x265_444_12",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff040800000300980800000300003c9598090000000001420101040800000300980800\
+     000300003c9002c40488a52cacd24995e02d01000003000100000300190800000000014401c172860c4624",
+    "0104080000009808000000003cf000fcfffcfc00000f03a00001001740010c01ffff04080000030098080000\
+     0300003c959809a10001002a420101040800000300980800000300003c9002c40488a52cacd24995e02d0100\
+     00030001000003001908a2000100084401c172860c4624",
+  ),
+  (
+    "x265_gray",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff0408000003009fc800000300003c95980900000000014201010408000003009fc800\
+     000300003cc058809165959a4932bc05b0200000030020000003032100000000014401c172b46240",
+    "0104080000009fc8000000003cf000fcfcf8f800000f03a00001001740010c01ffff0408000003009fc80000\
+     0300003c959809a1000100284201010408000003009fc800000300003cc058809165959a4932bc05b0200000\
+     0300200000030321a2000100074401c172b46240",
+  ),
+  (
+    "x265_wpp",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff01600000030090000003000003003c95980900000000014201010160000003009000\
+     0003000003003ca0162024596566924caf016808000003000800000300c84000000000014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003\
+     000003003c959809a10001002a42010101600000030090000003000003003ca0162024596566924caf016808\
+     000003000800000300c840a2000100074401c172b46240",
+  ),
+  (
+    "x265_nowpp",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff01600000030090000003000003003c95980900000000014201010160000003009000\
+     0003000003003ca0162024596566924caf016808000003000800000300c84000000000014401c172b42240",
+    "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003\
+     000003003c959809a10001002a42010101600000030090000003000003003ca0162024596566924caf016808\
+     000003000800000300c840a2000100074401c172b42240",
+  ),
+  (
+    "x265_hrd",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff01600000030090000003000003003c95980900000000014201010160000003009000\
+     0003000003003ca0162024596566924caf016808000003000800000300cb0064b2f000f420003d0910000000\
+     00014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003\
+     000003003c959809a10001003442010101600000030090000003000003003ca0162024596566924caf016808\
+     000003000800000300cb0064b2f000f420003d0910a2000100074401c172b46240",
+  ),
+  (
+    "x265_temporal",
+    Kind::Hvcc { complete: true },
+    "0000000140010c04ffff01600000030090000003000003003c00009594aca565024000000000014201040160\
+     0000030090000003000003003c0000a01620245965652b295964932bc05a0200000300020000030032100000\
+     0000014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800001b03a00001001e40010c04ffff01600000030090000003\
+     000003003c00009594aca5650240a10001002f42010401600000030090000003000003003c0000a016202459\
+     65652b295964932bc05a020000030002000003003210a2000100074401c172b46240",
+  ),
+  (
+    "x265_temporal",
+    Kind::Hvcc { complete: false },
+    "0000000140010c04ffff01600000030090000003000003003c00009594aca565024000000000014201040160\
+     0000030090000003000003003c0000a01620245965652b295964932bc05a0200000300020000030032100000\
+     0000014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800001b03200001001e40010c04ffff01600000030090000003\
+     000003003c00009594aca5650240210001002f42010401600000030090000003000003003c0000a016202459\
+     65652b295964932bc05a02000003000200000300321022000100074401c172b46240",
+  ),
+  (
+    "x265_scaling",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff01600000030090000003000003003c95980900000000014201010160000003009000\
+     0003000003003ca0162024596566924e5780b404000003000400000300642000000000014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003\
+     000003003c959809a10001002a42010101600000030090000003000003003ca0162024596566924e5780b404\
+     0000030004000003006420a2000100074401c172b46240",
+  ),
+  (
+    "x265_ltr",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff01600000030090000003000003003c95980900000000014201010160000003009000\
+     0003000003003ca0162024596566924caf016808000003000800000300c84000000000014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003\
+     000003003c959809a10001002a42010101600000030090000003000003003ca0162024596566924caf016808\
+     000003000800000300c840a2000100074401c172b46240",
+  ),
+  (
+    "x265_noamp_pcm",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff01600000030090000003000003003c95980900000000014201010160000003009000\
+     0003000003003ca0162024596566924d2b016808000003000800000300c84000000000014401c172b46240",
+    "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003\
+     000003003c959809a10001002a42010101600000030090000003000003003ca0162024596566924d2b016808\
+     000003000800000300c840a2000100074401c172b46240",
+  ),
+  (
+    "x265_interlace",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff01600000030040000003000003003c95980900000000014201010160000003004000\
+     0003000003003ca0162024596566924caf016868000003000800000300c84000000000014401c172b46240",
+    "0101600000004000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030040000003\
+     000003003c959809a10001002a42010101600000030040000003000003003ca0162024596566924caf016868\
+     000003000800000300c840a2000100074401c172b46240",
+  ),
+  (
+    "vt_hevc",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff016000000300b0000003000003003c1702400000000001420101016000000300b000\
+     0003000003003ca016202458817b916452ffcb9fc4feb016a04040401000000000014401c072f4536400",
+    "010160000000b000000000003cf000fcfdf8f800000f03a00001001840010c01ffff016000000300b0000003\
+     000003003c170240a100010028420101016000000300b0000003000003003ca016202458817b916452ffcb9f\
+     c4feb016a040404010a2000100074401c072f45364",
+  ),
+  (
+    "vt_hevc",
+    Kind::Hvcc { complete: false },
+    "0000000140010c01ffff016000000300b0000003000003003c1702400000000001420101016000000300b000\
+     0003000003003ca016202458817b916452ffcb9fc4feb016a04040401000000000014401c072f4536400",
+    "010160000000b000000000003cf000fcfdf8f800000f03200001001840010c01ffff016000000300b0000003\
+     000003003c1702402100010028420101016000000300b0000003000003003ca016202458817b916452ffcb9f\
+     c4feb016a04040401022000100074401c072f45364",
+  ),
+  (
+    "vt_hevc_main10",
+    Kind::Hvcc { complete: true },
+    "0000000140010c01ffff022000000300b0000003000003003c1702400000000001420101022000000300b000\
+     0003000003003ca01620244d8817b916452ffcb9fc4feb016a0404040100000000014401c072f4536400",
+    "010220000000b000000000003cf000fcfdfafa00000f03a00001001840010c01ffff022000000300b0000003\
+     000003003c170240a100010028420101022000000300b0000003000003003ca01620244d8817b916452ffcb9\
+     fc4feb016a04040401a2000100074401c072f45364",
+  ),
+  (
+    "vvenc_default",
+    Kind::Vvcc { complete: true },
+    "00000001007900ab0220800000805880911a801cdffeb084d958c10209c00ca0c5842183110819220d487a3d\
+     5a92f249a92c9116a22f1126a22452444992224d4659210b5085e10bd5a92f25ea19418b100c588081081010\
+     2a102020690810102c408081104040b2080812101064081108102c8408122041a081241070832045a1049087\
+     10d09723950cc118f140000003004000000646200000000001008100002c404888907d0400",
+    "ff00655f01022080000000b000900000028f00010094007900ab0220800000805880911a801cdffeb084d958\
+     c10209c00ca0c5842183110819220d487a3d5a92f249a92c9116a22f1126a22452444992224d4659210b5085\
+     e10bd5a92f25ea19418b100c5880810810102a102020690810102c408081104040b208081210106408110810\
+     2c8408122041a081241070832045a104908710d09723950cc118f14000000300400000064620900001000b00\
+     8100002c404888907d04",
+  ),
+  (
+    "vvenc_default",
+    Kind::Vvcc { complete: false },
+    "00000001007900ab0220800000805880911a801cdffeb084d958c10209c00ca0c5842183110819220d487a3d\
+     5a92f249a92c9116a22f1126a22452444992224d4659210b5085e10bd5a92f25ea19418b100c588081081010\
+     2a102020690810102c408081104040b2080812101064081108102c8408122041a081241070832045a1049087\
+     10d09723950cc118f140000003004000000646200000000001008100002c404888907d0400",
+    "ff00655f01022080000000b000900000020f00010094007900ab0220800000805880911a801cdffeb084d958\
+     c10209c00ca0c5842183110819220d487a3d5a92f249a92c9116a22f1126a22452444992224d4659210b5085\
+     e10bd5a92f25ea19418b100c5880810810102a102020690810102c408081104040b208081210106408110810\
+     2c8408122041a081241070832045a104908710d09723950cc118f14000000300400000064620100001000b00\
+     8100002c404888907d04",
+  ),
+];
+
+/// The vectors' configurations of the family `kind` is of.
+fn configurations(kind: Kind) -> Vec<Vec<u8>> {
+  let mut configurations: Vec<Vec<u8>> = Vec::new();
+  for &(_, of, config, _) in VECTORS {
+    let config = hex(config);
+    if core::mem::discriminant(&of) == core::mem::discriminant(&kind)
+      && !configurations.contains(&config)
+    {
+      configurations.push(config);
+    }
+  }
+  configurations
+}
+
+/// The kinds the laws run over.
+const KINDS: [Kind; 5] = [
+  Kind::Avcc,
+  Kind::Hvcc { complete: true },
+  Kind::Hvcc { complete: false },
+  Kind::Vvcc { complete: true },
+  Kind::Vvcc { complete: false },
+];
+
+#[test]
+fn every_record_is_the_one_ffmpeg_writes() {
+  for &(name, kind, config, record) in VECTORS {
+    assert_eq!(
+      kind.record(&hex(config)),
+      Ok(hex(record)),
+      "{name}, {kind:?}"
+    );
+  }
+}
+
+/// The vectors cover each kind, and each encoder the corpus names.
+#[test]
+fn the_vectors_cover_every_kind_and_encoder() {
+  for kind in KINDS {
+    assert!(VECTORS.iter().any(|&(_, of, ..)| of == kind), "{kind:?}");
+  }
+  for encoder in ["x264_", "x265_", "vt_h264", "vt_hevc", "vvenc_"] {
+    assert!(
+      VECTORS.iter().any(|(name, ..)| name.starts_with(encoder)),
+      "{encoder}"
+    );
+  }
+}
+
+#[test]
+fn a_record_is_never_empty_and_a_shorter_buffer_is_refused() {
+  for &(name, kind, config, _) in VECTORS {
+    let config = hex(config);
+    let made = kind.of(&config).expect("a record");
+    let len = made.len();
+    assert!(!made.is_empty() && len > 0, "{name}");
+    let mut short = vec![0xA5_u8; len - 1];
+    let refused = made.write(&mut short).expect_err("a shorter buffer");
+    assert_eq!((refused.need(), refused.have()), (len, len - 1), "{name}");
+    assert!(
+      short.iter().all(|&byte| byte == 0xA5),
+      "{name}: nothing written"
+    );
+  }
+}
+
+/// A record handed to a sink is the record written, in order, and its runs
+/// come to its length.
+#[test]
+fn a_record_fed_is_the_record_written() {
+  for &(name, kind, config, _) in VECTORS {
+    let config = hex(config);
+    let made = kind.of(&config).expect("a record");
+    let mut fed = Vec::new();
+    made.feed(|bytes| fed.extend_from_slice(bytes));
+    assert_eq!(fed, made.bytes(), "{name}, {kind:?}");
+  }
+}
+
+/// Configurations that differ from `config` in what a record does not hold,
+/// and ones that differ in what it does: its units behind three-byte start
+/// codes, and behind five; each unit with zeros after it; a unit no record
+/// keeps before them and after; the units in the reverse order; the
+/// configuration twice; and its last unit's last byte another.
+fn variants(config: &[u8], dropped: &[u8]) -> Vec<Vec<u8>> {
+  let units: Vec<&[u8]> = annexb::units(config).collect();
+  let padded: Vec<Vec<u8>> = units
+    .iter()
+    .map(|unit| [unit, &[0_u8, 0][..]].concat())
+    .collect();
+  let padded: Vec<&[u8]> = padded.iter().map(Vec::as_slice).collect();
+  let reversed: Vec<&[u8]> = units.iter().rev().copied().collect();
+  let mut changed: Vec<Vec<u8>> = units.iter().map(|unit| unit.to_vec()).collect();
+  if let Some(byte) = changed.last_mut().and_then(|unit| unit.last_mut()) {
+    *byte ^= 0x40;
+  }
+  let changed: Vec<&[u8]> = changed.iter().map(Vec::as_slice).collect();
+  vec![
+    config.to_vec(),
+    coded(&units, 2),
+    coded(&units, 4),
+    annex_b(&padded),
+    annex_b(&[&[dropped][..], &units[..], &[dropped][..]].concat()),
+    annex_b(&reversed),
+    annex_b(&[&units[..], &units[..]].concat()),
+    annex_b(&changed),
+  ]
+}
+
+/// Two configurations are of the same record exactly where the records
+/// written of them are the same bytes — over every pair of the vectors'
+/// configurations and their variants, of each kind.
+#[test]
+fn two_configurations_are_the_same_record_where_their_bytes_are() {
+  for kind in KINDS {
+    // A unit no record of the kind keeps: an access unit delimiter.
+    let dropped: &[u8] = match kind {
+      Kind::Avcc => &[0x09, 0xF0],
+      Kind::Hvcc { .. } => &[0x46, 0x01, 0x50],
+      Kind::Vvcc { .. } => &[0x00, 0xA1, 0x18],
+    };
+    let mut configurations = configurations(kind);
+    // Fewer under Miri, which runs every pair a thousand times slower.
+    if cfg!(miri) {
+      configurations.truncate(2);
+    }
+    let family: Vec<Vec<u8>> = configurations
+      .iter()
+      .flat_map(|config| variants(config, dropped))
+      .collect();
+    let made: Vec<(Made<'_>, Vec<u8>)> = family
+      .iter()
+      .filter_map(|config| kind.of(config).ok())
+      .map(|made| {
+        let bytes = made.bytes();
+        (made, bytes)
+      })
+      .collect();
+    // The start codes, the zeros and the dropped unit change no record.
+    assert!(
+      made.len() >= configurations.len() * 5,
+      "{kind:?}: the variants make records"
+    );
+    let (mut same, mut other) = (0, 0);
+    for (record, bytes) in &made {
+      for (against, against_bytes) in &made {
+        let expected = bytes == against_bytes;
+        assert_eq!(record.same_record(against), expected, "{kind:?}");
+        if expected {
+          same += 1;
+        } else {
+          other += 1;
+        }
+      }
+    }
+    assert!(
+      same > made.len() && other > 0,
+      "{kind:?}: pairs of both sorts, {same} and {other}"
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  H.264
+// ---------------------------------------------------------------------------
+
+/// An H.264 SPS of `profile`, of the chroma format and bit depths less 8
+/// its syntax writes where the profile writes them.
+fn avc_sps(profile: u8, chroma: u32, luma: u32, chroma_depth: u32) -> Vec<u8> {
+  let mut syntax = Syntax::default()
+    .u(u64::from(profile), 8)
+    .u(0, 8)
+    .u(31, 8)
+    .ue(0);
+  if ![66, 77, 88].contains(&profile) {
+    syntax = syntax.ue(chroma);
+    if chroma == 3 {
+      syntax = syntax.u(0, 1);
+    }
+    syntax = syntax.ue(luma).ue(chroma_depth).u(0, 2);
+  }
+  unit(&[0x67], syntax.ue(0).ue(0).ue(0))
+}
+
+const AVC_PPS: &[u8] = &[0x68, 0xCE, 0x3C, 0x80];
+
+#[test]
+fn avcc_reads_the_first_sps_alone() {
+  let config = annex_b(&[
+    &avc_sps(100, 2, 2, 1),
+    &[0x67, 0x64],
+    AVC_PPS,
+    &[0x6D, 0xAA],
+  ]);
+  let record = Kind::Avcc.record(&config).expect("a record");
+  let first = avc_sps(100, 2, 2, 1);
+  let mut expected = vec![1, 100, 0, 31, 0xFF, 0xE2, 0, first.len() as u8];
+  expected.extend_from_slice(&first);
+  expected.extend_from_slice(&[0, 2, 0x67, 0x64]);
+  expected.extend_from_slice(&[1, 0, 4]);
+  expected.extend_from_slice(AVC_PPS);
+  // 4:2:2, ten bits of luma and nine of chroma, and the SPS extension.
+  expected.extend_from_slice(&[0xFE, 0xFA, 0xF9, 1, 0, 2, 0x6D, 0xAA]);
+  assert_eq!(record, expected);
+}
+
+/// A profile whose SPS writes no chroma format ends its record at its PPSs,
+/// and holds no SPS extension; one FFmpeg's writer does not list among
+/// those that write it — 135 — is written 4:2:0 at eight bits.
+#[test]
+fn avcc_writes_the_format_its_profile_writes() {
+  let plain = annex_b(&[&avc_sps(66, 0, 0, 0), AVC_PPS, &[0x6D, 0xAA]]);
+  let record = Kind::Avcc.record(&plain).expect("a record");
+  assert_eq!(record.last(), AVC_PPS.last(), "ended at its PPS");
+  let unlisted = annex_b(&[&[0x67, 135, 0, 31, 0xFF, 0xFF], AVC_PPS]);
+  let record = Kind::Avcc.record(&unlisted).expect("a record");
+  assert_eq!(record[record.len() - 4..], [0xFD, 0xF8, 0xF8, 0]);
+}
+
+#[test]
+fn avcc_leaves_out_every_other_unit() {
+  let sets = annex_b(&[&avc_sps(66, 0, 0, 0), AVC_PPS]);
+  let among = annex_b(&[
+    &[0x09, 0xF0],
+    &avc_sps(66, 0, 0, 0),
+    &[0x06, 0x05, 0x01, 0x80],
+    &[],
+    AVC_PPS,
+    &[0x65, 0x88, 0x84],
+  ]);
+  assert_eq!(Kind::Avcc.record(&among), Kind::Avcc.record(&sets));
+}
+
+#[test]
+fn avcc_refuses_by_name() {
+  use RecordError as E;
+  use UnitKind::{Pps, Sps, SpsExtension};
+  let sps = avc_sps(66, 0, 0, 0);
+  let refusal = |units: &[&[u8]]| Kind::Avcc.refusal(&annex_b(units));
+  assert_eq!(
+    Kind::Avcc.refusal(&[1, 0x64, 0, 0x1F, 0xFF, 0xE1]),
+    E::NotAnnexB
+  );
+  assert_eq!(Kind::Avcc.refusal(&[]), E::NotAnnexB);
+  assert_eq!(refusal(&[AVC_PPS]), E::Missing(Sps));
+  assert_eq!(refusal(&[&sps]), E::Missing(Pps));
+  // A configuration that opens on a start code and holds no unit.
+  assert_eq!(Kind::Avcc.refusal(&[0, 0, 1]), E::Missing(Sps));
+
+  let many = |unit: &[u8], count: usize, other: &[u8]| {
+    Kind::Avcc.record(&annex_b(&[&copies(unit, count)[..], &[other][..]].concat()))
+  };
+  assert!(many(&sps, 31, AVC_PPS).is_ok());
+  assert_eq!(
+    many(&sps, 32, AVC_PPS),
+    Err(E::TooMany {
+      kind: Sps,
+      most: 31
+    })
+  );
+  assert!(many(AVC_PPS, 255, &sps).is_ok());
+  assert_eq!(
+    many(AVC_PPS, 256, &sps),
+    Err(E::TooMany {
+      kind: Pps,
+      most: 255
+    })
+  );
+  let extension = [0x6D, 0xAA];
+  let high = annex_b(&[&avc_sps(100, 1, 0, 0), AVC_PPS]);
+  let extended =
+    |count: usize| Kind::Avcc.record(&[&high[..], &annex_b(&copies(&extension, count))].concat());
+  assert!(extended(255).is_ok());
+  assert_eq!(
+    extended(256),
+    Err(E::TooMany {
+      kind: SpsExtension,
+      most: 255
+    })
+  );
+
+  // A unit of the record's 16-bit length, and one byte past it.
+  let long = |len: usize| Kind::Avcc.record(&annex_b(&[&sized(&[0x67, 66, 0, 31], len), AVC_PPS]));
+  assert!(long(65_535).is_ok());
+  assert_eq!(
+    long(65_536),
+    Err(E::UnitTooLong {
+      kind: Sps,
+      len: 65_536
+    })
+  );
+  assert_eq!(
+    refusal(&[&sps, &sized(&[0x68], 65_536)]),
+    E::UnitTooLong {
+      kind: Pps,
+      len: 65_536
+    }
+  );
+
+  // An SPS that ends before its level, and one before the format its
+  // profile writes.
+  assert_eq!(refusal(&[&[0x67, 66, 0], AVC_PPS]), E::Truncated(Sps));
+  assert_eq!(refusal(&[&[0x67, 100, 0, 31], AVC_PPS]), E::Truncated(Sps));
+  assert_eq!(
+    refusal(&[&[0x67, 100, 0, 31, 0x80], AVC_PPS]),
+    E::Truncated(Sps)
+  );
+  let invalid = |field| E::Invalid { kind: Sps, field };
+  assert_eq!(
+    refusal(&[&avc_sps(100, 4, 0, 0), AVC_PPS]),
+    invalid(Field::ChromaFormat)
+  );
+  assert_eq!(
+    refusal(&[&avc_sps(100, 1, 7, 0), AVC_PPS]),
+    invalid(Field::BitDepth)
+  );
+  assert_eq!(
+    refusal(&[&avc_sps(100, 1, 0, 7), AVC_PPS]),
+    invalid(Field::BitDepth)
+  );
+  assert!(
+    Kind::Avcc
+      .record(&annex_b(&[&avc_sps(100, 3, 6, 6), AVC_PPS]))
+      .is_ok()
+  );
+  // An Exp-Golomb code of 32 leading zeros.
+  assert_eq!(
+    refusal(&[&[0x67, 100, 0, 31, 0, 0, 0, 0, 0x80], AVC_PPS]),
+    invalid(Field::ExpGolomb)
+  );
+}
+
+// ---------------------------------------------------------------------------
+//  HEVC
+// ---------------------------------------------------------------------------
+
+/// An HEVC NAL unit header of `kind`, of the layer `layer`.
+fn hevc_header(kind: u8, layer: u8) -> [u8; 2] {
+  [kind << 1 | layer >> 5, (layer & 0x1F) << 3 | 1]
+}
+
+/// `profile_tier_level(1, sub_layers)` (H.265, 7.3.3): Main at level 3.1,
+/// no sub-layer's profile or level.
+fn hevc_ptl(syntax: Syntax, sub_layers: u32) -> Syntax {
+  let syntax = syntax
+    .u(0, 2)
+    .u(0, 1)
+    .u(1, 5)
+    .u(0x6000_0000, 32)
+    .u(0x9000, 16)
+    .u(0, 32)
+    .u(93, 8)
+    .times(sub_layers, |syntax| syntax.u(0, 2));
+  if sub_layers > 0 {
+    syntax.u(0, (8 - sub_layers) * 2)
+  } else {
+    syntax
+  }
+}
+
+/// An HEVC VPS of `sub_layers` sub-layers less one.
+fn hevc_vps(sub_layers: u32) -> Vec<u8> {
+  let syntax = Syntax::default()
+    .u(0, 4)
+    .u(3, 2)
+    .u(0, 6)
+    .u(u64::from(sub_layers), 3)
+    .u(1, 1)
+    .u(0xFFFF, 16);
+  unit(&hevc_header(32, 0), hevc_ptl(syntax, sub_layers).u(0, 8))
+}
+
+/// How an SPS's HRD parameters write a sub-layer's picture rate (H.265,
+/// E.2.2).
+#[derive(Clone, Copy)]
+enum Rate {
+  /// `fixed_pic_rate_general_flag` 1: `fixed_pic_rate_within_cvs_flag` is
+  /// not written, and is 1.
+  General,
+  /// `fixed_pic_rate_general_flag` 0, `fixed_pic_rate_within_cvs_flag` 1.
+  WithinCvs,
+  /// Neither: `low_delay_hrd_flag` written, 0.
+  Free,
+  /// Neither, and `low_delay_hrd_flag` 1: no `cpb_cnt_minus1`.
+  LowDelay,
+}
+
+/// What an HEVC SPS of the laws' writes.
+#[derive(Clone, Copy)]
+struct HevcSps {
+  sub_layers: u32,
+  chroma: u32,
+  luma: u32,
+  chroma_depth: u32,
+  order_count_bits: u32,
+  short_term: u32,
+  long_term: Option<u32>,
+  /// Its VUI's HRD parameters, by their picture rate and `cpb_cnt_minus1`.
+  hrd: Option<(Rate, u32)>,
+  /// Its VUI's `min_spatial_segmentation_idc`.
+  segmentation: Option<u32>,
+}
+
+impl HevcSps {
+  const PLAIN: Self = Self {
+    sub_layers: 0,
+    chroma: 1,
+    luma: 0,
+    chroma_depth: 0,
+    order_count_bits: 4,
+    short_term: 1,
+    long_term: None,
+    hrd: None,
+    segmentation: None,
+  };
+
+  /// The SPS (H.265, 7.3.2.2.1; its VUI, E.2.1; its HRD parameters, E.2.2).
+  fn unit(self) -> Vec<u8> {
+    let mut syntax = Syntax::default()
+      .u(0, 4)
+      .u(u64::from(self.sub_layers), 3)
+      .u(1, 1);
+    syntax = hevc_ptl(syntax, self.sub_layers).ue(0).ue(self.chroma);
+    if self.chroma == 3 {
+      syntax = syntax.u(0, 1);
+    }
+    syntax = syntax
+      .ue(64)
+      .ue(64)
+      .u(0, 1)
+      .ue(self.luma)
+      .ue(self.chroma_depth)
+      .ue(self.order_count_bits)
+      // Every sub-layer's ordering information.
+      .u(1, 1)
+      .times(self.sub_layers + 1, |syntax| syntax.ue(1).ue(0).ue(0))
+      // The blocks' sizes; no scaling list, no AMP, no SAO, no PCM.
+      .ue(0)
+      .ue(1)
+      .ue(0)
+      .ue(1)
+      .ue(0)
+      .ue(0)
+      .u(0, 4)
+      .ue(self.short_term);
+    for index in 0..self.short_term {
+      if index > 0 {
+        syntax = syntax.u(0, 1);
+      }
+      // One picture before, none after.
+      syntax = syntax.ue(1).ue(0).ue(0).u(1, 1);
+    }
+    syntax = match self.long_term {
+      None => syntax.u(0, 1),
+      Some(count) => syntax.u(1, 1).ue(count).times(count, |syntax| {
+        syntax.u(0, self.order_count_bits + 4).u(1, 1)
+      }),
+    };
+    // No temporal motion vector prediction, no strong intra smoothing.
+    syntax = syntax.u(0, 2);
+    if self.hrd.is_none() && self.segmentation.is_none() {
+      return unit(&hevc_header(33, 0), syntax.u(0, 2));
+    }
+    // The VUI: no aspect ratio, overscan, signal type or chroma location;
+    // the three flags; no default display window.
+    syntax = syntax.u(1, 1).u(0, 4).u(0, 3).u(0, 1);
+    syntax = match self.hrd {
+      None => syntax.u(0, 1),
+      Some((rate, buffers)) => {
+        // The timing, then the HRD parameters: the NAL's alone, no
+        // sub-picture parameters, the scales and the lengths.
+        let mut syntax = syntax
+          .u(1, 1)
+          .u(1, 32)
+          .u(25, 32)
+          .u(0, 1)
+          .u(1, 1)
+          .u(1, 1)
+          .u(0, 1)
+          .u(0, 1)
+          .u(0, 8)
+          .u(23, 15);
+        for _ in 0..=self.sub_layers {
+          syntax = match rate {
+            Rate::General => syntax.u(1, 1).ue(0).ue(buffers),
+            Rate::WithinCvs => syntax.u(0, 1).u(1, 1).ue(0).ue(buffers),
+            Rate::Free => syntax.u(0, 2).u(0, 1).ue(buffers),
+            Rate::LowDelay => syntax.u(0, 2).u(1, 1),
+          };
+          let buffers = if matches!(rate, Rate::LowDelay) {
+            0
+          } else {
+            buffers
+          };
+          syntax = syntax.times(buffers + 1, |syntax| syntax.ue(999).ue(999).u(0, 1));
+        }
+        syntax
+      }
+    };
+    syntax = match self.segmentation {
+      None => syntax.u(0, 1),
+      Some(idc) => syntax.u(1, 1).u(0, 3).ue(idc).ue(0).ue(0).ue(0).ue(0),
+    };
+    unit(&hevc_header(33, 0), syntax.u(0, 1))
+  }
+}
+
+/// An HEVC PPS, of tiles or of wavefronts (H.265, 7.3.2.3.1).
+fn hevc_pps(tiles: bool, wavefronts: bool) -> Vec<u8> {
+  let syntax = Syntax::default()
+    .ue(0)
+    .ue(0)
+    .u(0, 7)
+    .ue(0)
+    .ue(0)
+    .ue(0)
+    .u(0, 3)
+    .ue(0)
+    .ue(0)
+    .u(0, 4)
+    .u(u64::from(tiles), 1)
+    .u(u64::from(wavefronts), 1)
+    .u(0, 8);
+  unit(&hevc_header(34, 0), syntax)
+}
+
+/// The `hvcC` of `sps` between a VPS and a PPS, incomplete.
+fn hvcc_of(sps: HevcSps) -> Result<Vec<u8>, RecordError> {
+  Kind::Hvcc { complete: false }.record(&annex_b(&[
+    &hevc_vps(sps.sub_layers),
+    &sps.unit(),
+    &hevc_pps(false, false),
+  ]))
+}
+
+/// `min_spatial_segmentation_idc` and the parallelism type, as a record
+/// holds them.
+fn segmentation_of(record: &[u8]) -> (u16, u8) {
+  (
+    u16::from_be_bytes([record[13], record[14]]) & 0x0FFF,
+    record[15] & 3,
+  )
+}
+
+/// **Read by the standard.** An SPS whose HRD parameters set
+/// `fixed_pic_rate_general_flag` writes no `fixed_pic_rate_within_cvs_flag`
+/// — it is 1 — and writes `elemental_duration_in_tc_minus1` (H.265, E.2.2).
+/// FFmpeg's writer reads a `low_delay_hrd_flag` there (`hevc.c` 269–279),
+/// and every field after it out of place; the record holds the
+/// `min_spatial_segmentation_idc` the stream holds, however its picture
+/// rate is written.
+#[test]
+fn hvcc_reads_the_hrd_parameters_as_the_standard_writes_them() {
+  for rate in [Rate::General, Rate::WithinCvs, Rate::Free, Rate::LowDelay] {
+    for (sub_layers, buffers) in [(0, 0), (0, 3), (2, 1), (6, 31)] {
+      let record = hvcc_of(HevcSps {
+        sub_layers,
+        hrd: Some((rate, buffers)),
+        segmentation: Some(42),
+        ..HevcSps::PLAIN
+      })
+      .expect("a record");
+      assert_eq!(segmentation_of(&record).0, 42);
+    }
+  }
+}
+
+/// **Taken where FFmpeg refuses.** An SPS of 32 long-term reference
+/// pictures, the most the standard allows (H.265, 7.4.3.2.1), which
+/// FFmpeg's writer refuses (`hevc.c` 749–751); 33 is no SPS the standard
+/// writes.
+#[test]
+fn hvcc_takes_the_standards_most_long_term_pictures() {
+  let with = |count| {
+    hvcc_of(HevcSps {
+      long_term: Some(count),
+      segmentation: Some(7),
+      ..HevcSps::PLAIN
+    })
+  };
+  // Read past them, to the VUI after.
+  assert_eq!(segmentation_of(&with(32).expect("a record")).0, 7);
+  assert_eq!(
+    with(33),
+    Err(RecordError::Invalid {
+      kind: UnitKind::Sps,
+      field: Field::LongTermRefPics
+    })
+  );
+}
+
+/// The parallelism type is the last PPS's — tiles 2, wavefronts 3, both 0,
+/// neither 1 — and 0, with no segmentation, where no SPS declares one
+/// within the record's twelve bits; the segmentation is the least declared.
+#[test]
+fn hvcc_folds_the_segmentation_and_the_parallelism() {
+  let record = |segmentations: &[Option<u32>], pps: &[(bool, bool)]| {
+    let mut units = vec![hevc_vps(0)];
+    units.extend(segmentations.iter().map(|&segmentation| {
+      HevcSps {
+        segmentation,
+        ..HevcSps::PLAIN
+      }
+      .unit()
+    }));
+    units.extend(
+      pps
+        .iter()
+        .map(|&(tiles, wavefronts)| hevc_pps(tiles, wavefronts)),
+    );
+    let units: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+    let record = Kind::Hvcc { complete: true }
+      .record(&annex_b(&units))
+      .expect("a record");
+    segmentation_of(&record)
+  };
+  assert_eq!(record(&[Some(9)], &[(false, false)]), (9, 1));
+  assert_eq!(record(&[Some(9)], &[(true, false)]), (9, 2));
+  assert_eq!(record(&[Some(9)], &[(false, true)]), (9, 3));
+  assert_eq!(record(&[Some(9)], &[(true, true)]), (9, 0));
+  assert_eq!(record(&[Some(9)], &[(true, false), (false, true)]), (9, 3));
+  assert_eq!(
+    record(&[Some(9), Some(4), Some(6)], &[(true, false)]),
+    (4, 2)
+  );
+  assert_eq!(record(&[Some(9), None], &[(true, false)]), (9, 2));
+  assert_eq!(record(&[Some(4095)], &[(true, false)]), (4095, 2));
+  // None declared, none within the field, and none at all.
+  assert_eq!(record(&[None], &[(true, false)]), (0, 0));
+  assert_eq!(record(&[Some(4096)], &[(true, false)]), (0, 0));
+  assert_eq!(record(&[Some(0)], &[(true, false)]), (0, 0));
+}
+
+/// An incomplete record holds whatever parameter sets it is given, none
+/// among them: one of a prefix SEI unit alone is its 23 bytes — every
+/// compatibility and constraint flag set, as FFmpeg's writer leaves them
+/// where no profile, tier and level lowered them (`hevc.c` 944–946) — and
+/// the unit's array.
+#[test]
+fn hvcc_incomplete_holds_what_it_is_given() {
+  let sei = [0x4E, 0x01, 0x05, 0x01, 0xAA, 0x80];
+  let record = Kind::Hvcc { complete: false }
+    .record(&annex_b(&[&sei]))
+    .expect("a record");
+  let mut expected = vec![1, 0];
+  expected.extend_from_slice(&[0xFF; 10]);
+  expected.extend_from_slice(&[0, 0xF0, 0, 0xFC, 0xFC, 0xF8, 0xF8, 0, 0, 3, 1]);
+  expected.extend_from_slice(&[39, 0, 1, 0, 6]);
+  expected.extend_from_slice(&sei);
+  assert_eq!(record, expected);
+  // Seventeen VPSs are more than a complete record holds, and no more than
+  // an incomplete one counts.
+  let many = annex_b(&copies(&hevc_vps(0), 17));
+  assert!(Kind::Hvcc { complete: false }.record(&many).is_ok());
+}
+
+/// A complete record declares its parameter sets' arrays complete, and no
+/// other array; an incomplete one none.
+#[test]
+fn hvcc_declares_its_parameter_sets_arrays_complete() {
+  let sei = [0x4E, 0x01, 0x05, 0x01, 0xAA, 0x80];
+  let suffix = [0x50, 0x01, 0x05, 0x01, 0xAA, 0x80];
+  let config = annex_b(&[
+    &suffix,
+    &sei,
+    &hevc_pps(false, false),
+    &HevcSps::PLAIN.unit(),
+    &hevc_vps(0),
+  ]);
+  let arrays = |complete: bool| {
+    let record = Kind::Hvcc { complete }.record(&config).expect("a record");
+    let mut kinds = Vec::new();
+    let mut at = 23;
+    for _ in 0..record[22] {
+      kinds.push(record[at]);
+      let count = u16::from_be_bytes([record[at + 1], record[at + 2]]);
+      at += 3;
+      for _ in 0..count {
+        at += 2 + usize::from(u16::from_be_bytes([record[at], record[at + 1]]));
+      }
+    }
+    assert_eq!(at, record.len(), "the arrays fill the record");
+    kinds
+  };
+  // In the record's order, whatever the configuration's.
+  assert_eq!(arrays(true), [0x80 | 32, 0x80 | 33, 0x80 | 34, 39, 40]);
+  assert_eq!(arrays(false), [32, 33, 34, 39, 40]);
+}
+
+#[test]
+fn hvcc_refuses_by_name() {
+  use RecordError as E;
+  use UnitKind::{Pps, PrefixSei, Sps, Vps};
+  let (vps, sps, pps) = (hevc_vps(0), HevcSps::PLAIN.unit(), hevc_pps(false, false));
+  let complete = Kind::Hvcc { complete: true };
+  let incomplete = Kind::Hvcc { complete: false };
+  let refusal = |units: &[&[u8]]| complete.refusal(&annex_b(units));
+  assert!(complete.record(&annex_b(&[&vps, &sps, &pps])).is_ok());
+  // A record is no Annex B configuration.
+  let record = complete
+    .record(&annex_b(&[&vps, &sps, &pps]))
+    .expect("a record");
+  assert_eq!(complete.refusal(&record), E::NotAnnexB);
+  assert_eq!(incomplete.refusal(&[]), E::NotAnnexB);
+
+  assert_eq!(refusal(&[&sps, &pps]), E::Missing(Vps));
+  assert_eq!(refusal(&[&vps, &pps]), E::Missing(Sps));
+  assert_eq!(refusal(&[&vps, &sps]), E::Missing(Pps));
+  for (unit, others, kind, most) in [
+    (&vps, [&sps, &pps], Vps, 16),
+    (&sps, [&vps, &pps], Sps, 16),
+    (&pps, [&vps, &sps], Pps, 64),
+  ] {
+    let with = |count: usize| {
+      let units = [&copies(unit, count)[..], &[&others[0][..], &others[1][..]]].concat();
+      complete.record(&annex_b(&units))
+    };
+    assert!(with(most).is_ok(), "{kind:?}");
+    assert_eq!(with(most + 1), Err(E::TooMany { kind, most }));
+  }
+
+  // A unit past the record's 16-bit length, and one more than its count.
+  let sei = |len: usize| sized(&[0x4E, 0x01], len);
+  assert!(incomplete.record(&annex_b(&[&sei(65_535)])).is_ok());
+  assert_eq!(
+    incomplete.refusal(&annex_b(&[&sei(65_536)])),
+    E::UnitTooLong {
+      kind: PrefixSei,
+      len: 65_536
+    }
+  );
+  if !cfg!(miri) {
+    let many = |count: usize| incomplete.record(&annex_b(&copies(&[0x4E, 0x01, 0x80], count)));
+    assert!(many(65_535).is_ok());
+    assert_eq!(
+      many(65_536),
+      Err(E::TooMany {
+        kind: PrefixSei,
+        most: 65_535
+      })
+    );
+  }
+
+  // A unit of a layer above the base.
+  let layered = |unit: &[u8]| [&hevc_header((unit[0] >> 1) & 0x3F, 1)[..], &unit[2..]].concat();
+  assert_eq!(refusal(&[&vps, &layered(&sps), &pps]), E::UpperLayer(Sps));
+  assert_eq!(
+    refusal(&[&vps, &sps, &pps, &layered(&[0x4E, 0x01, 0x80])]),
+    E::UpperLayer(PrefixSei)
+  );
+  // And one of a layer above it that no record keeps is no matter.
+  assert!(
+    complete
+      .record(&annex_b(&[&vps, &sps, &pps, &hevc_header(19, 1)]))
+      .is_ok()
+  );
+
+  // A parameter set that ends before the record's fields: of its header's
+  // first byte alone, and cut short of them — a VPS before its level, which
+  // is the last of it the record reads, an SPS and a PPS before their ends.
+  assert_eq!(refusal(&[&vps, &[0x42], &pps]), E::Truncated(Sps));
+  for (unit, kind, short) in [(&vps, Vps, 3), (&sps, Sps, 2), (&pps, Pps, 2)] {
+    for len in [2, 3, unit.len() / 2, unit.len() - short] {
+      let units: Vec<&[u8]> = [&vps, &sps, &pps]
+        .into_iter()
+        .map(|other| {
+          if core::ptr::eq(other, unit) {
+            &other[..len]
+          } else {
+            &other[..]
+          }
+        })
+        .collect();
+      assert_eq!(refusal(&units), E::Truncated(kind), "{kind:?} of {len}");
+    }
+  }
+
+  let invalid = |sps: HevcSps, field| {
+    assert_eq!(hvcc_of(sps), Err(E::Invalid { kind: Sps, field }));
+  };
+  let plain = HevcSps::PLAIN;
+  invalid(HevcSps { chroma: 4, ..plain }, Field::ChromaFormat);
+  invalid(HevcSps { luma: 9, ..plain }, Field::BitDepth);
+  invalid(
+    HevcSps {
+      chroma_depth: 9,
+      ..plain
+    },
+    Field::BitDepth,
+  );
+  invalid(
+    HevcSps {
+      order_count_bits: 13,
+      ..plain
+    },
+    Field::PicOrderCntLsb,
+  );
+  invalid(
+    HevcSps {
+      short_term: 65,
+      ..plain
+    },
+    Field::ShortTermRefPicSets,
+  );
+  invalid(
+    HevcSps {
+      hrd: Some((Rate::Free, 32)),
+      ..plain
+    },
+    Field::CpbCount,
+  );
+  // Each at its most is taken.
+  for sps in [
+    HevcSps { chroma: 3, ..plain },
+    HevcSps {
+      luma: 7,
+      chroma_depth: 7,
+      ..plain
+    },
+    HevcSps {
+      order_count_bits: 12,
+      ..plain
+    },
+    HevcSps {
+      short_term: 64,
+      ..plain
+    },
+    HevcSps {
+      sub_layers: 6,
+      ..plain
+    },
+  ] {
+    assert!(hvcc_of(sps).is_ok());
+  }
+  // Eight sub-layers, of a VPS and of an SPS: the three bits after the
+  // VPS's twelve, and after the SPS's four.
+  let mut eight = vps.clone();
+  eight[3] |= 0x0E;
+  assert_eq!(
+    refusal(&[&eight, &sps, &pps]),
+    E::Invalid {
+      kind: Vps,
+      field: Field::SubLayers
+    }
+  );
+  let mut eight = sps.clone();
+  eight[2] |= 0x0E;
+  assert_eq!(
+    refusal(&[&vps, &eight, &pps]),
+    E::Invalid {
+      kind: Sps,
+      field: Field::SubLayers
+    }
+  );
+}
+
+/// The bit depths the record writes are the last SPS's, in three bits each:
+/// sixteen bits there is past them, and sixteen bits before it is not.
+#[test]
+fn hvcc_holds_the_last_spss_bit_depths_to_its_field() {
+  let deep = |luma, chroma_depth| {
+    HevcSps {
+      luma,
+      chroma_depth,
+      ..HevcSps::PLAIN
+    }
+    .unit()
+  };
+  let record = |spss: &[&[u8]]| {
+    let (vps, pps) = (hevc_vps(0), hevc_pps(false, false));
+    Kind::Hvcc { complete: true }.record(&annex_b(&[&[&vps[..]], spss, &[&pps[..]]].concat()))
+  };
+  let past = Err(RecordError::Unrepresentable {
+    kind: UnitKind::Sps,
+    field: Field::BitDepth,
+  });
+  assert_eq!(record(&[&deep(8, 0)]), past);
+  assert_eq!(record(&[&deep(0, 8)]), past);
+  assert_eq!(record(&[&deep(2, 2), &deep(8, 8)]), past);
+  let record = record(&[&deep(8, 8), &deep(4, 2)]).expect("a record");
+  assert_eq!(record[17..19], [0xF8 | 4, 0xF8 | 2]);
+}
+
+// ---------------------------------------------------------------------------
+//  VVC
+// ---------------------------------------------------------------------------
+
+/// A VVC NAL unit header of `kind`.
+fn vvc_header(kind: u8) -> [u8; 2] {
+  [0, kind << 3 | 1]
+}
+
+/// `profile_tier_level(1, max_tid)` (H.266, 7.3.3.1): Main 10 at level
+/// 3.1, frame only, no general constraint information, the level of each
+/// sub-layer in `levels` — from the lowest — and `sub_profiles`.
+fn vvc_ptl(syntax: Syntax, levels: &[Option<u8>], sub_profiles: &[u32]) -> Syntax {
+  let mut syntax = syntax
+    .u(1, 7)
+    .u(0, 1)
+    .u(51, 8)
+    .u(1, 1)
+    .u(0, 1)
+    .u(0, 1)
+    .aligned();
+  for level in levels.iter().rev() {
+    syntax = syntax.u(u64::from(level.is_some()), 1);
+  }
+  syntax = syntax.aligned();
+  for level in levels.iter().rev().flatten() {
+    syntax = syntax.u(u64::from(*level), 8);
+  }
+  syntax = syntax.u(sub_profiles.len() as u64, 8);
+  for &sub_profile in sub_profiles {
+    syntax = syntax.u(u64::from(sub_profile), 32);
+  }
+  syntax
+}
+
+/// A VVC VPS of one layer, of the sub-layers `levels` counts less one
+/// (H.266, 7.3.2.3): neither `vps_default_ptl_dpb_hrd_max_tid_flag` nor a
+/// `vps_ptl_max_tid` is written of one layer, and its profile, tier and
+/// level is of every sub-layer.
+fn vvc_vps(levels: &[Option<u8>]) -> Vec<u8> {
+  let syntax = Syntax::default()
+    .u(1, 4)
+    .u(0, 6)
+    .u(levels.len() as u64, 3)
+    .u(0, 6)
+    .aligned();
+  unit(&vvc_header(14), vvc_ptl(syntax, levels, &[]).u(0, 8))
+}
+
+/// What a VVC SPS of the laws' writes.
+#[derive(Clone, Copy)]
+struct VvcSps {
+  sub_layers: u32,
+  /// Whether it writes a profile, tier and level.
+  profile: bool,
+  width: u32,
+  height: u32,
+  depth: u32,
+  /// `sps_num_subpics_minus1`, where it writes subpicture information.
+  subpictures: Option<u32>,
+}
+
+impl VvcSps {
+  const PLAIN: Self = Self {
+    sub_layers: 0,
+    profile: false,
+    width: 64,
+    height: 64,
+    depth: 2,
+    subpictures: None,
+  };
+
+  /// The SPS (H.266, 7.3.2.4), 4:2:0 in coding tree blocks of 128.
+  fn unit(self) -> Vec<u8> {
+    let mut syntax = Syntax::default()
+      .u(0, 8)
+      .u(u64::from(self.sub_layers), 3)
+      .u(1, 2)
+      .u(2, 2)
+      .u(u64::from(self.profile), 1);
+    if self.profile {
+      let levels = vec![None; self.sub_layers as usize];
+      syntax = vvc_ptl(syntax, &levels, &[]);
+    }
+    // No gradual decoding refresh, no reference picture resampling; the
+    // picture; no conformance window.
+    syntax = syntax.u(0, 2).ue(self.width).ue(self.height).u(0, 1);
+    syntax = match self.subpictures {
+      None => syntax.u(0, 1),
+      // One subpicture: no layout, an id of one bit, no mapping.
+      Some(subpictures) => syntax.u(1, 1).ue(subpictures).ue(0).u(0, 1),
+    };
+    unit(&vvc_header(15), syntax.ue(self.depth).u(0, 8))
+  }
+}
+
+const VVC_PPS: &[u8] = &[0, 16 << 3 | 1, 0x80];
+
+/// The `vvcC` of `units`, complete.
+fn vvcc_of(units: &[&[u8]]) -> Result<Vec<u8>, RecordError> {
+  Kind::Vvcc { complete: true }.record(&annex_b(units))
+}
+
+/// A record of no profile, tier and level is its first byte and its
+/// arrays: neither the picture's size nor the bit depth is written, and
+/// neither is held to a field.
+#[test]
+fn vvcc_without_a_profile_writes_no_picture() {
+  let sps = VvcSps {
+    width: 70_000,
+    height: 70_000,
+    depth: 8,
+    ..VvcSps::PLAIN
+  }
+  .unit();
+  let record = vvcc_of(&[&sps, VVC_PPS]).expect("a record");
+  let mut expected = vec![0xFE, 2, 0x80 | 15, 0, 1, 0, sps.len() as u8];
+  expected.extend_from_slice(&sps);
+  expected.extend_from_slice(&[0x80 | 16, 0, 1, 0, 3]);
+  expected.extend_from_slice(VVC_PPS);
+  assert_eq!(record, expected);
+}
+
+/// A record of a profile, tier and level writes the largest picture of its
+/// SPSs and the last one's bit depth, each held to its field.
+#[test]
+fn vvcc_holds_the_picture_and_the_bit_depth_to_their_fields() {
+  let sps = |sps: VvcSps| sps.unit();
+  let profiled = VvcSps {
+    profile: true,
+    ..VvcSps::PLAIN
+  };
+  let past = |field| {
+    Err(RecordError::Unrepresentable {
+      kind: UnitKind::Sps,
+      field,
+    })
+  };
+  let wide = sps(VvcSps {
+    width: 65_536,
+    ..profiled
+  });
+  let tall = sps(VvcSps {
+    height: 65_536,
+    ..profiled
+  });
+  let deep = sps(VvcSps {
+    depth: 8,
+    ..profiled
+  });
+  let plain = sps(profiled);
+  assert_eq!(vvcc_of(&[&wide, VVC_PPS]), past(Field::PictureWidth));
+  assert_eq!(vvcc_of(&[&tall, VVC_PPS]), past(Field::PictureHeight));
+  assert_eq!(vvcc_of(&[&deep, VVC_PPS]), past(Field::BitDepth));
+  // The largest picture is any SPS's; the bit depth the last one's.
+  assert_eq!(
+    vvcc_of(&[&wide, &plain, VVC_PPS]),
+    past(Field::PictureWidth)
+  );
+  assert_eq!(vvcc_of(&[&plain, &deep, VVC_PPS]), past(Field::BitDepth));
+  assert!(vvcc_of(&[&deep, &plain, VVC_PPS]).is_ok());
+  // A profile, tier and level any unit writes: a VPS's, beside an SPS that
+  // writes none.
+  let bare = sps(VvcSps {
+    width: 65_536,
+    ..VvcSps::PLAIN
+  });
+  assert_eq!(
+    vvcc_of(&[&vvc_vps(&[]), &bare, VVC_PPS]),
+    past(Field::PictureWidth)
+  );
+  // Each at its most.
+  let most = sps(VvcSps {
+    width: 65_535,
+    height: 65_535,
+    depth: 7,
+    ..profiled
+  });
+  let record = vvcc_of(&[&most, VVC_PPS]).expect("a record");
+  // One sub-layer, a constant frame rate, 4:2:0; then the bit depth.
+  assert_eq!(record[..4], [0xFF, 0x00, 0x15, 7 << 5 | 0x1F]);
+  // A byte of constraint information; Main 10, level 3.1, frame only; no
+  // sub-profile; the picture; no frame rate.
+  assert_eq!(
+    record[4..15],
+    [1, 2, 51, 0x80, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0]
+  );
+}
+
+/// **Read by the standard.** A VPS of one layer writes no
+/// `vps_default_ptl_dpb_hrd_max_tid_flag`: it is 1, and its profile, tier
+/// and level is of every sub-layer the VPS declares (H.266, 7.4.3.3).
+/// FFmpeg's writer takes the flag for 0 and reads three bits of a
+/// `vps_ptl_max_tid` no such VPS writes (`vvc.c` 260–263, 313–316); the
+/// record holds the sub-layers' levels the stream holds.
+#[test]
+fn vvcc_reads_a_one_layer_vps_as_the_standard_writes_it() {
+  let sps = VvcSps::PLAIN.unit();
+  let record = vvcc_of(&[&vvc_vps(&[Some(35), None, Some(19)]), &sps, VVC_PPS]).expect("a record");
+  // Four sub-layers; a byte of constraint information; the profile and
+  // tier, the level, the flags.
+  assert_eq!(record[..7], [0xFF, 0x00, 0x45, 2 << 5 | 0x1F, 1, 2, 51]);
+  assert_eq!(record[7], 0x80);
+  // The lower sub-layers' level flags, the lowest at bit 0, and the levels
+  // from the highest written down.
+  assert_eq!(record[8..11], [0b101, 19, 35]);
+  // No sub-profile; the picture; no frame rate.
+  assert_eq!(record[11..18], [0, 0, 64, 0, 64, 0, 0]);
+}
+
+#[test]
+fn vvcc_refuses_by_name() {
+  use RecordError as E;
+  use UnitKind::{Opi, Pps, PrefixSei, Sps, Vps};
+  let sps = VvcSps::PLAIN.unit();
+  let vps = vvc_vps(&[]);
+  assert!(vvcc_of(&[&vps, &sps, VVC_PPS]).is_ok());
+  let record = vvcc_of(&[&sps, VVC_PPS]).expect("a record");
+  assert_eq!(Kind::Vvcc { complete: true }.refusal(&record), E::NotAnnexB);
+  assert_eq!(vvcc_of(&[&vps, VVC_PPS]), Err(E::Missing(Sps)));
+  assert_eq!(vvcc_of(&[&vps, &sps]), Err(E::Missing(Pps)));
+  // Complete or not, the record holds an SPS and a PPS.
+  assert_eq!(
+    Kind::Vvcc { complete: false }.refusal(&annex_b(&[&vps, &sps])),
+    E::Missing(Pps)
+  );
+
+  let opi = vvc_header(12);
+  for (unit, others, kind, most) in [
+    (&opi[..], [&sps[..], VVC_PPS], Opi, 1),
+    (&vps[..], [&sps[..], VVC_PPS], Vps, 16),
+    (&sps[..], [&vps[..], VVC_PPS], Sps, 16),
+    (VVC_PPS, [&vps[..], &sps[..]], Pps, 64),
+  ] {
+    let with = |count: usize| vvcc_of(&[&copies(unit, count)[..], &others[..]].concat());
+    assert!(with(most).is_ok(), "{kind:?}");
+    assert_eq!(with(most + 1), Err(E::TooMany { kind, most }));
+  }
+  let sei = |len: usize| sized(&vvc_header(23), len);
+  assert!(vvcc_of(&[&sps, VVC_PPS, &sei(65_535)]).is_ok());
+  assert_eq!(
+    vvcc_of(&[&sps, VVC_PPS, &sei(65_536)]),
+    Err(E::UnitTooLong {
+      kind: PrefixSei,
+      len: 65_536
+    })
+  );
+
+  // A parameter set that ends before the record's fields.
+  assert_eq!(
+    vvcc_of(&[&[0x00, 0x79, 0x80], VVC_PPS]),
+    Err(E::Truncated(Sps))
+  );
+  assert_eq!(
+    vvcc_of(&[&[0x00, 0x71, 0x80], &sps, VVC_PPS]),
+    Err(E::Truncated(Vps))
+  );
+  for len in [2, 3, sps.len() - 2] {
+    assert_eq!(
+      vvcc_of(&[&sps[..len], VVC_PPS]),
+      Err(E::Truncated(Sps)),
+      "an SPS of {len}"
+    );
+  }
+  let invalid = |sps: VvcSps, field| {
+    assert_eq!(
+      vvcc_of(&[&sps.unit(), VVC_PPS]),
+      Err(E::Invalid { kind: Sps, field })
+    );
+  };
+  let plain = VvcSps::PLAIN;
+  invalid(
+    VvcSps {
+      sub_layers: 7,
+      ..plain
+    },
+    Field::SubLayers,
+  );
+  invalid(VvcSps { depth: 9, ..plain }, Field::BitDepth);
+  invalid(
+    VvcSps {
+      subpictures: Some(1000),
+      ..plain
+    },
+    Field::Subpictures,
+  );
+  assert!(
+    vvcc_of(&[
+      &VvcSps {
+        subpictures: Some(0),
+        ..plain
+      }
+      .unit(),
+      VVC_PPS
+    ])
+    .is_ok()
+  );
+  // Eight sub-layers of a VPS: the three bits after its id and its layers.
+  let mut eight = vps.clone();
+  eight[3] |= 0x38;
+  assert_eq!(
+    vvcc_of(&[&eight, &sps, VVC_PPS]),
+    Err(E::Invalid {
+      kind: Vps,
+      field: Field::SubLayers
+    })
+  );
+}
+
+/// A complete record declares its parameter sets' arrays complete, and no
+/// other; the operating point information's array holds no count.
+#[test]
+fn vvcc_declares_its_parameter_sets_arrays_complete() {
+  let sps = VvcSps::PLAIN.unit();
+  let vps = vvc_vps(&[]);
+  let opi = [0, 12 << 3 | 1, 0x80];
+  let sei = [0, 23 << 3 | 1, 0x80];
+  let suffix = [0, 24 << 3 | 1, 0x80];
+  let config = annex_b(&[&suffix, &sei, VVC_PPS, &sps, &vps, &opi]);
+  let arrays = |complete: bool| {
+    let record = Kind::Vvcc { complete }.record(&config).expect("a record");
+    // Past the first byte and the profile, tier and level the VPS writes,
+    // 14 bytes of it: the arrays' count.
+    let mut at = 1 + 14;
+    let count = record[at];
+    at += 1;
+    let mut kinds = Vec::new();
+    for _ in 0..count {
+      let kind = record[at];
+      kinds.push(kind);
+      at += 1;
+      let units = if kind & 0x1F == 12 {
+        1
+      } else {
+        at += 2;
+        u16::from_be_bytes([record[at - 2], record[at - 1]])
+      };
+      for _ in 0..units {
+        at += 2 + usize::from(u16::from_be_bytes([record[at], record[at + 1]]));
+      }
+    }
+    assert_eq!(at, record.len(), "the arrays fill the record");
+    kinds
+  };
+  assert_eq!(arrays(true), [12, 0x80 | 14, 0x80 | 15, 0x80 | 16, 23, 24]);
+  assert_eq!(arrays(false), [12, 14, 15, 16, 23, 24]);
+}
+
+/// Each refusal says what it refuses.
+#[test]
+fn a_refusal_is_displayed_by_its_name() {
+  use std::string::ToString;
+  let sps = UnitKind::Sps;
+  for (refusal, text) in [
+    (
+      RecordError::NotAnnexB,
+      "the configuration does not open on a start code",
+    ),
+    (
+      RecordError::Missing(UnitKind::Pps),
+      "the configuration holds no picture parameter set",
+    ),
+    (
+      RecordError::TooMany {
+        kind: UnitKind::Vps,
+        most: 16,
+      },
+      "the configuration holds more than 16 of its video parameter sets",
+    ),
+    (
+      RecordError::UnitTooLong {
+        kind: UnitKind::PrefixSei,
+        len: 65_536,
+      },
+      "a prefix SEI unit of 65536 bytes is longer than a record's 16-bit length counts",
+    ),
+    (
+      RecordError::Truncated(sps),
+      "a sequence parameter set ends before the fields its record is made of",
+    ),
+    (
+      RecordError::Invalid {
+        kind: sps,
+        field: Field::ShortTermRefPicSets,
+      },
+      "a sequence parameter set holds a count of short-term reference picture sets the standard \
+       does not allow",
+    ),
+    (
+      RecordError::Unrepresentable {
+        kind: sps,
+        field: Field::PictureWidth,
+      },
+      "a sequence parameter set holds a picture width past what the record's field holds",
+    ),
+    (
+      RecordError::UpperLayer(UnitKind::SuffixSei),
+      "a suffix SEI unit of a layer above the base, which this record does not hold",
+    ),
+  ] {
+    assert_eq!(refusal.to_string(), text);
+  }
+}

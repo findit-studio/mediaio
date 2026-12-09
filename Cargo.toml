@@ -89,6 +89,10 @@ unexpected_cfgs         = { level = "warn", check-cfg = [
   # Set by `.cargo/config.toml` for `wasm32-*` targets and by
   # CI's `RUSTFLAGS`. `web-sys` gates WebCodecs APIs behind it.
   'cfg(web_sys_unstable_apis)',
+  # Set by hand, `RUSTFLAGS="--cfg mediaspine_force_scalar"`: `mediaspine`'s
+  # start-code search then runs its scalar kernel on every target, which is
+  # how its benchmark measures the kernel a SIMD one is held against.
+  'cfg(mediaspine_force_scalar)',
 ] }
 
 [profile.bench]

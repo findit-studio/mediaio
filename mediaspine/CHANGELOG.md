@@ -41,8 +41,48 @@ Its versions are its own: they do not move with the rest of the family's.
   context set up again and flushed.
 - `KeptReason::UnpairedField`, `KeptReason::PendingField` and
   `KeptReason::UnmatchedFields`: an interlaced packet kept for its fields.
+- **`nal::record`: the `avcC`, `hvcC` and `vvcC` of ISO/IEC 14496-15, made
+  of an Annex B configuration** (findit-studio/mediaio#94). `Avcc::of`,
+  `Hvcc::of` and `Vvcc::of` read a configuration's parameter sets where
+  they lie and answer a record in two steps: `len`, its exact size, and
+  `write`, into bytes of that size (`feed` hands the same bytes to a
+  closure, `same_record` compares two configurations as their records).
+  Pure functions over bytes: no I/O, nothing allocated — the modules
+  compile with neither `std` nor `alloc` — and nothing of FFmpeg's. Each
+  record is, byte for byte, the one libavformat's writer makes of the
+  same configuration (FFmpeg 9.0.2), held to it on x264's, x265's,
+  VideoToolbox's and VVenC's output. Where that writer reads a field
+  otherwise than the standard writes it, the record holds the standard's
+  reading — three cases, tabled in the module: HEVC's HRD parameters of a
+  fixed picture rate, an HEVC SPS of 32 long-term reference pictures, and
+  a VVC VPS of one layer or one sub-layer. A configuration no sound record
+  is made of is refused by name (`RecordError`: `NotAnnexB`, `Missing`,
+  `Truncated`, `Invalid`, `UnitTooLong`, `TooMany`, `Unrepresentable`,
+  `UpperLayer`), where FFmpeg reads zeros past a parameter set's end or
+  cuts a unit's length to 16 bits.
+- **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
+  as libavformat's splitter does (`nal_parse_units`), and
+  `length_prefixed_len` and `write_length_prefixed` rewrite them behind
+  four-byte lengths in two passes — the size, then the bytes into room of
+  that size — allocating nothing.
+- **`nal::scan`**: `start_codes`, the search for every `00 00 01` of a
+  run of bytes, and `find_start_code`, the first of them; with a NEON
+  kernel on little-endian `aarch64` beside the scalar one, chosen by
+  feature detection and held equal to the scalar kernel at every length
+  and alignment and at every density of codes. The NEON kernel searches
+  sixty-four places at a step and keeps every code a step holds, so a
+  stream is read once however many units it holds. `benches/nal.rs`
+  measures it; a build made with `--cfg mediaspine_force_scalar` runs the
+  scalar kernel on every target. `annexb::units` runs by it; `NalStream`'s
+  own reading is as it was.
 
 ### Changed
+
+- The crate denies `unsafe` where it forbade it (`#![deny(unsafe_code)]`):
+  `nal::scan` lifts the lint for one call, the dispatch to the NEON
+  kernel once the feature is known present. The kernel itself holds no
+  `unsafe` — it reads its bytes through slices and arrays and calls only
+  intrinsics that take values.
 
 - **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** The `mediaframe` this
   crate re-exports (`cfa`, `color`, `frame`, `demuxer`'s
