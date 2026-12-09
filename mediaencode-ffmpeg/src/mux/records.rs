@@ -412,60 +412,58 @@ fn annex_b(bytes: &[u8]) -> bool {
 /// trailing zeros, those before the first dropped (`nal_parse_units`,
 /// `nal.c` 74–111 in FFmpeg 9.0.1; `ff_nal_find_startcode`, 31–72): what
 /// the Annex B rewrite writes behind lengths, and the configuration
-/// writers walk.
+/// writers walk. The pure layer's split
+/// ([`annexb::units`](mediaencode::mediaspine::nal::annexb::units)), which
+/// the records and the packets this muxer makes itself are written by
+/// ([`super::nal`]): what is counted here is what is written there, one
+/// split.
 pub(super) fn nal_units(bytes: &[u8]) -> NalUnits<'_> {
-  NalUnits {
-    bytes,
-    start: start_code(bytes, 0),
-  }
-}
-
-/// `nal_find_startcode_internal`'s search from `from` (`nal.c` 31–66): no
-/// further than four bytes before the end — a start code in the last three
-/// is no start code — its zero before it taken with it.
-fn start_code(bytes: &[u8], from: usize) -> usize {
-  let found = (from..bytes.len().saturating_sub(3))
-    .find(|&at| bytes[at] == 0 && bytes[at + 1] == 0 && bytes[at + 2] == 1)
-    .unwrap_or(bytes.len());
-  if from < found && found < bytes.len() && bytes[found - 1] == 0 {
-    found - 1
-  } else {
-    found
-  }
+  mediaencode::mediaspine::nal::annexb::units(bytes)
 }
 
 /// The units [`nal_units`] finds, in order, read in place.
-#[derive(Clone)]
-pub(super) struct NalUnits<'a> {
-  bytes: &'a [u8],
-  start: usize,
-}
+pub(super) type NalUnits<'a> = mediaencode::mediaspine::nal::annexb::Units<'a>;
 
-impl<'a> Iterator for NalUnits<'a> {
-  type Item = &'a [u8];
-
-  fn next(&mut self) -> Option<&'a [u8]> {
-    let bytes = self.bytes;
+/// The split as this mirror read it of FFmpeg's source before the pure
+/// layer's took its place, a byte at a time: the laws' second reading,
+/// held to [`nal_units`] over every short stream.
+#[cfg(test)]
+pub(super) fn nal_units_reference(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+  /// `nal_find_startcode_internal`'s search from `from` (`nal.c` 31–66):
+  /// no further than four bytes before the end — a start code in the last
+  /// three is no start code — its zero before it taken with it.
+  fn start_code(bytes: &[u8], from: usize) -> usize {
+    let found = (from..bytes.len().saturating_sub(3))
+      .find(|&at| bytes[at] == 0 && bytes[at + 1] == 0 && bytes[at + 2] == 1)
+      .unwrap_or(bytes.len());
+    if from < found && found < bytes.len() && bytes[found - 1] == 0 {
+      found - 1
+    } else {
+      found
+    }
+  }
+  let mut start = start_code(bytes, 0);
+  core::iter::from_fn(move || {
     // Past the zeros and the 1 of the start code.
-    while self.start < bytes.len() {
-      let byte = bytes[self.start];
-      self.start += 1;
+    while start < bytes.len() {
+      let byte = bytes[start];
+      start += 1;
       if byte != 0 {
         break;
       }
     }
-    if self.start >= bytes.len() {
+    if start >= bytes.len() {
       return None;
     }
-    let end = start_code(bytes, self.start);
-    let mut size = end - self.start;
-    while size > 0 && bytes[self.start + size - 1] == 0 {
+    let end = start_code(bytes, start);
+    let mut size = end - start;
+    while size > 0 && bytes[start + size - 1] == 0 {
       size -= 1;
     }
-    let unit = &bytes[self.start..self.start + size];
-    self.start = end;
+    let unit = &bytes[start..start + size];
+    start = end;
     Some(unit)
-  }
+  })
 }
 
 /// Each unit the configuration writers' walk reads of the buffer

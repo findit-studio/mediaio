@@ -13,6 +13,45 @@ crate moves only when it changes.
 
 ### Added
 
+- **The muxer's own `avcC`, `hvcC` and `vvcC`, and its own length-prefixed
+  packets** (findit-studio/mediaio#94), retiring libavformat's conversion
+  of an Annex B stream and with it rows A4, A22, A26 and A27 of the
+  census — a dynamic buffer whose failure FFmpeg never answers — for
+  every H.264, HEVC and VVC track that states an Annex B configuration,
+  into the MOV family, Matroska, WebM and FLV. At open the parameter sets
+  are read where they lie by `mediaspine::nal::record` — pure functions
+  that perform no I/O, allocate nothing and know nothing of FFmpeg — the
+  record's size is counted, and the record is written once into the
+  stream's extradata, whose one allocation is libavutil's and fallible; a
+  packet's new Annex B configuration is made a record of the same way at
+  its write. Each packet's start codes become length prefixes here: the
+  rewrite is counted as the packet is judged, allocating nothing, then
+  written once into the one packet libavformat is handed, allocated at
+  exactly that size — under MP4's `hvc1` the units movenc's walk keeps,
+  its parameter sets dropped. A refused allocation is a fault of that
+  write (`MuxStage::Write`, `OutputError::Build`), the packet never
+  built, nothing recorded and the output not failed. libavformat is
+  handed a record and length-prefixed packets and converts nothing; the
+  file is the one its conversion writes, byte for byte, held so on
+  x264's, x265's, VideoToolbox's and VVenC's streams into every container
+  (L249–L254), each read back by FFmpeg's demuxers and decoded. A
+  configuration no record is made of is refused by name, at open
+  (`MuxOpenError::ConfigurationInvalid`) and as a packet's new extradata
+  (`PayloadRule::NewExtradata`) — a parameter set that ends before the
+  fields its record is made of among them, which FFmpeg's writer reads as
+  zeros past its end.
+  Left to libavformat's conversion, as they were: a track that states no
+  configuration; an H.264 configuration that is neither a record nor
+  Annex B; MP4's HEVC handed the multilayer flag (`lhvC`); an HEVC
+  configuration of a layer above the base, at open or brought by a
+  packet; and LCEVC. `hvcC`'s writer still parses the record it is handed
+  again, each parameter set's copy a small allocation whose failure the
+  write audit names at `finish`.
+- `PayloadRule::NoUnit`: MP4's packet of bytes whose rewrite is none — no
+  start code, or under `hvc1` parameter sets alone — on a track whose
+  packets this muxer rewrites. movenc drops a packet of no bytes before
+  it makes a sample of it, where its own rewrite wrote a sample of none;
+  the packet is refused by name. FLV and Matroska take it.
 - **The write audit** (findit-studio/mediaio#95): what FFmpeg wrote, read
   as the caller's sink takes it — the base's tap on the writer guard,
   walking the file in constant memory, keeping no byte and allocating

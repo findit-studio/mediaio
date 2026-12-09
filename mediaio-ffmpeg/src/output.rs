@@ -116,12 +116,13 @@
 //! | the rebuilt `AVCodecParameters` a stream's parameters are copied from | `avcodec_parameters_alloc` and its copies, inside [`CodecTicket::rebuild`] (null-checked there) | this crate, for the length of [`Output::add_stream`] (the ticket's `Parameters`) | `avcodec_parameters_free`, in `Parameters`' `Drop`: just after the copy, or on each early return before it |
 //! | each stream, its `codecpar`, its metadata | `avformat_new_stream`; `avcodec_parameters_copy` (extradata, side data, channel map); `av_dict_set` (a copy of each key and value) | the context | `avformat_free_context` |
 //! | a stream's replaced extradata | `av_mallocz`, padded, in `replace_extradata`; the copied extradata it replaces is freed by `av_freep` first | the stream's `codecpar` | `avformat_free_context` |
+//! | a stream's extradata written anew ([`Output::write_stream_extradata`]) | `av_mallocz`, padded, once, and written in place ([`InPlace`]) | this crate until it is whole — freed by `av_free` where its writer does not fill it; then the stream's `codecpar`, the extradata it replaces freed by `av_freep` first | `avformat_free_context` |
 //! | a chapter and its title | `av_mallocz` (zeroed, as `avpriv_new_chapter` makes one) and `av_dict_set`, in [`Output::add_chapter`] | this crate until `av_dynarray_add_nofree` takes it; then the context | before that, `free_chapter` (`av_dict_free`, `av_free`) on each failure; after, `avformat_free_context`, which frees each chapter and the array |
 //! | the `AVIOContext` and its buffer | `StreamIo::from_write_seek` (ffmpeg-next): `av_mallocz` (32 KiB), `avio_alloc_context` | the `StreamIo`, held in `ManuallyDrop` by the `Output`; `ctx.pb` borrows it, and `AVFMT_FLAG_CUSTOM_IO` keeps libavformat from closing or freeing it | `StreamIo`'s `Drop` (`avio_flush`, the sink's flush through the guard, `av_freep` of the buffer, `avio_context_free`), dropped after the context; or `StreamIo::into_inner` in [`Output::into_sink`] |
 //! | the opaque: the boxed [`GuardedWriter`] over the caller's sink | `Box::into_raw`, inside `StreamIo` | the `StreamIo` | `Box::from_raw` in `StreamIo`'s `Drop`, dropping the sink; or in `into_inner`, which hands the sink back |
 //! | the panic latch and the seek record | `GuardedWriter::new` | shared by the guard and the `Output` (`Arc`: two owners) | the last of the two |
 //! | the tap's slot, and the tap in it | `GuardedWriter::new`; the tap boxed by [`Output::set_tap`] | shared by the guard and the `Output` (`Arc`: two owners), the tap behind the slot's lock | the last of the two, the tap with it |
-//! | a packet | the boundary's builders on the copy road ([`BodyRoute::Copy`]): `av_new_packet` and the payload copied, `av_packet_new_side_data` for each entry | this crate, until `av_interleaved_write_frame` takes its reference into the interleaving queue, which leaves the packet blank, even on error | the blank `Packet` drops; libavformat frees the queued reference when it writes it, at the trailer, or in `avformat_free_context` |
+//! | a packet | the boundary's builders on the copy road ([`BodyRoute::Copy`]): `av_new_packet` and the payload copied — or written in place, at its exact size ([`OutputPacket::VideoWritten`]) — `av_packet_new_side_data` for each entry | this crate, until `av_interleaved_write_frame` takes its reference into the interleaving queue, which leaves the packet blank, even on error | the blank `Packet` drops; libavformat frees the queued reference when it writes it, at the trailer, or in `avformat_free_context` |
 //!
 //! **Every road out:**
 //!
@@ -160,12 +161,13 @@
 //! | `set_write_btrt` | `av_opt_set_int` on the context's `priv_data`, the option `write_btrt` | the private context the context's allocation made, or null, which libavutil answers as an option not found; a NUL-terminated literal name; read by the muxer only at its start |
 //! | `add_stream` | `avformat_new_stream`; `avcodec_parameters_copy`; the media type written as an integer; `replace_extradata`; `settle_codec_tag`; `stream_copy_audio_rule`; the stream's `time_base`, `disposition`, `sample_aspect_ratio`, `avg_frame_rate`; `av_dict_set` | the stream just added, its `codecpar` its own; the ticket's parameters live and null-checked; extradata whose size with its padding fits an `int`, judged first; no `DONT_STRDUP`, so the texts are copied |
 //! | `replace_extradata` | `av_freep` of the old extradata; `av_mallocz`; the copy | the old one null or libavutil's; a fresh allocation of `bytes.len()` plus the padding, which cannot overlap `bytes` |
+//! | `write_stream_extradata` | `av_mallocz`; the room written through its writer ([`InPlace`]); `av_free` of a room not filled; `av_freep` of the stream's old extradata; the stream's `extradata` and `extradata_size` written | `index < nb_streams`, checked first; a fresh zeroed allocation of the size and its padding, reached through nothing else and initialized before the writer sees it; the old extradata null or libavutil's; the size with its padding an `int`, checked first; the context still being built, so that nothing has read the stream's parameters |
 //! | `settle_codec_tag` | the parameters' tag and codec id; the muxer's `codec_tag` list; `av_codec_get_id`, `av_codec_get_tag2` through shims taking integers; the tag cleared | the list null or libavformat's static, null-terminated tables |
 //! | `stream_copy_audio_rule` | the media type, the codec id and `block_align` | plain fields, the enums read as integers |
 //! | `add_chapter` | `nb_chapters`; `av_mallocz`; the chapter's fields; `av_dict_set`; `av_dynarray_add_nofree`; `nb_chapters` written | the count as the `int` the call takes, `c_int::MAX` refused; the chapter ours alone until the array takes it |
 //! | `free_chapter` | `av_dict_free`, `av_free` | a chapter this module allocated and no array took |
 //! | `write_header`, `write_trailer` | `avformat_write_header`, `av_write_trailer` | the phase allows exactly one of each, in order |
-//! | `write_packet` | the boundary's builders, on the copy road — an audio packet framed (`OutputPacket::AudioFramed`), its header and its payload copied into one `av_new_packet` allocation; the packet's `stream_index`; `av_interleaved_write_frame` | every builder copies, so nothing a caller holds is lent; a stream of this context; the reference taken over, the packet left blank |
+//! | `write_packet` | the boundary's builders, on the copy road — an audio packet framed (`OutputPacket::AudioFramed`), its header and its payload copied into one `av_new_packet` allocation; a video packet written (`OutputPacket::VideoWritten`), its payload written in place into one `av_new_packet` allocation of its size, and its entry of new extradata into one `av_packet_new_side_data` allocation of its own, zeroed first; the packet's `stream_index`; `av_interleaved_write_frame` | every builder copies or writes into its own allocation, so nothing a caller holds is lent; a stream of this context; the reference taken over, the packet left blank |
 //! | `into_sink` | the fields moved out of `ManuallyDrop`; `avformat_free_context`; `avio_flush`; `AVIOContext.error`; from `Failed`, `discard_buffered` in place of the flush | each field moved once; the context freed before the I/O context; `pb` live until `into_inner` |
 //! | `Drop` | `avformat_free_context`; from `Failed`, `discard_buffered`; `ManuallyDrop::drop` of the I/O context | each exactly once, the context first |
 //! | `discard_buffered` | the write context's `buf_ptr` and `buf_ptr_max` set to its `buffer` | the context live, no call using it; the buffer its own, freed with it |
@@ -207,6 +209,8 @@
 //! | `avformat_new_stream` | `add_stream` | null: an allocation, or the context's `max_streams` reached (`options.c` 252–257) | `Ffmpeg(ENOMEM)`; nothing added; the context `Failed` (R22, Codex R21 1) |
 //! | `avcodec_parameters_copy` | `add_stream` | a negative code (an allocation) | `Ffmpeg`; the context `Failed`, a stream half made |
 //! | `av_mallocz`, after `av_freep` of the old extradata | `replace_extradata` | null | `Ffmpeg(ENOMEM)`; `Failed` |
+//! | `av_mallocz` | `write_stream_extradata` | null | `Ffmpeg(ENOMEM)`, before the stream is touched: the context still being built, the stream holding the extradata it held |
+//! | `av_free`, `av_freep` | `write_stream_extradata` | none | — |
 //! | `av_codec_get_id`, `av_codec_get_tag2` | `settle_codec_tag` | none: an answer | — |
 //! | `av_dict_set` | `add_stream`, `add_chapter` | a negative code (an allocation) | `Ffmpeg`; in `add_stream` the context `Failed`; in `add_chapter` the chapter not yet taken is freed, and the context still being built |
 //! | `av_mallocz`, `av_dynarray_add_nofree` | `add_chapter` | null; a negative code | `Ffmpeg(ENOMEM)`, the context still being built; `Ffmpeg`, the chapter freed and the context `Failed` (R22, Codex R21 1) |
@@ -214,7 +218,7 @@
 //! | `av_rescale_q` | `guessed_audio_duration` | none: arithmetic, `INT64_MIN` of a sample rate below zero, as libavformat's own guess answers | — |
 //! | the ticket's rebuild (`avcodec_parameters_alloc` and its copies) | `add_stream` | its allocations, its limits | `Parameters`, before any stream is added |
 //! | `avcodec_parameters_free`, in the rebuilt `Parameters`' `Drop` | `add_stream` | none | — |
-//! | the copy road: `av_new_packet`, `av_packet_new_side_data` | `write_packet` | an allocation; a limit; side data libavcodec cannot name | `Build`, before libavformat is reached |
+//! | the copy road: `av_new_packet`, `av_packet_new_side_data` | `write_packet` | an allocation; a limit; side data libavcodec cannot name; of a packet written in place, a writer that does not fill its room (`ffmpeg_next::Error::Bug`) | `Build`, before libavformat is reached |
 //! | `avformat_write_header` | `write_header` | a negative code; the sink's panic, failed seek or failed write — the last read from the I/O context, as the header's own flush follows its check of it (`mux.c` 482–486) | the sink's fault, else `Ffmpeg`; the context `Failed` |
 //! | `av_interleaved_write_frame` | `write_packet` | a negative code; the sink's panic, failed seek or failed write (`mux.c` 751–752 answers the last as its own) | the sink's fault, else `Ffmpeg`; the context `Failed` |
 //! | `av_packet_unref`, in the blank `Packet`'s `Drop` | `write_packet` | none: a no-op on the packet `av_interleaved_write_frame` left blank | — |
@@ -264,7 +268,7 @@ use crate::{
   CodecId,
   boundary::{
     PacketBuildError, build_attachment_packet, build_audio_packet, build_audio_packet_framed,
-    build_data_packet, build_subtitle_packet, build_video_packet,
+    build_data_packet, build_subtitle_packet, build_video_packet, build_video_packet_written,
   },
   carrier::BodyRoute,
   error::ParametersError,
@@ -277,6 +281,8 @@ use crate::{
   ticket::CodecTicket,
   writer_guard::{GuardedWriter, SeekRecord, SinkClosed, SinkTap, TapSlot},
 };
+
+pub use crate::boundary::InPlace;
 
 /// `AVMEDIA_TYPE_VIDEO`, as the integer `AVCodecParameters.codec_type`
 /// stores it.
@@ -328,6 +334,8 @@ pub enum OutputCall {
   IntoSink,
   /// [`Output::set_tap`]: once, while the context is being built.
   Tap,
+  /// [`Output::write_stream_extradata`]: while the context is being built.
+  StreamExtradata,
 }
 
 /// A text handed to libavformat as a C string.
@@ -606,6 +614,24 @@ pub enum OutputPacket<'a, C: crate::FfmpegCarrier> {
     /// The bytes put before its payload.
     header: &'a [u8],
   },
+  /// A video packet whose payload its caller writes, in place of the
+  /// packet's own — and its entry of new extradata too, where it names
+  /// one: H.264's, HEVC's and VVC's units behind their lengths, and their
+  /// configuration record, which `mediaencode-ffmpeg`'s muxer makes of an
+  /// Annex B stream itself, so that libavformat is handed the form it
+  /// converts nothing of. The one packet built is allocated at the
+  /// payload's size and written in place ([`InPlace`]).
+  VideoWritten {
+    /// The packet: its side data, times, flags and stream. Its payload is
+    /// not copied.
+    packet: &'a VideoPacket<VideoPacketExtra, C::Buffer>,
+    /// The payload, written in place.
+    payload: InPlace<'a>,
+    /// The bytes written in place of the packet's entry of new extradata
+    /// (`AV_PKT_DATA_NEW_EXTRADATA`), where it holds one; `None` to copy
+    /// it as it is.
+    new_extradata: Option<InPlace<'a>>,
+  },
   /// A subtitle packet.
   Subtitle(&'a SubtitlePacket<SubtitlePacketExtra, C::Buffer>),
   /// A timed-data packet.
@@ -737,6 +763,23 @@ impl StreamCodec {
   /// holds it, without the padding.
   pub fn extradata(&self) -> &[u8] {
     &self.extradata
+  }
+
+  /// The extradata, taken.
+  pub fn into_extradata(self) -> Vec<u8> {
+    self.extradata
+  }
+
+  /// These parameters, `extradata` in place of their own: the stream as its
+  /// caller stated it, where the stream holds another form of the same
+  /// configuration that the caller made of it
+  /// ([`Output::write_stream_extradata`]) — a caller whose rules read the
+  /// configuration as stated, and whose file is the one it would be of
+  /// that.
+  #[must_use]
+  pub fn with_extradata(mut self, extradata: Vec<u8>) -> Self {
+    self.extradata = extradata;
+    self
   }
 }
 
@@ -1498,6 +1541,61 @@ impl<W: Write + Seek + Send + 'static> Output<W> {
     Ok(())
   }
 
+  /// Replaces `stream`'s extradata with the bytes `extradata` writes: the
+  /// one allocation libavutil makes of them, padded with the zeroes
+  /// libavcodec reads past it, written in place — a configuration its
+  /// caller makes of the one the stream was added with, a record of
+  /// parameter sets, which libavformat then holds in place of them.
+  ///
+  /// Only while the context is being built. Refused by name before
+  /// anything is allocated: a stream not in the context, and extradata too
+  /// large. An allocation that fails, and a writer that does not fill its
+  /// room, leave the stream holding the extradata it held and the context
+  /// as it was: nothing of the stream is touched before the new extradata
+  /// is whole.
+  pub fn write_stream_extradata(
+    &mut self,
+    stream: usize,
+    extradata: InPlace<'_>,
+  ) -> Result<(), OutputError> {
+    self.require(OutputCall::StreamExtradata, OutputPhase::Building)?;
+    let st = self.stream(stream)?;
+    let len = extradata.len();
+    if len > (c_int::MAX - AV_INPUT_BUFFER_PADDING_SIZE) as usize {
+      return Err(OutputError::ExtradataTooLarge { bytes: len });
+    }
+    let no_memory = OutputError::Ffmpeg(ffmpeg_next::Error::Other {
+      errno: libc::ENOMEM,
+    });
+    // SAFETY: a zeroed allocation of the extradata and its padding, null
+    // on failure; the zeroes past `len` are the padding, and those before
+    // it what the writer is handed, initialized.
+    let data = unsafe { av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE as usize) }.cast::<u8>();
+    if data.is_null() {
+      return Err(no_memory);
+    }
+    // SAFETY: `data` holds `len` bytes and its padding, a fresh allocation
+    // nothing else reaches, live until it is freed below or attached.
+    let filled = extradata.fill(unsafe { core::slice::from_raw_parts_mut(data, len) });
+    if !filled {
+      // SAFETY: `data` is libavutil's allocation, attached to nothing.
+      unsafe { av_free(data.cast::<c_void>()) };
+      return Err(OutputError::Ffmpeg(ffmpeg_next::Error::Bug));
+    }
+    // SAFETY: `st` is a live stream of the live context, still being built,
+    // and its `codecpar` the stream's own, which nothing else holds; its
+    // `extradata` is null or libavutil's allocation, freed by `av_freep`,
+    // and `data` takes its place, freed with the parameters. `len` fits a
+    // C `int` with its padding (judged above).
+    unsafe {
+      let par = (*st).codecpar;
+      av_freep(addr_of_mut!((*par).extradata).cast::<c_void>());
+      (*par).extradata = data;
+      (*par).extradata_size = len as c_int;
+    }
+    Ok(())
+  }
+
   /// Writes the header: the end of building, the start of writing.
   ///
   /// A failure leaves the context [`OutputPhase::Failed`]: libavformat
@@ -1549,6 +1647,11 @@ impl<W: Write + Seek + Send + 'static> Output<W> {
         OutputPacket::AudioFramed { packet, header } => {
           build_audio_packet_framed(packet, header, limits)
         }
+        OutputPacket::VideoWritten {
+          packet,
+          payload,
+          new_extradata,
+        } => build_video_packet_written(packet, payload, new_extradata, limits),
         OutputPacket::Subtitle(p) => build_subtitle_packet::<C>(p, limits, BodyRoute::Copy),
         OutputPacket::Data(p) => build_data_packet::<C>(p, limits, BodyRoute::Copy),
         OutputPacket::Cover(p) => build_attachment_packet::<C>(p, limits, BodyRoute::Copy),

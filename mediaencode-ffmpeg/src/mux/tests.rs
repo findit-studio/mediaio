@@ -1195,6 +1195,7 @@ fn eac3_track(frame_size: i32) -> TrackState {
     apv: Vec::new(),
     buffered: 0,
     flv_rewrites: false,
+    unconverted: false,
     presented: None,
     wav_last: None,
     configured: false,
@@ -5412,4 +5413,224 @@ fn edit_spans_are_counted_as_movenc_counts_them() {
     i128::from(i64::MIN),
     "past INT64_MAX"
   );
+}
+
+/// Every stream of `alphabet`'s bytes of `most` bytes or fewer.
+fn streams(alphabet: &[u8], most: u32) -> impl Iterator<Item = Vec<u8>> + '_ {
+  (0..=most).flat_map(move |len| {
+    (0..alphabet.len().pow(len)).map(move |mut index| {
+      (0..len)
+        .map(|_| {
+          let byte = alphabet[index % alphabet.len()];
+          index /= alphabet.len();
+          byte
+        })
+        .collect()
+    })
+  })
+}
+
+/// `bytes`' units as the mirror read them of FFmpeg's source, each behind
+/// its 4-byte length: `ff_nal_parse_units_buf`'s buffer (`nal.c` 74–111,
+/// 133–144).
+fn rewritten_reference(bytes: &[u8]) -> Vec<u8> {
+  records::nal_units_reference(bytes)
+    .flat_map(|unit| [&(unit.len() as u32).to_be_bytes()[..], unit].concat())
+    .collect()
+}
+
+/// `ff_hevc_annexb2mp4`'s walk where it filters the parameter sets, read of
+/// its source a line at a time (`hevc.c` 1215–1244): the rewrite's buffer
+/// walked while more than four bytes are left, a unit's type read of the
+/// byte after its length, and a VPS, an SPS and a PPS passed over.
+fn hevc_sample_reference(bytes: &[u8]) -> Vec<u8> {
+  let rewritten = rewritten_reference(bytes);
+  let mut out = Vec::new();
+  let mut at = 0;
+  while rewritten.len() - at > 4 {
+    let stated = u32::from_be_bytes([
+      rewritten[at],
+      rewritten[at + 1],
+      rewritten[at + 2],
+      rewritten[at + 3],
+    ]);
+    let len = (stated as usize).min(rewritten.len() - at - 4);
+    let kind = (rewritten[at + 4] >> 1) & 0x3F;
+    at += 4;
+    if !(32..=34).contains(&kind) {
+      out.extend_from_slice(&(len as u32).to_be_bytes());
+      out.extend_from_slice(&rewritten[at..at + len]);
+    }
+    at += len;
+  }
+  out
+}
+
+/// **The split the muxer writes by is the split its mirror read** (#94).
+/// The records and the packets this muxer makes are written by the pure
+/// layer's split ([`records::nal_units`], `mediaspine`'s `annexb::units`),
+/// and every rule counts by it; the mirror's own reading of FFmpeg's
+/// splitter, a byte at a time (`nal.c` 31–111), is held to it over every
+/// stream of nine bytes or fewer of a zero, a one and another byte —
+/// every arrangement of start codes, of the zeros before and after them,
+/// and of a start code the stream's end cuts.
+#[test]
+fn the_split_written_by_is_the_split_the_mirror_read() {
+  let mut units = 0;
+  for stream in streams(&[0, 1, 0x42], 9) {
+    assert!(
+      records::nal_units(&stream).eq(records::nal_units_reference(&stream)),
+      "{stream:?}"
+    );
+    units += records::nal_units(&stream).count();
+  }
+  assert!(units > 5_000, "the streams hold units: {units}");
+}
+
+/// **A rewrite fills the room counted of it, and no other** (#94). The
+/// decision counts a packet's rewrite ([`nal::rewritten_len`]) and the
+/// write fills the one packet allocated at that count
+/// ([`nal::write_rewritten`]): what is written is FFmpeg's rewrite
+/// (`ff_nal_parse_units`), byte for byte, and a room a byte longer or
+/// shorter is answered, not written past nor left short.
+#[test]
+fn a_rewrite_fills_the_room_counted_of_it_and_no_other() {
+  for stream in streams(&[0, 1, 0x26], 9) {
+    let expected = rewritten_reference(&stream);
+    let len = nal::rewritten_len(&stream, nal::Kept::All);
+    assert_eq!(len, expected.len() as u64, "{stream:?}");
+    assert_eq!(len, nal_rewritten_bytes(&stream), "{stream:?}");
+    let mut room = vec![0xA5_u8; expected.len()];
+    assert!(nal::write_rewritten(&stream, nal::Kept::All, &mut room));
+    assert_eq!(room, expected, "{stream:?}");
+    let mut long = vec![0xA5_u8; expected.len() + 1];
+    assert!(!nal::write_rewritten(&stream, nal::Kept::All, &mut long));
+    assert_eq!(long[expected.len()], 0xA5, "nothing past the rewrite");
+    if let Some(short) = expected.len().checked_sub(1) {
+      assert!(!nal::write_rewritten(
+        &stream,
+        nal::Kept::All,
+        &mut vec![0; short]
+      ));
+    }
+  }
+}
+
+/// **MP4's `hvc1` sample holds the units FFmpeg's walk keeps** (#94; A22).
+/// Under `hvc1` movenc writes a packet's units but its VPSs, SPSs and PPSs
+/// (`ff_hevc_annexb2mp4`, `hevc.c` 1204–1250), by a walk of the rewrite's
+/// buffer that reads an empty unit's type of the next unit's length and
+/// leaves an empty last unit unwalked. What this muxer counts and writes
+/// of the packet is that walk's output, over every stream of eight bytes or
+/// fewer of a zero, a one, and the first bytes of a VPS, a PPS and a slice.
+#[test]
+fn mp4s_hvc1_sample_holds_the_units_ffmpegs_walk_keeps() {
+  let kept = nal::Kept::HevcSample;
+  let written = |stream: &[u8]| {
+    let mut room = vec![0xA5_u8; nal::rewritten_len(stream, kept) as usize];
+    assert!(nal::write_rewritten(stream, kept, &mut room), "{stream:?}");
+    room
+  };
+  let (mut dropped, mut empty) = (0, 0);
+  for stream in streams(&[0, 1, 0x40, 0x44, 0x26], 8) {
+    let expected = hevc_sample_reference(&stream);
+    assert_eq!(written(&stream), expected, "{stream:?}");
+    dropped += usize::from(expected.len() < rewritten_reference(&stream).len());
+    empty += usize::from(expected.windows(4).any(|len| len == [0; 4]));
+  }
+  assert!(
+    dropped > 1000 && empty > 50,
+    "the streams reach the walk's turns: {dropped} dropped of, {empty} of an empty unit"
+  );
+
+  // The parameter sets dropped, the units around them kept in their order.
+  let aud = [0x46, 0x01, 0x50];
+  let slice = [0x26, 0x01, 0xAF, 0x08];
+  let sei = [0x4E, 0x01, 0x05];
+  let stream = start_coded(&[
+    &aud,
+    &[0x40, 0x01, 0x0C],
+    &[0x42, 0x01, 0x01],
+    &sei,
+    &[0x44, 0x01, 0xC0],
+    &slice,
+  ]);
+  assert_eq!(
+    written(&stream),
+    [
+      &[0, 0, 0, 3][..],
+      &aud,
+      &[0, 0, 0, 3],
+      &sei,
+      &[0, 0, 0, 4],
+      &slice
+    ]
+    .concat()
+  );
+  // An empty unit before a VPS: its type is read of the VPS's length, whose
+  // first byte is zero, and it is written, of no bytes; the VPS is not.
+  assert_eq!(written(&[0, 0, 1, 0, 0, 1, 0x40, 0x01]), [0, 0, 0, 0]);
+  // An empty last unit — a start code and a zero at the stream's end — is
+  // not walked, and one before it is.
+  assert_eq!(
+    written(&[0, 0, 1, 0x26, 0, 0, 1, 0]),
+    [0, 0, 0, 1, 0x26],
+    "the last, of no bytes, not written"
+  );
+  assert_eq!(
+    nal::rewritten_len(&[0, 0, 1, 0x26, 0, 0, 1, 0], nal::Kept::All),
+    5 + 4,
+    "which the whole rewrite writes"
+  );
+  // A packet of parameter sets alone writes a sample of no bytes.
+  assert_eq!(
+    nal::rewritten_len(
+      &start_coded(&[&[0x40, 0x01], &[0x42, 0x01], &[0x44, 0x01]]),
+      kept
+    ),
+    0
+  );
+}
+
+/// **A configuration is identified by the record libavformat holds**
+/// (#94). libavformat holds a track's record where this muxer makes it,
+/// and compares a packet's new configuration with it as records
+/// (`movenc.c` 7047–7054; `flvenc.c` 1259): two Annex B configurations
+/// that differ in what a record does not hold — a start code's length, a
+/// unit it leaves out — are one ([`nal::Form::same`]), and FLV's fold of a
+/// configuration is the fold of its record, never held
+/// ([`record_identity`]).
+#[test]
+fn a_configuration_is_identified_by_the_record_libavformat_holds() {
+  let sps: &[u8] = &[0x67, 66, 0, 31, 0xAA];
+  let pps: &[u8] = &[0x68, 0xCE];
+  let three = [&[0, 0, 1][..], sps, &[0, 0, 1], pps].concat();
+  let four = start_coded(&[sps, pps]);
+  let delimited = start_coded(&[&[0x09, 0xF0], sps, pps]);
+  let other = start_coded(&[sps, &[0x68, 0xCF]]);
+  let bare = start_coded(&[sps]);
+  let form = nal::Form::Avcc;
+  assert!(form.same(&three, &four) && form.same(&delimited, &four));
+  assert!(!form.same(&other, &four));
+  assert!(!form.same(&bare, &bare), "no record, none the same");
+
+  let own = Some(OwnRecords {
+    form,
+    converts_new: true,
+  });
+  let identity = |config: &[u8]| record_identity(own, CodecId::H264, config);
+  let as_it_is = |config: &[u8]| (config.len() as u64, config_fold(CONFIG_SEED, config));
+  let made = form.record(&four).expect("a record");
+  let mut record = vec![0_u8; made.len()];
+  assert!(made.write(&mut record));
+  // The record's, folded in the runs it is written in.
+  assert_eq!(identity(&four), as_it_is(&record));
+  assert_eq!(identity(&three), identity(&four));
+  assert_eq!(identity(&delimited), identity(&four));
+  assert_ne!(identity(&other), identity(&four));
+  // A record is held as it is, as is a configuration no record is made
+  // of, and one of a track whose records are libavformat's.
+  assert_eq!(identity(&record), as_it_is(&record));
+  assert_eq!(identity(&bare), as_it_is(&bare));
+  assert_eq!(record_identity(None, CodecId::H264, &four), as_it_is(&four));
 }
