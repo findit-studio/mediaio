@@ -5006,6 +5006,13 @@ pub enum PayloadRule {
   /// none (`ff_mov_write_packet`, 7083–7160): the file would hold a sample
   /// fewer. FLV and Matroska write a tag or a block of no bytes of either,
   /// and take the packet.
+  ///
+  /// A caller whose encoder puts out its parameter sets as a packet of
+  /// their own — refused so under `hvc1` alone, whose samples hold none,
+  /// movenc's walk dropping them — drops that packet where they are the
+  /// track's configuration already, which its record holds, and brings new
+  /// ones as the next packet's new extradata, of which a sample description
+  /// is made (L250).
   #[error("the packet holds no NAL unit the track's samples keep")]
   NoUnit,
   /// Matroska and WebM: a packet whose block — its payload as written and
