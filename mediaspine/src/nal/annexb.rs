@@ -77,14 +77,8 @@ fn units_of<'a>(bytes: &'a [u8], mut codes: StartCodes<'a>) -> Units<'a> {
 }
 
 /// [`units`], by a search of the caller's: how the search's laws time the
-/// split by each kernel in one process (`scan/tests.rs`), where they do.
-#[cfg(all(
-  test,
-  feature = "std",
-  target_arch = "aarch64",
-  target_endian = "little",
-  not(miri)
-))]
+/// split by each kernel in one process (`scan/tests.rs`).
+#[cfg(all(test, feature = "std", not(miri)))]
 pub(crate) fn units_by<'a>(bytes: &'a [u8], codes: StartCodes<'a>) -> Units<'a> {
   units_of(bytes, codes)
 }
