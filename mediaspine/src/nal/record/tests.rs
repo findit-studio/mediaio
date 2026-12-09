@@ -822,16 +822,25 @@ fn hevc_header(kind: u8, layer: u8) -> [u8; 2] {
   [kind << 1 | layer >> 5, (layer & 0x1F) << 3 | 1]
 }
 
+/// The laws' profile compatibility flags — Main's and Main 10's — and
+/// constraint flags: progressive and frame only (H.265, 7.4.4).
+const HEVC_FLAGS: (u32, u64) = (0x6000_0000, 0x9000_0000_0000);
+
 /// `profile_tier_level(1, sub_layers)` (H.265, 7.3.3): Main at level 3.1,
-/// no sub-layer's profile or level.
-fn hevc_ptl(syntax: Syntax, sub_layers: u32) -> Syntax {
+/// no sub-layer's profile or level, of the profile compatibility flags and
+/// the 48 constraint flags `flags`.
+fn hevc_ptl_of(
+  syntax: Syntax,
+  sub_layers: u32,
+  (compatibility, constraints): (u32, u64),
+) -> Syntax {
   let syntax = syntax
     .u(0, 2)
     .u(0, 1)
     .u(1, 5)
-    .u(0x6000_0000, 32)
-    .u(0x9000, 16)
-    .u(0, 32)
+    .u(u64::from(compatibility), 32)
+    .u(constraints >> 32, 16)
+    .u(constraints & 0xFFFF_FFFF, 32)
     .u(93, 8)
     .times(sub_layers, |syntax| syntax.u(0, 2));
   if sub_layers > 0 {
@@ -843,6 +852,12 @@ fn hevc_ptl(syntax: Syntax, sub_layers: u32) -> Syntax {
 
 /// An HEVC VPS of `sub_layers` sub-layers less one.
 fn hevc_vps(sub_layers: u32) -> Vec<u8> {
+  hevc_vps_of(sub_layers, HEVC_FLAGS)
+}
+
+/// [`hevc_vps`], its profile, tier and level of the flags `flags`
+/// ([`hevc_ptl_of`]).
+fn hevc_vps_of(sub_layers: u32, flags: (u32, u64)) -> Vec<u8> {
   let syntax = Syntax::default()
     .u(0, 4)
     .u(3, 2)
@@ -850,7 +865,10 @@ fn hevc_vps(sub_layers: u32) -> Vec<u8> {
     .u(u64::from(sub_layers), 3)
     .u(1, 1)
     .u(0xFFFF, 16);
-  unit(&hevc_header(32, 0), hevc_ptl(syntax, sub_layers).u(0, 8))
+  unit(
+    &hevc_header(32, 0),
+    hevc_ptl_of(syntax, sub_layers, flags).u(0, 8),
+  )
 }
 
 /// How an SPS's HRD parameters write a sub-layer's picture rate (H.265,
@@ -882,6 +900,8 @@ struct HevcSps {
   hrd: Option<(Rate, u32)>,
   /// Its VUI's `min_spatial_segmentation_idc`.
   segmentation: Option<u32>,
+  /// Its profile, tier and level's flags ([`hevc_ptl_of`]).
+  flags: (u32, u64),
 }
 
 impl HevcSps {
@@ -895,6 +915,7 @@ impl HevcSps {
     long_term: None,
     hrd: None,
     segmentation: None,
+    flags: HEVC_FLAGS,
   };
 
   /// The SPS (H.265, 7.3.2.2.1; its VUI, E.2.1; its HRD parameters, E.2.2).
@@ -903,7 +924,9 @@ impl HevcSps {
       .u(0, 4)
       .u(u64::from(self.sub_layers), 3)
       .u(1, 1);
-    syntax = hevc_ptl(syntax, self.sub_layers).ue(0).ue(self.chroma);
+    syntax = hevc_ptl_of(syntax, self.sub_layers, self.flags)
+      .ue(0)
+      .ue(self.chroma);
     if self.chroma == 3 {
       syntax = syntax.u(0, 1);
     }
@@ -1117,6 +1140,48 @@ fn hvcc_folds_the_segmentation_and_the_parallelism() {
   assert_eq!(record(&[None], &[(true, false)]), (0, 0));
   assert_eq!(record(&[Some(4096)], &[(true, false)]), (0, 0));
   assert_eq!(record(&[Some(0)], &[(true, false)]), (0, 0));
+}
+
+/// **Every profile, tier and level's flags are folded, as FFmpeg folds
+/// them** (`hvcc_update_ptl`, `hevc.c` 143, 149): a VPS and an SPS of other
+/// profile compatibility and constraint flags — each of a flag the other
+/// is not — make a record of the flags both hold. The record is the one
+/// libavformat 63.1.102 (FFmpeg 9.0.2) writes of the configuration under
+/// MP4's `hev1` and `hvc1` (`ff_isom_write_hvcc` through `movenc`).
+///
+/// PLANT: the record of the last one's flags (review 1's P11): the
+/// compatibility and the constraints differ.
+#[test]
+fn hvcc_folds_every_profiles_flags_as_ffmpeg_folds_them() {
+  let config = annex_b(&[
+    &hevc_vps_of(0, (0x6000_0000, 0x9000_0000_0002)),
+    &HevcSps {
+      flags: (0x4000_0001, 0x9000_0000_0001),
+      ..HevcSps::PLAIN
+    }
+    .unit(),
+    &hevc_pps(false, false),
+  ]);
+  for (complete, record) in [
+    (
+      false,
+      "0101400000009000000000005df000fcfdf8f800000f03200001001740010c01ffff01600000030090000003\
+       000003025d0080210001001c42010101400000030190000003000003015da020810596baac12e08022000100\
+       064401c0718001",
+    ),
+    (
+      true,
+      "0101400000009000000000005df000fcfdf8f800000f03a00001001740010c01ffff01600000030090000003\
+       000003025d0080a10001001c42010101400000030190000003000003015da020810596baac12e080a2000100\
+       064401c0718001",
+    ),
+  ] {
+    let made = Kind::Hvcc { complete }.record(&config).expect("a record");
+    assert_eq!(made, hex(record), "complete {complete}");
+    // The compatibility flags, and the constraint flags, both PTLs hold.
+    assert_eq!(made[2..6], 0x4000_0000_u32.to_be_bytes());
+    assert_eq!(made[6..12], 0x9000_0000_0000_u64.to_be_bytes()[2..]);
+  }
 }
 
 /// An incomplete record holds whatever parameter sets it is given, none
@@ -1429,6 +1494,8 @@ struct VvcSps {
   depth: u32,
   /// `sps_num_subpics_minus1`, where it writes subpicture information.
   subpictures: Option<u32>,
+  /// Its profile, tier and level's sub-profiles, where it writes one.
+  sub_profiles: &'static [u32],
 }
 
 impl VvcSps {
@@ -1439,6 +1506,7 @@ impl VvcSps {
     height: 64,
     depth: 2,
     subpictures: None,
+    sub_profiles: &[],
   };
 
   /// The SPS (H.266, 7.3.2.4), 4:2:0 in coding tree blocks of 128.
@@ -1451,7 +1519,7 @@ impl VvcSps {
       .u(u64::from(self.profile), 1);
     if self.profile {
       let levels = vec![None; self.sub_layers as usize];
-      syntax = vvc_ptl(syntax, &levels, &[]);
+      syntax = vvc_ptl(syntax, &levels, self.sub_profiles);
     }
     // No gradual decoding refresh, no reference picture resampling; the
     // picture; no conformance window.
@@ -1658,6 +1726,48 @@ fn vvcc_writes_the_sub_layers_level_flags_as_ffmpegs_readers_read_them() {
       let written: Vec<u8> = levels.iter().rev().flatten().copied().collect();
       assert_eq!(record[9..9 + written.len()], written, "{what}: the levels");
     }
+  }
+}
+
+/// **The sub-profiles are FFmpeg's fold** (`vvcc_update_ptl`, `vvc.c`
+/// 168–175): of two SPSs' profiles, tiers and levels, of two sub-profiles
+/// and of one, the record holds as many as the most — the last one's, and
+/// past its count the zeros its own array holds there. The record is the
+/// one libavformat 63.1.102 (FFmpeg 9.0.2) writes of the configuration
+/// under MP4's `vvc1` and `vvi1` (`ff_isom_write_vvcc` through `movenc`).
+///
+/// PLANT: the fewest sub-profiles kept (review 1's P15): one.
+#[test]
+fn vvcc_holds_the_most_sub_profiles_as_ffmpeg_folds_them() {
+  let first = VvcSps {
+    profile: true,
+    sub_profiles: &[0x1111_1111, 0x2222_2222],
+    ..VvcSps::PLAIN
+  }
+  .unit();
+  let second = VvcSps {
+    profile: true,
+    sub_profiles: &[0x3333_3333],
+    ..VvcSps::PLAIN
+  }
+  .unit();
+  let config = annex_b(&[&first, &second, VVC_PPS]);
+  for (complete, record) in [
+    (
+      true,
+      "ff00155f01023380023333333300000000004000400000028f000200160079000d0233800211111111222222\
+       2200820411804000120079000d02338001333333330082041180409000010003008180",
+    ),
+    (
+      false,
+      "ff00155f01023380023333333300000000004000400000020f000200160079000d0233800211111111222222\
+       2200820411804000120079000d02338001333333330082041180401000010003008180",
+    ),
+  ] {
+    let made = Kind::Vvcc { complete }.record(&config).expect("a record");
+    assert_eq!(made, hex(record), "complete {complete}");
+    // Two sub-profiles: the second SPS's, then a zero.
+    assert_eq!(made[8..17], [2, 0x33, 0x33, 0x33, 0x33, 0, 0, 0, 0]);
   }
 }
 
