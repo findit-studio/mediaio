@@ -3,6 +3,9 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+// CI's nightly step: every match over a writer's `#[non_exhaustive]` types
+// names each of its variants (see `mux::goat`).
+#![cfg_attr(goat_exhaustive, feature(non_exhaustive_omitted_patterns_lint))]
 
 pub mod catalogue;
 pub mod mux;
@@ -10,9 +13,10 @@ pub mod mux;
 pub use catalogue::{Admitted, CATALOGUE, EncoderRefusal, Entry, License, encoder_by_name, lookup};
 pub use mux::{
   AutomaticFilter, BitRateBox, CarrierMuxer, CodedSideDataReadBack, ContainerName, Counts,
-  FfmpegMuxRefusal, FfmpegMuxer, FfmpegOwnedMuxer, Found, LayoutReadBack, MuxFault, MuxOpenError,
-  MuxOptions, MuxReport, MuxStage, PayloadRule, Rewrite, SideDataFate, Uncarried, Unfollowed, Why,
-  Withheld, WriteBtrt, WrittenOtherwise, WrittenPart,
+  FfmpegMuxRefusal, FfmpegMuxer, FfmpegOwnedMuxer, Found, GoatWriter, LayoutReadBack, MuxFault,
+  MuxOpenError, MuxOptions, MuxReport, MuxStage, OggCommentRule, OggEndRule, OggHeaderRule,
+  OggLoss, OggOpenRule, OggPacketRule, OggPageRule, OggRule, PayloadRule, Rewrite, SideDataFate,
+  Uncarried, Unfollowed, Unnamed, Why, Withheld, WriteBtrt, WrittenOtherwise, WrittenPart,
 };
 // What a fault and a refusal name, from the base's muxing context. That
 // module is hidden from the base's documentation, but these four are this

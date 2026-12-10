@@ -177,6 +177,22 @@ jobs:
     - name: The umbrella with ffmpeg
       run: cargo test -p mediaio --features ffmpeg
 
+  goat-exhaustive:
+    # The family writers' `#[non_exhaustive]` types, matched with an arm a
+    # variant (findit-studio/mediaio#97, #98): a nightly build denies an
+    # omitted one, and its control shows it caught.
+    name: goat exhaustive (nightly)
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: ./.github/actions/ffmpeg
+      with:
+        variant: lgpl
+    - name: Install Rust
+      run: rustup update nightly
+    - name: Every writer variant has its own arm, and the control
+      run: ci/goat_exhaustive.sh
+
   coverage:
     name: coverage
     runs-on: macos-latest

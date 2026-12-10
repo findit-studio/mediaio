@@ -42,9 +42,18 @@
 //! Wave64, and the common raw streams (table H), the modern formats the
 //! owner keeps (R21) — and any other is refused at open by the name
 //! libavformat resolves it to ([`MuxOpenError::ContainerNotSupported`]);
-//! Ogg and MP3, audited, are withheld, refused by name and the reason until
-//! the project's own Ogg and MPEG audio writers land
-//! ([`MuxOpenError::ContainerWithheld`]).
+//! Ogg's four muxers — `ogg`, `oga`, `ogv`, `opus` — are not libavformat's
+//! to write: the muxer they resolve to routes them to the family's own Ogg
+//! writer, oggoat, FFmpeg still encoding and demuxing the packets (see
+//! [`goat`], findit-studio/mediaio#97); MP3 and MP2, audited, are withheld,
+//! refused by name and the reason until the project's own MPEG audio
+//! writer lands ([`MuxOpenError::ContainerWithheld`]).
+//!
+//! File-level tags have no channel in this muxer yet, for any container
+//! (the census's A15): its open takes the tracks, the chapters and the
+//! options, so each container carries each track's language, the chapters
+//! with their titles and the cover pictures, and nothing of a file's own
+//! tags.
 //! A container is known by that
 //! muxer, never by the name's spelling: libavformat matches a name
 //! case-insensitively, so `MP4` opens MP4's muxer and meets every rule
@@ -597,7 +606,9 @@
 //! part 2b-i two more, ISMV's live manifest. The counts are of the muxers
 //! then admitted; R21 dropped AVI, ASF, NUT and ISMV, and with them their
 //! rows (A19, A20, A24, N1, S4, S5), A12 left a note (Q5); and it withheld
-//! Ogg, and with it S1, its comment header's bound (Q3). Two mechanisms
+//! Ogg, and with it S1, its comment header's bound (Q3) — Ogg written since
+//! by the family's own writer, oggoat (#97), which retires A14 and Ogg's
+//! part of A15. Two mechanisms
 //! carry most findings. A dynamic buffer holds its first 1024
 //! bytes in the context its open allocates, and grows past them by
 //! `av_reallocp`, whose failure — or a write past `INT_MAX` — sets the
@@ -648,8 +659,8 @@
 //! | A11 | DVD subtitles' palette (8000–8048; discarded at 8752) | the `esds` written of no palette — and the size line's width and height left unset, the return at 8037 before 8044–8045, the `tkhd` taking the codec parameters' dimensions (F9) | omission: returned before any write (8035–8037) | out of reach: 128 bytes | detected at `finish` by the write audit (#95): the `esds`'s decoder-specific information, its sixteen colours as movenc converts them ([`WrittenPart::Palette`]) — L228 |
 //! | — | a note: the `tfra` index of a fragmented MOV-family output — A12, ISMV's fragments, gone with ISMV (R21, the owner's ruling on letter 1, Q5) | every fragmented output of the MOV family collects the same `tfra` index: its count raised before the growth whose failure frees and nulls it, the answer discarded, the trailer's `mfra` reading every entry through the null index (`mov_add_tfra_entries`, `movenc.c` 5803–5840; 6107, 6850, 9127–9129) | memory fault | — | none written: no mode this release writes fragments. The pending fragmented-MP4 design meets it, `+skip_trailer` — no `mfra` written — the road there |
 //! | A13 | AVIF (9154–9213) | its sample buffer's growth read as none, an `mdat` of no sample written; its `moov`'s null buffer's open answered as the size, every chunk's offset moved by it | omission and misreport: 0 bytes and a null buffer written as none (9189–9198); the open's code taken as the size (8911–8912, 9179–9181) | bounded: the samples ([`FRAGMENT_BYTES_MAX`]), the `moov` (S2) | detected at `finish` by the write audit (#95): the `mdat`'s payload against the bytes the track's samples were written of, its first item's extent offset and an animated track's first chunk offset against the payload's first byte ([`WrittenPart::MediaData`], [`WrittenPart::ItemLocation`], [`WrittenPart::ChunkOffsets`]) — L219, L220 |
-//! | A14 | Ogg's pages (`ogg_buffer_page`, `oggenc.c` 189–212) | a page's list node, its failure discarded at every call: the page left full and the next segment count, less one, handed to `memset` as `SIZE_MAX` (247–253) | memory fault: `memset` of `SIZE_MAX` bytes past the page's segments (252), then `segments[255]` (256) — every page buffered through `ogg_buffer_page` (233–234, 239–242, 275–280, 285–286), a page whose buffering fails taking the next segments until it is full: no road avoids it | out of reach: the node's and the page's fixed sizes; the comment header bounded exactly at open until R21 (S1), Ogg withheld since | Ogg withheld at open (R21, the owner's ruling on letter 1, Q3: [`MuxOpenError::ContainerWithheld`], [`Withheld::OggPageBuffering`]) until the project's own Ogg writer, findit-studio/oggoat, lands — the row its evidence |
-//! | A15 | the metadata conversion every Vorbis-comment, ID3v2 and Matroska writer runs (`ff_metadata_conv`, `metadata.c` 26–57) | a tag dropped where its `av_dict_set` fails: Ogg's language and MP3's chapter titles; of Matroska, its ENCODER alone — its chapter titles each written before their own conversion, its tracks' and attachments' language, file name and MIME type read before the context's, and kept out of its Tags (`mkv_write_chapters`, `matroskaenc.c` 2457–2467; `mkv_check_tag_name`, 2293–2305; 2355; F3) | omission: the tag dropped (`av_dict_set`) | out of reach: each value one the base set through `av_dict_set` with its own copy, under the same limit, refused first there, the open's fault | Matroska's part outside the contract by the owner's ruling on letter 1 (b): libavformat's own ENCODER, which carries no byte the caller handed, the base setting no other context metadata; Ogg's part and MP3's withheld muxers' (Q3, Q4), their evidence |
+//! | A14 | Ogg's pages (`ogg_buffer_page`, `oggenc.c` 189–212) | a page's list node, its failure discarded at every call: the page left full and the next segment count, less one, handed to `memset` as `SIZE_MAX` (247–253) | memory fault: `memset` of `SIZE_MAX` bytes past the page's segments (252), then `segments[255]` (256) — every page buffered through `ogg_buffer_page` (233–234, 239–242, 275–280, 285–286), a page whose buffering fails taking the next segments until it is full: no road avoids it | out of reach: the node's and the page's fixed sizes; the comment header bounded exactly at open until R21 (S1), Ogg withheld since | retired (#97): libavformat's Ogg muxer is never opened — `ogg`, `oga`, `ogv` and `opus` are written by the family's own writer, oggoat, which allocates its page buffers at open, fallibly, and none per page ([`goat`]); withheld at open from R21 (the owner's ruling on letter 1, Q3) until then — the row its evidence |
+//! | A15 | the metadata conversion every Vorbis-comment, ID3v2 and Matroska writer runs (`ff_metadata_conv`, `metadata.c` 26–57) | a tag dropped where its `av_dict_set` fails: Ogg's language and MP3's chapter titles; of Matroska, its ENCODER alone — its chapter titles each written before their own conversion, its tracks' and attachments' language, file name and MIME type read before the context's, and kept out of its Tags (`mkv_write_chapters`, `matroskaenc.c` 2457–2467; `mkv_check_tag_name`, 2293–2305; 2355; F3) | omission: the tag dropped (`av_dict_set`) | out of reach: each value one the base set through `av_dict_set` with its own copy, under the same limit, refused first there, the open's fault | Matroska's part outside the contract by the owner's ruling on letter 1 (b): libavformat's own ENCODER, which carries no byte the caller handed, the base setting no other context metadata; Ogg's part retired with A14 (#97): oggoat writes each track's language into its comment itself; MP3's withheld muxer's (Q4), its evidence. File-level tags have no channel in the muxer yet, for any container |
 //! | A16 | MPEG-TS's raw AAC, through its nested ADTS muxer (`mpegtsenc.c` 1980–2003) | the nested buffer closed unchecked: a null buffer and `-64` bytes copied into the PES payload (2232) | memory fault: `memcpy` of a null buffer and `SIZE_MAX - 63` bytes (2232) — avoided where the muxer frames each packet in ADTS itself, which MPEG-TS takes as it is (1977) | out of reach: an ADTS frame of at most 8191 bytes ([`PayloadRule::AdtsFrame`]) | closed by r3 (R20, ruled): this muxer frames each raw packet in ADTS itself, of the configuration, as FFmpeg's ADTS writer frames it, and MPEG-TS takes the frame as it is, its nested muxer never fed ([`AdtsFraming`]) — L179, L180, `adts_frames_are_made_as_ffmpegs_adts_writer_makes_them` |
 //! | A17 | MP3's Xing frame (`mp3enc.c` 145–286; discarded at 632) | its buffer's open discarded after the frame's offset is set, its close unchecked: the trailer writing into a null frame (400–469) | memory fault: the frame's fields written through the null frame and its offset (412–466), its CRC read through it (465) — avoided by `write_xing` off (161–162, 515–516) | out of reach: one frame of at most 1440 bytes (205–220) | MP3 withheld at open (R21, the owner's ruling on letter 1, Q4: [`MuxOpenError::ContainerWithheld`], [`Withheld::Mp3XingFrame`]) until the project's own MPEG audio writer, findit-studio/mpegoat, lands — the row its evidence; no Xing reservation built |
 //! | A18 | MP3's ID3v2 frames (`id3v2enc.c` 66–98, 259–329) | each frame made in a dynamic buffer, its growth read as none: a title's frame and the table of contents written empty; a chapter written empty while the tag's size, the writers' own sum (`ff_id3v2_finish`, 421–443), counts its element id, times and title — the reader taking the first audio frames as the tag's; a text frame's open failure taken for no match and written again as a `TXXX` frame | omission and misreport: 0 bytes and a null buffer written as none (85–94, 279–285, 317–323) | bounded exactly at open until R21, MP3 withheld since | a withheld muxer's (Q4), its evidence |
@@ -1498,12 +1509,12 @@
 //! name, before any stream is added, nothing written
 //! ([`MuxOpenError::ContainerNotSupported`]). Of the 185 muxers FFmpeg
 //! 9.0.1 registers, these 19 names — 20 muxers, two of them `matroska` —
-//! are written. Audited and withheld, refused by name and the reason
-//! ([`MuxOpenError::ContainerWithheld`]): Ogg's four, `ogg`, `oga`, `ogv`
-//! and `opus`, whose page buffering can corrupt memory on an allocation
-//! failure (A14), until the project's own Ogg writer, findit-studio/oggoat,
-//! lands ([`Withheld::OggPageBuffering`]; R21, the owner's ruling on letter
-//! 1, Q3); `mp3`, whose Xing frame can (A17), until its own MPEG audio
+//! are written by libavformat; Ogg's four, `ogg`, `oga`, `ogv` and `opus`,
+//! by the family's own writer, oggoat (#97; [`goat`]), withheld before it
+//! for page buffering that can corrupt memory on an allocation failure
+//! (A14; R21, the owner's ruling on letter 1, Q3). Audited and withheld,
+//! refused by name and the reason ([`MuxOpenError::ContainerWithheld`]):
+//! `mp3`, whose Xing frame can (A17), until its own MPEG audio
 //! writer, findit-studio/mpegoat, does ([`Withheld::Mp3XingFrame`]; Q4);
 //! and `mp2`, the raw MPEG audio layer II stream, which the owner keeps for
 //! that writer ([`Withheld::Mp2AwaitsMpegoat`]; R22) — both until
@@ -1626,6 +1637,7 @@ use mediaio_ffmpeg::{
 use smol_bytes::Utf8Bytes;
 
 mod audit;
+mod goat;
 mod records;
 
 use audit::{
@@ -1634,6 +1646,10 @@ use audit::{
   SampleMirror, config_fold,
 };
 pub use audit::{Counts, Found, Unfollowed, Why, WrittenOtherwise, WrittenPart};
+pub use goat::{
+  GoatWriter, OggCommentRule, OggEndRule, OggHeaderRule, OggLoss, OggOpenRule, OggPacketRule,
+  OggPageRule, OggRule, Unnamed,
+};
 use records::{Units, Writer, Wrote};
 
 /// A libavformat muxer's short name — the container a muxer writes.
@@ -1678,7 +1694,8 @@ impl fmt::Display for ContainerName {
 /// of the census, see [the module](self)): the MOV family's MP4, MOV, iPod
 /// and AVIF, Matroska's and WebM's, MPEG-TS, FLV, IVF, WAV and Wave64, and
 /// the raw streams of AAC (ADTS), AC-3, E-AC-3, DTS, FLAC, H.264, HEVC and
-/// AV1 (OBU) — the modern formats the owner keeps (R21). Ogg's four, MP3
+/// AV1 (OBU) — the modern formats the owner keeps (R21). Ogg's four are
+/// routed to the family's own writer before this is asked ([`Routed`]); MP3
 /// and MP2 are withheld ([`Withheld::of`]); any other is refused at open
 /// ([`MuxOpenError::ContainerNotSupported`]): PSP's, 3GP's, 3G2's, ISMV's
 /// and F4V's modes, the MPEG program stream's five, AVI, ASF and its
@@ -1717,20 +1734,13 @@ enum Audited {
 /// Why this release withholds a muxer it has audited
 /// ([`MuxOpenError::ContainerWithheld`]), until the project's own writer for
 /// the format lands: its FFmpeg writer can corrupt memory where an
-/// allocation fails (Ogg, MP3: R21, the owner's ruling on letter 1), or the
-/// owner keeps the format for the project's own writer (MP2: R22).
+/// allocation fails (MP3: R21, the owner's ruling on letter 1), or the
+/// owner keeps the format for the project's own writer (MP2: R22). Ogg,
+/// withheld so until the family's own Ogg writer landed, is written by it
+/// (#97).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Withheld {
-  /// Ogg — `ogg`, `oga`, `ogv`, `opus`: its page buffering discards a page
-  /// node's failed allocation and hands `memset` the next segment count,
-  /// less one, as `SIZE_MAX` (`ogg_buffer_page`, `oggenc.c` 189–253; the
-  /// census's A14). Lifted when the project's own Ogg writer,
-  /// findit-studio/oggoat, lands.
-  #[error(
-    "FFmpeg's Ogg page buffering can corrupt memory on an allocation failure, until findit-studio/oggoat lands"
-  )]
-  OggPageBuffering,
   /// MP3 — `mp3`: its Xing frame's buffer open discarded after the frame's
   /// offset is set, its close unchecked, so that the trailer writes the
   /// frame's fields through a null pointer (`mp3enc.c` 145–286, 400–469;
@@ -1756,7 +1766,6 @@ impl Withheld {
   /// those it writes).
   fn of(muxer: &str) -> Option<Self> {
     match muxer {
-      "ogg" | "oga" | "ogv" | "opus" => Some(Self::OggPageBuffering),
       "mp3" => Some(Self::Mp3XingFrame),
       "mp2" => Some(Self::Mp2AwaitsMpegoat),
       _ => None,
@@ -2974,7 +2983,7 @@ fn pssh_written(bytes: &[u8], boxes: &mut Runs) {
 
 /// The MOV family's `pssh` boxes, exactly ([`pssh_written`]): every
 /// stream's in its order — a cover's among them — through the one map
-/// `streams` ([`CarrierMuxer::streams`]), of each track's encryption
+/// `streams` ([`Lavf::streams`]), of each track's encryption
 /// initialization side data (`mov_write_moov_tag`, `movenc.c` 5449–5451);
 /// a track not written is no stream.
 fn protection_written<D, S>(
@@ -3647,6 +3656,26 @@ pub enum Uncarried {
     /// What it reads back as.
     read_back: CodedSideDataReadBack,
   },
+  /// What an Ogg stream does not hold of what it was handed, by the
+  /// report of its writer, oggoat ([`OggLoss`]; findit-studio/mediaio#97).
+  Ogg {
+    /// The track.
+    track: TrackIndex,
+    /// What it lost.
+    loss: OggLoss,
+  },
+  /// A track a reader numbers otherwise than the table: its stream is
+  /// read back as the `read_as`-th. Ogg puts a Theora stream's first page
+  /// before every other stream's, which readers number the streams by; a
+  /// track not written moves every later one; a cover written into a
+  /// comment is read back as a stream after the timed ones. Reported at
+  /// open.
+  StreamOrder {
+    /// The track.
+    track: TrackIndex,
+    /// The stream a reader reads it as, counted from zero.
+    read_as: usize,
+  },
 }
 
 /// The channel layout an audio track reads back with where it is not the
@@ -3909,6 +3938,12 @@ pub enum Rewrite {
   /// (`h26x_prefix_aud`, `mpegtsenc.c` 1845–1864, 1902–2070): each
   /// packet reads back with them. Reported at open.
   AccessUnitDelimiters,
+  /// A time counted at the nearest tick of a clock the container counts
+  /// the track in, which is not the track's: an Ogg video stream's frame
+  /// rate (see [`goat::ogg`]), as libavformat counts every container's in
+  /// its stream's time base. The frame reads back at that tick. Reported
+  /// at the first packet whose time lands on none.
+  TimesRounded,
 }
 
 /// What the container could not carry: what is known at open, and what
@@ -4446,6 +4481,32 @@ pub enum FfmpegMuxRefusal {
   CpbProperties {
     /// The track.
     track: TrackIndex,
+  },
+  /// A time the stream's clock does not count: a container whose stream
+  /// counts its own clock — an Ogg audio stream's positions, its samples
+  /// (see [`goat::ogg`]) — and a time that lands between two of its
+  /// ticks, which would be written at another. Refused before anything is
+  /// written, the packet untouched.
+  #[error("track {}: {} lands between two ticks of the stream's clock {}", .track.get(), .timestamp.pts(), .clock)]
+  ClockInexact {
+    /// The track.
+    track: TrackIndex,
+    /// The time: a presentation time, or a duration.
+    timestamp: Timestamp,
+    /// The stream's clock.
+    clock: Timebase,
+  },
+  /// What the Ogg writer, oggoat, refused of a packet or of the end, by
+  /// its name ([`OggRule`]; findit-studio/mediaio#97): judged before the
+  /// writer changes, so nothing is written, and the packet is handed back
+  /// untouched. At `finish` ([`MuxFault::refusal`]), the streams' last
+  /// pages are not written.
+  #[error("{}the Ogg writer refused: {rule}", match .track { Some(track) => format!("track {}: ", track.get()), None => String::new() })]
+  Ogg {
+    /// The track, where the refusal is of one.
+    track: Option<TrackIndex>,
+    /// What it refused.
+    rule: OggRule,
   },
 }
 
@@ -5006,7 +5067,7 @@ pub enum MuxOpenError {
   /// so nothing is written.
   #[error("the {name} muxer is withheld: {reason}")]
   ContainerWithheld {
-    /// The name of the muxer libavformat resolved — `ogg`, `opus`, `mp2`.
+    /// The name of the muxer libavformat resolved — `mp3`, `mp2`.
     name: ContainerName,
     /// Why, and until when.
     reason: Withheld,
@@ -5404,6 +5465,17 @@ pub enum MuxOpenError {
   /// The muxer's own fault.
   #[error(transparent)]
   Fault(#[from] MuxFault),
+  /// What the Ogg writer, oggoat, refused of the table, by its name
+  /// ([`OggOpenRule`]; findit-studio/mediaio#97): a track's headers made
+  /// of its extradata, a comment, the writer's own buffers. Nothing was
+  /// written.
+  #[error("{}the Ogg writer refused the table: {rule}", match .track { Some(track) => format!("track {}: ", track.get()), None => String::new() })]
+  Ogg {
+    /// The track, where the refusal is of one.
+    track: Option<TrackIndex>,
+    /// What it refused.
+    rule: OggOpenRule,
+  },
 }
 
 /// What the muxer keeps of a track while it writes.
@@ -5911,7 +5983,7 @@ impl Cues {
 }
 
 /// What the other timed tracks of a file can make MP4 write before a
-/// `mov_text` cue ([`CarrierMuxer::neighbours`]): MP4 writes the empty
+/// `mov_text` cue ([`Lavf::neighbours`]): MP4 writes the empty
 /// sample marking the last cue's end before a packet, of any track, whose
 /// decode time — counted in that track's own ticks — passes the cue
 /// track's `track_duration`, counted in its own (`movenc.c` 7646–7653), in
@@ -6828,7 +6900,7 @@ impl Mp4Counts {
 /// skip samples MP4 reads (7311–7320, 7326–7331); and `elst_end_pts`, that
 /// end as of the last sample not marked discarded, zero before one — the
 /// track's own field, zeroed with it (7332–7333). Judged at `finish`
-/// ([`CarrierMuxer::edit_lists_refused`]).
+/// ([`Lavf::edit_lists_refused`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct EditSpan {
   first: Option<i128>,
@@ -11346,7 +11418,7 @@ struct Plan {
   uncarried: Vec<Uncarried>,
 }
 
-/// A timed packet judged ([`CarrierMuxer::decide`]): every rule met,
+/// A timed packet judged ([`Lavf::decide`]): every rule met,
 /// nothing allocated for it — its commit's to make (R15, Codex R14 3).
 struct Decided<'p> {
   track: TrackIndex,
@@ -11523,8 +11595,9 @@ pub fn audit_pushes() -> u64 {
   audit::pushes()
 }
 
-/// The FFmpeg muxer, on carrier `C` — see [the module](self).
-pub struct CarrierMuxer<W, C: FfmpegCarrier> {
+/// The libavformat road of [`CarrierMuxer`]: every container but Ogg and
+/// MPEG audio, written by libavformat (see [the module](self)).
+struct Lavf<W, C: FfmpegCarrier> {
   output: Output<W>,
   container: ContainerName,
   tracks: Vec<TrackState>,
@@ -11667,6 +11740,42 @@ pub type FfmpegMuxer<W> = CarrierMuxer<W, View>;
 /// The FFmpeg muxer over the **owned** lane's packets.
 pub type FfmpegOwnedMuxer<W> = CarrierMuxer<W, Owned>;
 
+/// A muxer over FFmpeg's packets: libavformat's, or — for Ogg and MPEG
+/// audio — the family's own writer ([`goat`]), routed by the muxer
+/// libavformat resolves the container's name to. One face, one
+/// vocabulary of refusal and one report, whichever writes the file.
+pub struct CarrierMuxer<W, C: FfmpegCarrier> {
+  road: MuxRoad<W, C>,
+}
+
+/// Which writer a [`CarrierMuxer`] writes its container with.
+// One muxer a file: the size of the libavformat road's state is paid once,
+// and boxing it would put an allocation and an indirection on every write.
+#[allow(clippy::large_enum_variant)]
+enum MuxRoad<W, C: FfmpegCarrier> {
+  /// libavformat: every container of table H but Ogg and MPEG audio.
+  Lavf(Lavf<W, C>),
+  /// Ogg, through oggoat (findit-studio/mediaio#97).
+  Ogg(goat::ogg::OggMuxer<W>),
+}
+
+/// The road a container takes, by the muxer libavformat resolves its name
+/// to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Routed {
+  Lavf,
+  Ogg(goat::ogg::OggFlavour),
+}
+
+impl Routed {
+  fn of(muxer: &str) -> Self {
+    match goat::ogg::OggFlavour::of(muxer) {
+      Some(flavour) => Self::Ogg(flavour),
+      None => Self::Lavf,
+    }
+  }
+}
+
 impl<W, C> CarrierMuxer<W, C>
 where
   W: Write + Seek + Send + 'static,
@@ -11737,7 +11846,296 @@ where
     Self::open_inner(sink, container, tracks, chapters, options, &mut hooks)
   }
 
-  /// [`Self::open_with`], `hooks` run inside it.
+  /// [`Self::open_with`], `hooks` run inside it: the container's name
+  /// resolved as libavformat resolves it, and the table handed to the
+  /// writer of that muxer.
+  fn open_inner(
+    sink: W,
+    container: ContainerName,
+    tracks: Vec<TrackDescription<Ffmpeg, C::Buffer, CodecTicket>>,
+    chapters: &[Chapter<Ffmpeg>],
+    options: MuxOptions,
+    hooks: &mut Hooks,
+  ) -> Result<(Self, MuxReport), MuxOpenError> {
+    let resolved =
+      mediaio_ffmpeg::output::resolve(container.as_str()).map_err(|error| match error {
+        OutputError::UnknownContainer { .. } | OutputError::Nul { .. } => {
+          MuxOpenError::UnknownContainer {
+            name: container.clone(),
+          }
+        }
+        OutputError::NoByteStream { .. } => MuxOpenError::NoByteStream {
+          name: container.clone(),
+        },
+        error => MuxOpenError::Fault(MuxFault::new(MuxStage::Open, error)),
+      })?;
+    let (road, report) = match Routed::of(resolved) {
+      Routed::Lavf => {
+        let (muxer, report) = Lavf::open_inner(sink, container, tracks, chapters, options, hooks)?;
+        (MuxRoad::Lavf(muxer), report)
+      }
+      Routed::Ogg(flavour) => {
+        let (muxer, report) = goat::ogg::OggMuxer::open(
+          sink,
+          ContainerName(Utf8Bytes::from_static(resolved)),
+          flavour,
+          &tracks,
+          chapters,
+        )?;
+        (MuxRoad::Ogg(muxer), report)
+      }
+    };
+    Ok((Self { road }, report))
+  }
+
+  /// The bound the MOV family's `moov` is judged by, as the samples written
+  /// leave it ([`PayloadRule::MovieBox`]): the laws' seam. `None` of another
+  /// container.
+  #[doc(hidden)]
+  pub fn movie_box_bound(&self) -> Option<MovieBoxBound> {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.movie_box_bound(),
+      MuxRoad::Ogg(_) => None,
+    }
+  }
+
+  /// Lowers the bytes the `moov` may come to — `UINT32_MAX` — to `bytes`,
+  /// never raising it, after the open has judged the table: the laws'
+  /// seam, which shows the trailer's check without gigabytes of samples
+  /// ([`FfmpegMuxRefusal::MovieBox`]). Nothing, of another container.
+  #[doc(hidden)]
+  pub const fn lower_movie_bound(&mut self, bytes: u64) {
+    if let MuxRoad::Lavf(muxer) = &mut self.road {
+      muxer.lower_movie_bound(bytes);
+    }
+  }
+
+  /// What the container could not carry: what the open answered, then what
+  /// the muxer learned writing — a track's durations MP4 does not keep, the
+  /// packet side data its container drops — in the order learned. What it
+  /// learns comes from packets written, so it is whole once the last is,
+  /// but for what only the end decides, which
+  /// [`Self::finish_into_sink`] adds ([`Uncarried::Held`],
+  /// [`Uncarried::Unjoined`], an Ogg track's [`OggLoss`]).
+  pub const fn report(&self) -> &MuxReport {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.report(),
+      MuxRoad::Ogg(muxer) => muxer.report(),
+    }
+  }
+
+  /// The packets of every display set this muxer holds open, handed back in
+  /// the order offered, each on its track. A PGS packet that leaves its
+  /// display set without its end segment is held here, with the packets of
+  /// the set before it, and not handed to libavformat — whose filter would
+  /// hold it out of reach, and write it at the end marked corrupt
+  /// (`pgs_frame_merge.c` 77–83, 132–151 in FFmpeg 9.0.1) — until a packet
+  /// completes the set: a set whose completing packet is refused stays held,
+  /// and this hands it back. Each track handed back starts a new display
+  /// set, its last decode time what it was before the set. What
+  /// [`Self::finish_into_sink`] still finds held is not written, and is
+  /// reported ([`Uncarried::Held`]). None, of a container the family's own
+  /// writer writes: it holds no packet.
+  pub fn take_held(&mut self) -> Vec<SubtitleTrackPacket<Ffmpeg, C::Buffer>> {
+    match &mut self.road {
+      MuxRoad::Lavf(muxer) => muxer.take_held(),
+      MuxRoad::Ogg(_) => Vec::new(),
+    }
+  }
+
+  /// The container this muxer writes.
+  pub const fn container(&self) -> &ContainerName {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.container(),
+      MuxRoad::Ogg(muxer) => muxer.container(),
+    }
+  }
+
+  /// Completes the container and hands the sink back, with the whole
+  /// report — [`Muxer::finish`], keeping both. The report gains what only
+  /// the stream's end decides: the packets an automatic filter still held
+  /// ([`Uncarried::Held`]), the E-AC-3 packets MP4 still joined
+  /// ([`Uncarried::Unjoined`]), where MP4 ends an E-AC-3 track's last
+  /// joined sample short of its packets ([`Rewrite::Durations`]), and what
+  /// the end of an Ogg track loses ([`Uncarried::Ogg`]).
+  pub fn finish_into_sink(self) -> Result<(W, MuxReport), MuxFault> {
+    match self.road {
+      MuxRoad::Lavf(muxer) => muxer.finish_into_sink(),
+      MuxRoad::Ogg(muxer) => muxer.finish_into_sink(),
+    }
+  }
+
+  /// What the MOV family's trailer would count each track's average bit
+  /// rate of, as it stands: the laws' seam ([`Lavf::bit_rate_counts`]).
+  /// None of another container.
+  #[doc(hidden)]
+  pub fn bit_rate_counts(&self) -> Vec<Option<(u128, i128)>> {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.bit_rate_counts(),
+      MuxRoad::Ogg(_) => Vec::new(),
+    }
+  }
+
+  /// The record boxes the write audit expects: the laws' seam
+  /// ([`Lavf::expected_records`]). None of a container the family's own
+  /// writer writes.
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
+  pub fn expected_records(&self) -> Vec<(TrackIndex, u32, [u8; 4], u64)> {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.expected_records(),
+      MuxRoad::Ogg(_) => Vec::new(),
+    }
+  }
+
+  /// The palettes the write audit expects: the laws' seam
+  /// ([`Lavf::expected_palettes`]).
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
+  pub fn expected_palettes(&self) -> Vec<(TrackIndex, [u8; 64])> {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.expected_palettes(),
+      MuxRoad::Ogg(_) => Vec::new(),
+    }
+  }
+
+  /// The chapter track's samples the write audit expects: the laws' seam
+  /// ([`Lavf::expected_chapter_samples`]).
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
+  pub fn expected_chapter_samples(&self) -> &[(i64, u64, i64)] {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.expected_chapter_samples(),
+      MuxRoad::Ogg(_) => &[],
+    }
+  }
+
+  /// The movie `udta` the write audit expects: the laws' seam
+  /// ([`Lavf::expected_movie_user_data`]).
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
+  pub fn expected_movie_user_data(&self) -> Option<u64> {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.expected_movie_user_data(),
+      MuxRoad::Ogg(_) => None,
+    }
+  }
+
+  /// The `pssh` boxes the write audit expects: the laws' seam
+  /// ([`Lavf::expected_protection`]).
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
+  pub fn expected_protection(&self) -> (u64, u64) {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.expected_protection(),
+      MuxRoad::Ogg(_) => (0, 0),
+    }
+  }
+
+  /// FLV's sequence headers the write audit expects: the laws' seam
+  /// ([`Lavf::expected_flv_sequences`]).
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
+  pub fn expected_flv_sequences(&mut self) -> Vec<(TrackIndex, u64, u64, u64, bool)> {
+    match &mut self.road {
+      MuxRoad::Lavf(muxer) => muxer.expected_flv_sequences(),
+      MuxRoad::Ogg(_) => Vec::new(),
+    }
+  }
+
+  /// The roll groups the write audit expects: the laws' seam
+  /// ([`Lavf::expected_roll_groups`]).
+  #[cfg(feature = "test-support")]
+  #[doc(hidden)]
+  pub fn expected_roll_groups(&self) -> Vec<(TrackIndex, u64, u64)> {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => muxer.expected_roll_groups(),
+      MuxRoad::Ogg(_) => Vec::new(),
+    }
+  }
+
+  /// The bytes the write audit's tap has walked so far, or `None` where
+  /// no tap is on the output: the laws' seam, which shows the audit runs.
+  #[doc(hidden)]
+  pub fn audited_bytes(&mut self) -> Option<u64> {
+    match &mut self.road {
+      MuxRoad::Lavf(muxer) => muxer.audited_bytes(),
+      MuxRoad::Ogg(_) => None,
+    }
+  }
+}
+
+impl<W, C> Muxer for CarrierMuxer<W, C>
+where
+  W: Write + Seek + Send + 'static,
+  C: FfmpegCarrier + CarrierOps,
+{
+  type Adapter = Ffmpeg;
+  type Buffer = C::Buffer;
+  type Refusal = FfmpegMuxRefusal;
+  type Error = MuxFault;
+
+  fn write_video(
+    &mut self,
+    packet: VideoTrackPacket<Ffmpeg, C::Buffer>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, VideoTrackPacket<Ffmpeg, C::Buffer>>> {
+    match &mut self.road {
+      MuxRoad::Lavf(muxer) => muxer.write_video(packet),
+      MuxRoad::Ogg(muxer) => muxer.write_video::<C>(packet),
+    }
+  }
+
+  fn write_audio(
+    &mut self,
+    packet: AudioTrackPacket<Ffmpeg, C::Buffer>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, AudioTrackPacket<Ffmpeg, C::Buffer>>> {
+    match &mut self.road {
+      MuxRoad::Lavf(muxer) => muxer.write_audio(packet),
+      MuxRoad::Ogg(muxer) => muxer.write_audio::<C>(packet),
+    }
+  }
+
+  fn write_subtitle(
+    &mut self,
+    packet: SubtitleTrackPacket<Ffmpeg, C::Buffer>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, SubtitleTrackPacket<Ffmpeg, C::Buffer>>> {
+    match &mut self.road {
+      MuxRoad::Lavf(muxer) => muxer.write_subtitle(packet),
+      MuxRoad::Ogg(muxer) => muxer.refuse_kind(packet.track(), TrackKind::Subtitle, packet),
+    }
+  }
+
+  fn write_data(
+    &mut self,
+    packet: DataTrackPacket<Ffmpeg, C::Buffer>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, DataTrackPacket<Ffmpeg, C::Buffer>>> {
+    match &mut self.road {
+      MuxRoad::Lavf(muxer) => muxer.write_data(packet),
+      MuxRoad::Ogg(muxer) => muxer.refuse_kind(packet.track(), TrackKind::Data, packet),
+    }
+  }
+
+  fn finish(self) -> Result<(), MuxFault> {
+    self.finish_into_sink().map(drop)
+  }
+}
+
+impl<W, C: FfmpegCarrier> fmt::Debug for CarrierMuxer<W, C> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match &self.road {
+      MuxRoad::Lavf(muxer) => f.debug_tuple("CarrierMuxer").field(muxer).finish(),
+      MuxRoad::Ogg(muxer) => f.debug_tuple("CarrierMuxer").field(muxer).finish(),
+    }
+  }
+}
+
+impl<W, C> Lavf<W, C>
+where
+  W: Write + Seek + Send + 'static,
+  C: FfmpegCarrier + CarrierOps,
+{
+  /// The libavformat road's open ([`CarrierMuxer::open_with`]), `hooks` run
+  /// inside it.
   fn open_inner(
     sink: W,
     container: ContainerName,
@@ -12092,7 +12490,7 @@ where
       states.push((kind, stream, *road, filter));
     }
     // The one map, from `add_stream`'s answers: each stream's track at its
-    // ordinal ([`CarrierMuxer::streams`]).
+    // ordinal ([`Lavf::streams`]).
     let streams: Box<[TrackIndex]> = {
       let mut streams: Vec<(usize, TrackIndex)> = states
         .iter()
@@ -12546,7 +12944,7 @@ where
     // and a title of at most 255 bytes each (5040–5064); each stream's
     // encryption initialization's `pssh` boxes ([`pssh_bytes`]; 5175–5210,
     // 5449–5451). The chapter track is its own
-    // ([`CarrierMuxer::chapter_samples`]).
+    // ([`Lavf::chapter_samples`]).
     let movie = (family == Family::Mp4).then(|| movie_fixed(&roads, &tracks, chapters));
     // The movie's `udta` and its `pssh` boxes, as the write audit expects
     // them (A7, A1).
@@ -15110,7 +15508,7 @@ fn check_packet_rules<'p>(
   // count passes it or that duration is past the `int` WAV keeps it in,
   // and either is cut. The duration — WAV keeps the last packet's, each
   // replacing the one before (82, 412) — and the count with it, judged at
-  // `finish` ([`CarrierMuxer::fact_chunks_refused`]; R22, the census of
+  // `finish` ([`Lavf::fact_chunks_refused`]; R22, the census of
   // exactness: judged at each packet as though it were the last, a
   // duration a later packet replaced was refused).
   let (presented, wav_last) = match rules.fact_samples {
@@ -16128,7 +16526,7 @@ fn side_data_repeated(side_data: &[SideDataEntry]) -> bool {
   })
 }
 
-impl<W, C> Muxer for CarrierMuxer<W, C>
+impl<W, C> Muxer for Lavf<W, C>
 where
   W: Write + Seek + Send + 'static,
   C: FfmpegCarrier + CarrierOps,
@@ -16311,9 +16709,9 @@ fn held_at_end(filter: Filter) -> Option<(AutomaticFilter, u64)> {
   }
 }
 
-impl<W, C: FfmpegCarrier> fmt::Debug for CarrierMuxer<W, C> {
+impl<W, C: FfmpegCarrier> fmt::Debug for Lavf<W, C> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("CarrierMuxer")
+    f.debug_struct("Lavf")
       .field("container", &self.container)
       .field("tracks", &self.tracks.len())
       .field("output", &self.output)
@@ -16795,7 +17193,7 @@ fn formatted<'a>(buf: &'a mut [u8], args: core::fmt::Arguments<'_>) -> &'a [u8] 
 }
 
 /// The tracks behind the output's streams, in the streams' order, through
-/// the one map `streams` ([`CarrierMuxer::streams`]): each its index and
+/// the one map `streams` ([`Lavf::streams`]): each its index and
 /// its state.
 fn in_stream_order<'a>(
   tracks: &'a [TrackState],
@@ -19421,7 +19819,7 @@ fn mp4_chapter_sample_refused(
 
 /// The `trak`s the write audit expects of `tracks`, in the order movenc
 /// writes them (`mov_write_moov_tag`, `movenc.c` 5430–5433) — the streams',
-/// through the one map `streams` ([`CarrierMuxer::streams`]): each track's
+/// through the one map `streams` ([`Lavf::streams`]): each track's
 /// whose `trak` movenc writes ([`TrackState::trak_written`]), its id its
 /// stream's ordinal and one (`mov_setup_track_ids`, 5270–5279); then the
 /// chapter track, `chapter`.

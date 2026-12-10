@@ -1,0 +1,977 @@
+//! Ogg, through oggoat (findit-studio/mediaio#97): `ogg`, `oga`, `ogv` and
+//! `opus`, of Opus, Vorbis, FLAC, Theora and VP8.
+//!
+//! # What each track becomes
+//!
+//! | track | written as | what is reported |
+//! |---|---|---|
+//! | audio or video of a codec the flavour takes (`opus`: Opus; `oga`: Opus, Vorbis, FLAC; `ogg`, `ogv`: those and Theora, VP8) | a logical stream, its headers made by oggoat's mapping from the track's extradata — VP8's from its dimensions, its frame rate and its aspect ratio — and its comment of the track's language (`LANGUAGE`) | the disposition ([`Uncarried::Disposition`]); a stream a reader numbers otherwise than the table ([`Uncarried::StreamOrder`]: a Theora stream's first page goes first, and a track not written moves the later ones); oggoat's report ([`OggLoss`]) |
+//! | another codec, a subtitle or a data track | refused ([`MuxOpenError::CodecNotCarried`]) | — |
+//! | an attachment of a still image — JPEG, PNG, BMP — the first one | a FLAC picture block, front cover, in the `METADATA_BLOCK_PICTURE` field of the comment of the stream a reader reads first, which FFmpeg's reader reads back as an attached picture after the timed streams | its filename ([`Uncarried::Filename`]); its disposition beyond the attached picture's |
+//! | any other attachment | not written | [`Uncarried::Attachment`] |
+//!
+//! The chapters are written as `CHAPTERnnn` and `CHAPTERnnnNAME` into the
+//! comment of the stream a reader reads first, each start in
+//! milliseconds, numbered by their ids where every id is one a comment
+//! states — 0 to 999, each above the one before — which a reader reads
+//! back as the id; else by their places, each id reported
+//! ([`Uncarried::ChapterId`]). A start no millisecond counts, or an end
+//! other than the next chapter's start — the last chapter's every time —
+//! is reported ([`Uncarried::ChapterSpan`]), as Ogg keeps no chapter's
+//! end: a reader ends each where the next begins.
+//!
+//! # Times
+//!
+//! Every packet's times are counted in its stream's clock — Opus's 48 kHz,
+//! the sample rate of Vorbis and FLAC, the frame rate of Theora and VP8 —
+//! which is not the track's. An audio packet's must land on it exactly: an
+//! Ogg audio stream's positions state its samples, and a time between two
+//! of them is refused ([`FfmpegMuxRefusal::ClockInexact`]). A video frame's
+//! is counted at the nearest tick, as libavformat counts every container's
+//! in its stream's time base, and reported once a track where that moves
+//! one ([`Rewrite::TimesRounded`]). A packet's duration is its own, and an
+//! end trim — skip-samples side data's — is the duration it states, as
+//! FFmpeg's encoders and readers state it: the side data itself is not
+//! written, and is not lost. Any other kind of packet side data is not
+//! written, reported once a track and kind ([`Uncarried::SideData`]).
+
+use std::io::{Seek, Write};
+
+use ffmpeg_next::ffi::AVPacketSideDataType;
+use mediaencode::{
+  MuxError,
+  mediaspine::{
+    Timebase, Timestamp,
+    demuxer::{
+      AudioTrackPacket, Chapter, TrackDisposition, TrackIndex, TrackKind, TrackParams,
+      VideoTrackPacket,
+    },
+    mediatime::Rounding,
+    track::TrackDescription,
+  },
+};
+use mediaio_ffmpeg::{
+  CarrierOps, CodecId, CodecTicket, Ffmpeg, FfmpegCarrier, extras::SideDataEntry,
+  extras::packet_side_data_name,
+};
+use oggoat::{
+  comment::{Chapter as OggChapter, Comment},
+  mapping::{Packet, flac, opus, theora, vorbis, vp8},
+  mux::{Codec, Muxer as OggWriter, Options, Track},
+  page::Serial,
+};
+use smol_bytes::Utf8Bytes;
+
+use super::{
+  Counted, Face, GoatSink, count,
+  ogg_rules::{OggLoss, OggOpenRule, OggRule},
+};
+use crate::mux::{
+  ContainerName, FfmpegMuxRefusal, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal, Rewrite,
+  SideDataFate, Uncarried, is_cover_codec, media_type_agrees, stream_extradata,
+};
+
+/// Theora, which `CodecId` names no constant for.
+const THEORA: CodecId = CodecId::from_raw(ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_THEORA as i32);
+
+/// The muxers libavformat names Ogg by, each its own set of codecs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::mux) enum OggFlavour {
+  /// `ogg`: every codec.
+  Ogg,
+  /// `oga`: audio.
+  Oga,
+  /// `ogv`: every codec.
+  Ogv,
+  /// `opus`: Opus.
+  Opus,
+}
+
+impl OggFlavour {
+  /// The flavour of the muxer libavformat resolved a name to; `None` of
+  /// another muxer.
+  pub(in crate::mux) fn of(muxer: &str) -> Option<Self> {
+    Some(match muxer {
+      "ogg" => Self::Ogg,
+      "oga" => Self::Oga,
+      "ogv" => Self::Ogv,
+      "opus" => Self::Opus,
+      _ => return None,
+    })
+  }
+
+  fn takes(self, codec: CodecId) -> bool {
+    let audio = codec == CodecId::OPUS || codec == CodecId::VORBIS || codec == CodecId::FLAC;
+    match self {
+      Self::Opus => codec == CodecId::OPUS,
+      Self::Oga => audio,
+      Self::Ogg | Self::Ogv => audio || codec == THEORA || codec == CodecId::VP8,
+    }
+  }
+}
+
+/// A packet side-data kind's bit in a track's set of kinds reported; the
+/// kinds past 63 share the last.
+fn kind_bit(kind: i32) -> u64 {
+  1 << kind.clamp(0, 63)
+}
+
+/// What the road keeps of a track the writer writes.
+#[derive(Debug, Clone, Copy)]
+struct Stream {
+  /// The writer's track.
+  writer: usize,
+  /// The stream's clock.
+  clock: Timebase,
+  /// Whether a time between two ticks is counted at the nearest: video's.
+  rounds: bool,
+  /// Whether a rounded time was reported.
+  rounded: bool,
+  /// The packet side-data kinds reported.
+  sides: u64,
+}
+
+/// An Ogg muxer: oggoat's writer, and the caller's sink.
+pub(in crate::mux) struct OggMuxer<W> {
+  sink: GoatSink<W>,
+  writer: OggWriter,
+  container: ContainerName,
+  report: MuxReport,
+  /// The entries of the writer's report mirrored into `report`.
+  synced: usize,
+  /// The face's state of each track of the table; `None` of a track no
+  /// packet is offered for.
+  faces: Vec<Option<Face>>,
+  /// Each track of the table the writer writes.
+  streams: Vec<Option<Stream>>,
+  /// The table's track of each of the writer's.
+  tracks: Vec<TrackIndex>,
+}
+
+/// The most report lines one packet adds: the writer's — invisible frame
+/// times, frame durations, pages late — and a rounded time.
+const PACKET_LINES: usize = 4;
+
+/// A codec's track, its headers borrowed from the description.
+struct Judged<'a> {
+  track: TrackIndex,
+  codec: Codec<'a>,
+  kind: TrackKind,
+}
+
+impl<W: Write + Seek> OggMuxer<W> {
+  /// Judges the table and opens the stream: its header pages written into
+  /// `sink`, the report of what is known at open answered.
+  pub(in crate::mux) fn open<D: AsRef<[u8]>>(
+    sink: W,
+    container: ContainerName,
+    flavour: OggFlavour,
+    tracks: &[TrackDescription<Ffmpeg, D, CodecTicket>],
+    chapters: &[Chapter<Ffmpeg>],
+  ) -> Result<(Self, MuxReport), MuxOpenError> {
+    let mut lines: Vec<Uncarried> = Vec::new();
+    let mut judged: Vec<Judged<'_>> = Vec::new();
+    let mut cover: Option<(TrackIndex, &[u8], &'static str)> = None;
+    reserve(&mut judged, tracks.len())?;
+    for (index, description) in tracks.iter().enumerate() {
+      let track = TrackIndex::new(index);
+      let codec = description.codec();
+      if codec.raw() != description.side_data().codec_id() {
+        return Err(MuxOpenError::TicketMismatch { track });
+      }
+      if description.kind() != TrackKind::Unknown
+        && !media_type_agrees(
+          description.kind(),
+          description.side_data().codec_type(),
+          codec.media_type(),
+        )
+      {
+        return Err(MuxOpenError::MediaTypeMismatch { track });
+      }
+      if let Some(tag) = description.language()
+        && tag.as_str().contains('\0')
+      {
+        return Err(MuxOpenError::TextWithNul {
+          track,
+          text: mediaio_ffmpeg::output::OutputText::Language,
+        });
+      }
+      match description.kind() {
+        TrackKind::Unknown => return Err(MuxOpenError::UnknownTrackKind { track }),
+        TrackKind::Attachment => {
+          let file = description.file();
+          let bytes = file.map_or(&[][..], |file| file.payload().data().as_ref());
+          let mime = cover_mime(codec);
+          match mime {
+            Some(mime) if cover.is_none() && !bytes.is_empty() => {
+              cover = Some((track, bytes, mime));
+              if let Some(filename) = file.and_then(|file| file.filename()) {
+                push(
+                  &mut lines,
+                  Uncarried::Filename {
+                    track,
+                    filename: filename.clone(),
+                  },
+                )?;
+              }
+              let flags = description
+                .disposition()
+                .difference(TrackDisposition::ATTACHED_PIC);
+              if !flags.is_empty() {
+                push(&mut lines, Uncarried::Disposition { track, flags })?;
+              }
+              let added = TrackDisposition::ATTACHED_PIC.difference(description.disposition());
+              if !added.is_empty() {
+                push(
+                  &mut lines,
+                  Uncarried::DispositionAdded {
+                    track,
+                    flags: added,
+                  },
+                )?;
+              }
+            }
+            _ => push(&mut lines, Uncarried::Attachment { track })?,
+          }
+        }
+        TrackKind::Subtitle | TrackKind::Data => {
+          return Err(MuxOpenError::CodecNotCarried { track, codec });
+        }
+        kind @ (TrackKind::Video | TrackKind::Audio) => {
+          if !flavour.takes(codec) {
+            return Err(MuxOpenError::CodecNotCarried { track, codec });
+          }
+          let codec = ogg_codec(track, codec, description)?;
+          // Within the capacity reserved above: no allocation.
+          judged.push(Judged { track, codec, kind });
+          if let Some(tag) = description.language()
+            && tag.as_str().is_empty()
+          {
+            push(
+              &mut lines,
+              Uncarried::Language {
+                track,
+                tag: tag.clone(),
+              },
+            )?;
+          }
+          let flags = description.disposition();
+          if !flags.is_empty() {
+            push(&mut lines, Uncarried::Disposition { track, flags })?;
+          }
+        }
+      }
+    }
+    // The stream a reader reads first: a Theora stream's first page goes
+    // first, else the table's first.
+    let first = judged
+      .iter()
+      .position(|judged| matches!(judged.codec, Codec::Theora(_)))
+      .unwrap_or(0);
+
+    // The chapters, judged and counted in milliseconds, each numbered by
+    // its id where every id is a number a comment states — up to 999, each
+    // above the one before — which a reader reads back as the id; else by
+    // its place, and an id it does not keep reported.
+    let by_id = chapters
+      .iter()
+      .try_fold(-1i64, |last, chapter| {
+        (chapter.id() > last && chapter.id() <= 999).then_some(chapter.id())
+      })
+      .is_some();
+    let numbers = |index: usize| {
+      let number = if by_id {
+        chapters[index].id()
+      } else {
+        index as i64
+      };
+      u16::try_from(number).unwrap_or(u16::MAX)
+    };
+    let millis = Timebase::new(
+      1,
+      core::num::NonZeroI32::new(1000).expect("1000 is not zero"),
+    );
+    let mut marks: Vec<OggChapter<'_>> = Vec::new();
+    reserve(&mut marks, chapters.len())?;
+    for (index, chapter) in chapters.iter().enumerate() {
+      let (start, end) = (chapter.start(), chapter.end());
+      if start.pts() < 0 || end < start {
+        return Err(MuxOpenError::ChapterSpan { chapter: index });
+      }
+      let title = chapter.title().map(Utf8Bytes::as_str);
+      if title.is_some_and(|title| title.contains('\0')) {
+        return Err(MuxOpenError::ChapterTitleWithNul { chapter: index });
+      }
+      let Some(start_ms) = start
+        .checked_rescale_with(millis, Rounding::Nearest)
+        .and_then(|ms| u64::try_from(ms.pts()).ok())
+      else {
+        return Err(MuxOpenError::ChapterSpan { chapter: index });
+      };
+      let number = numbers(index);
+      let mut mark = OggChapter::new(number, start_ms);
+      if let Some(title) = title {
+        mark = mark.with_title(title);
+      }
+      // Within the capacity reserved above: no allocation.
+      marks.push(mark);
+      if i64::from(number) != chapter.id() {
+        push(
+          &mut lines,
+          Uncarried::ChapterId {
+            chapter: index,
+            id: chapter.id(),
+          },
+        )?;
+      }
+      let exact = start
+        .timebase()
+        .checked_rescale_exact(start.pts(), millis)
+        .is_some();
+      let abuts = chapters
+        .get(index + 1)
+        .is_some_and(|next| next.start() == end);
+      if !exact || !abuts {
+        push(&mut lines, Uncarried::ChapterSpan { chapter: index })?;
+      }
+    }
+
+    // The cover, as a FLAC picture block in base64.
+    let picture = match cover {
+      Some((_, bytes, mime)) => Some(picture_field(bytes, mime)?),
+      None => None,
+    };
+
+    // Each stream's comment: its language, and on the first the chapters
+    // and the cover.
+    let mut fields: Vec<[(&str, &str); 2]> = Vec::new();
+    reserve(&mut fields, judged.len())?;
+    for (nth, entry) in judged.iter().enumerate() {
+      let language = tracks[entry.track.get()]
+        .language()
+        .map(Utf8Bytes::as_str)
+        .filter(|tag| !tag.is_empty());
+      let mut pair = [("", ""); 2];
+      let mut at = 0;
+      if let Some(tag) = language {
+        pair[at] = ("LANGUAGE", tag);
+        at += 1;
+      }
+      if nth == first
+        && let Some(picture) = &picture
+      {
+        pair[at] = ("METADATA_BLOCK_PICTURE", picture.as_str());
+      }
+      // Within the capacity reserved above: no allocation.
+      fields.push(pair);
+    }
+    let mut ogg_tracks: Vec<Track<'_>> = Vec::new();
+    reserve(&mut ogg_tracks, judged.len())?;
+    for (nth, entry) in judged.iter().enumerate() {
+      let count = fields[nth]
+        .iter()
+        .filter(|(name, _)| !name.is_empty())
+        .count();
+      let mut comment = Comment::new().with_fields(&fields[nth][..count]);
+      if nth == first {
+        comment = comment.with_chapters(&marks);
+      }
+      // A serial a stream: its place in the writer's table, from 1.
+      let serial = Serial::new(u32::try_from(nth + 1).unwrap_or(u32::MAX));
+      // Within the capacity reserved above: no allocation.
+      ogg_tracks.push(Track::new(serial, entry.codec).with_comment(comment));
+    }
+    let table = |nth: usize| {
+      judged
+        .get(nth)
+        .map_or(TrackIndex::new(nth), |entry| entry.track)
+    };
+    let writer = OggWriter::open(&ogg_tracks, Options::new()).map_err(|refusal| {
+      let (nth, rule) = OggOpenRule::of(refusal, table);
+      MuxOpenError::Ogg {
+        track: nth.map(table),
+        rule,
+      }
+    })?;
+
+    // The face's state, and the road's, of each track of the table.
+    let mut faces = Vec::new();
+    let mut streams = Vec::new();
+    let mut writer_tracks = Vec::new();
+    reserve(&mut faces, tracks.len())?;
+    reserve(&mut streams, tracks.len())?;
+    reserve(&mut writer_tracks, judged.len())?;
+    faces.resize(tracks.len(), None);
+    streams.resize(tracks.len(), None);
+    for (nth, entry) in judged.iter().enumerate() {
+      let rate = entry.codec.tick_rate();
+      let clock = clock_of(rate).ok_or(MuxOpenError::ConfigurationInvalid {
+        track: entry.track,
+        codec: tracks[entry.track.get()].codec(),
+      })?;
+      faces[entry.track.get()] = Some(Face {
+        kind: entry.kind,
+        last: None,
+      });
+      streams[entry.track.get()] = Some(Stream {
+        writer: nth,
+        clock,
+        rounds: entry.kind == TrackKind::Video,
+        rounded: false,
+        sides: 0,
+      });
+      writer_tracks.push(entry.track);
+      let read_as = writer.reader_index(nth).unwrap_or(nth);
+      if read_as != entry.track.get() {
+        push(
+          &mut lines,
+          Uncarried::StreamOrder {
+            track: entry.track,
+            read_as,
+          },
+        )?;
+      }
+    }
+    if let Some((track, _, _)) = cover
+      && track.get() != judged.len()
+    {
+      push(
+        &mut lines,
+        Uncarried::StreamOrder {
+          track,
+          read_as: judged.len(),
+        },
+      )?;
+    }
+    drop(ogg_tracks);
+    drop(fields);
+    drop(marks);
+    drop(picture);
+    // Room for what the writer reported at open, for what a packet adds,
+    // and for what the end adds: neither the first packet nor `finish`
+    // asks for memory unless a packet's lines pass it.
+    let at_open = writer.report().uncarried().len();
+    reserve(&mut lines, at_open + PACKET_LINES + 2 * writer_tracks.len())?;
+
+    let mut muxer = Self {
+      sink: GoatSink::streaming(sink),
+      writer,
+      container,
+      report: MuxReport { uncarried: lines },
+      synced: 0,
+      faces,
+      streams,
+      tracks: writer_tracks,
+    };
+    muxer.sync().map_err(|_| oom_open(0))?;
+    // The header pages, every stream's, before any packet.
+    let pages = muxer.writer.headers().map_err(|refusal| {
+      MuxOpenError::Fault(MuxFault::refused(
+        MuxStage::Header,
+        muxer_refusal(refusal, &muxer.tracks),
+      ))
+    })?;
+    drain(pages, &mut muxer.sink, MuxStage::Header)?;
+    if muxer.writer.is_failed() {
+      return Err(MuxOpenError::Fault(MuxFault::refused(
+        MuxStage::Header,
+        FfmpegMuxRefusal::Ogg {
+          track: None,
+          rule: OggRule::Failed,
+        },
+      )));
+    }
+    let report = muxer.report.clone();
+    Ok((muxer, report))
+  }
+}
+
+impl<W: Write + Seek> OggMuxer<W> {
+  /// What the container could not carry: what the open answered, then
+  /// what writing learned.
+  pub(in crate::mux) const fn report(&self) -> &MuxReport {
+    &self.report
+  }
+
+  /// The container: the muxer libavformat resolved the name to.
+  pub(in crate::mux) const fn container(&self) -> &ContainerName {
+    &self.container
+  }
+
+  /// A video packet, written or refused by name and handed back.
+  // The face's own error, which hands the packet back whole.
+  #[allow(clippy::result_large_err, clippy::type_complexity)]
+  pub(in crate::mux) fn write_video<C: FfmpegCarrier + CarrierOps>(
+    &mut self,
+    packet: VideoTrackPacket<Ffmpeg, C::Buffer>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, VideoTrackPacket<Ffmpeg, C::Buffer>>> {
+    let p = packet.packet();
+    let outcome = self.write(
+      packet.track(),
+      TrackKind::Video,
+      (p.pts(), p.dts(), p.duration()),
+      p.data().as_ref(),
+      p.extra().side_data(),
+    );
+    match outcome {
+      Ok(()) => Ok(()),
+      Err(Failed::Refused(refusal)) => Err(refusal.with_packet(packet)),
+      Err(Failed::Fault(fault)) => Err(MuxError::Fault(fault)),
+    }
+  }
+
+  /// An audio packet, written or refused by name and handed back.
+  // The face's own error, which hands the packet back whole.
+  #[allow(clippy::result_large_err, clippy::type_complexity)]
+  pub(in crate::mux) fn write_audio<C: FfmpegCarrier + CarrierOps>(
+    &mut self,
+    packet: AudioTrackPacket<Ffmpeg, C::Buffer>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, AudioTrackPacket<Ffmpeg, C::Buffer>>> {
+    let p = packet.packet();
+    let outcome = self.write(
+      packet.track(),
+      TrackKind::Audio,
+      (p.pts(), p.dts(), p.duration()),
+      p.data().as_ref(),
+      p.extra().side_data(),
+    );
+    match outcome {
+      Ok(()) => Ok(()),
+      Err(Failed::Refused(refusal)) => Err(refusal.with_packet(packet)),
+      Err(Failed::Fault(fault)) => Err(MuxError::Fault(fault)),
+    }
+  }
+
+  /// A packet of a kind no Ogg track is — a subtitle's, a data packet —
+  /// refused by the face's rule, handed back.
+  pub(in crate::mux) fn refuse_kind<P>(
+    &self,
+    track: TrackIndex,
+    offered: TrackKind,
+    packet: P,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, P>> {
+    let refusal = match count(
+      &self.faces,
+      track,
+      offered,
+      (None, None, None),
+      |_| None,
+      false,
+    ) {
+      Err(refusal) => refusal,
+      // Never: no track of the table is of the kind.
+      Ok(_) => Refusal::Portable(mediaencode::MuxRefusal::UnknownTrack { track }),
+    };
+    Err(refusal.with_packet(packet))
+  }
+
+  fn write(
+    &mut self,
+    track: TrackIndex,
+    offered: TrackKind,
+    times: (Option<Timestamp>, Option<Timestamp>, Option<Timestamp>),
+    data: &[u8],
+    side_data: &[SideDataEntry],
+  ) -> Result<(), Failed> {
+    if self.sink.failed() {
+      return Err(Failed::Refused(Refusal::Container(
+        FfmpegMuxRefusal::OutputFailed,
+      )));
+    }
+    let streams = &self.streams;
+    let rounds = streams
+      .get(track.get())
+      .copied()
+      .flatten()
+      .is_some_and(|stream| stream.rounds);
+    let counted = count(
+      &self.faces,
+      track,
+      offered,
+      times,
+      |index| {
+        streams
+          .get(index)
+          .copied()
+          .flatten()
+          .map(|stream| stream.clock)
+      },
+      rounds,
+    )
+    .map_err(Failed::Refused)?;
+    let Some(stream) = self.streams[track.get()] else {
+      // A track with a face has a stream.
+      return Err(Failed::Refused(Refusal::Portable(
+        mediaencode::MuxRefusal::UnknownTrack { track },
+      )));
+    };
+    // The side data not written, each kind once a track.
+    let skip = AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+    let mut sides = 0u64;
+    for entry in side_data {
+      if entry.kind() != skip && (stream.sides | sides) & kind_bit(entry.kind()) == 0 {
+        sides |= kind_bit(entry.kind());
+      }
+    }
+    let new_lines = sides.count_ones() as usize + PACKET_LINES;
+    self
+      .report
+      .uncarried
+      .try_reserve(new_lines)
+      .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
+    let Counted {
+      dts,
+      start,
+      duration,
+      rounded,
+    } = counted;
+    // A frame of no duration states none: a duration of zero would state
+    // that it is cut to nothing.
+    let ogg_packet = match duration {
+      Some(0) if offered == TrackKind::Video => Packet::without_duration(data, start),
+      Some(duration) => Packet::new(data, start, duration),
+      None => Packet::without_duration(data, start),
+    };
+    let Self {
+      sink,
+      writer,
+      tracks,
+      ..
+    } = self;
+    let pages = writer
+      .write(stream.writer, ogg_packet)
+      .map_err(|refusal| Failed::Refused(Refusal::Container(muxer_refusal(refusal, tracks))))?;
+    // Admitted: from here the packet is the file's.
+    let stage = MuxStage::Write { track };
+    drain(pages, sink, stage).map_err(Failed::Fault)?;
+    if writer.is_failed() {
+      return Err(Failed::Fault(MuxFault::refused(
+        stage,
+        FfmpegMuxRefusal::Ogg {
+          track: Some(track),
+          rule: OggRule::Failed,
+        },
+      )));
+    }
+    if let Some(face) = &mut self.faces[track.get()] {
+      face.last = Some(dts);
+    }
+    let state = self.streams[track.get()]
+      .as_mut()
+      .expect("a track with a face has a stream");
+    // Within the capacity reserved above: no allocation.
+    if rounded && !state.rounded {
+      state.rounded = true;
+      self.report.uncarried.push(Uncarried::Rewritten {
+        track,
+        rewrite: Rewrite::TimesRounded,
+      });
+    }
+    if sides != 0 {
+      state.sides |= sides;
+      for entry in side_data {
+        let bit = kind_bit(entry.kind());
+        if sides & bit != 0 {
+          sides &= !bit;
+          self.report.uncarried.push(Uncarried::SideData {
+            track,
+            kind: entry.kind(),
+            name: packet_side_data_name(entry.kind()),
+            fate: SideDataFate::Dropped,
+          });
+        }
+      }
+    }
+    self.sync_reserved();
+    Ok(())
+  }
+
+  /// Ends every stream, writes their last pages, and hands the sink back
+  /// with the whole report.
+  pub(in crate::mux) fn finish_into_sink(mut self) -> Result<(W, MuxReport), MuxFault> {
+    let stage = MuxStage::Trailer;
+    if self.sink.failed() {
+      return Err(MuxFault::refused(stage, FfmpegMuxRefusal::OutputFailed));
+    }
+    // The writer reports two lines a track at its end at most.
+    let first = self.tracks.first().copied().unwrap_or(TrackIndex::new(0));
+    self
+      .report
+      .uncarried
+      .try_reserve(2 * self.tracks.len())
+      .map_err(|_| MuxFault::refused(stage, FfmpegMuxRefusal::OutOfMemory { track: first }))?;
+    let Self {
+      sink,
+      writer,
+      tracks,
+      ..
+    } = &mut self;
+    let pages = writer
+      .finish()
+      .map_err(|refusal| MuxFault::refused(stage, muxer_refusal(refusal, tracks)))?;
+    drain(pages, sink, stage)?;
+    if !writer.is_finished() {
+      return Err(MuxFault::refused(
+        stage,
+        FfmpegMuxRefusal::Ogg {
+          track: None,
+          rule: OggRule::Failed,
+        },
+      ));
+    }
+    self.sync_reserved();
+    let sink = self.sink.finish()?;
+    Ok((sink, self.report))
+  }
+
+  /// The writer's report since the last call, mirrored into this one's,
+  /// its room asked for fallibly.
+  fn sync(&mut self) -> Result<(), std::collections::TryReserveError> {
+    let new = self.writer.report().uncarried().len() - self.synced;
+    self.report.uncarried.try_reserve(new)?;
+    self.sync_reserved();
+    Ok(())
+  }
+
+  /// [`Self::sync`] within room already reserved.
+  fn sync_reserved(&mut self) {
+    let all = self.writer.report().uncarried();
+    for &line in &all[self.synced..] {
+      let (nth, loss) = OggLoss::of(line);
+      let track = nth
+        .and_then(|nth| self.tracks.get(nth).copied())
+        .unwrap_or(TrackIndex::new(nth.unwrap_or(0)));
+      self.report.uncarried.push(Uncarried::Ogg { track, loss });
+    }
+    self.synced = all.len();
+  }
+}
+
+impl<W> core::fmt::Debug for OggMuxer<W> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("OggMuxer")
+      .field("container", &self.container)
+      .field("tracks", &self.tracks.len())
+      .field("written", &self.sink.written())
+      .finish_non_exhaustive()
+  }
+}
+
+/// How a write failed: refused, the packet handed back; or a fault.
+enum Failed {
+  Refused(Refusal),
+  Fault(MuxFault),
+}
+
+/// Every page of a call written into the sink, header then body. A sink
+/// that fails leaves the rest unread: the writer fails with it.
+fn drain<W: Write + Seek>(
+  mut pages: oggoat::mux::Pages<'_, '_>,
+  sink: &mut GoatSink<W>,
+  stage: MuxStage,
+) -> Result<(), MuxFault> {
+  while let Some(page) = pages.next() {
+    sink.write(page.header(), stage)?;
+    sink.write(page.body(), stage)?;
+  }
+  Ok(())
+}
+
+/// oggoat's refusal of a call, by this crate's name, its track the
+/// table's.
+fn muxer_refusal(refusal: oggoat::mux::MuxRefusal, tracks: &[TrackIndex]) -> FfmpegMuxRefusal {
+  let (nth, rule) = OggRule::of(refusal);
+  FfmpegMuxRefusal::Ogg {
+    track: nth.map(|nth| tracks.get(nth).copied().unwrap_or(TrackIndex::new(nth))),
+    rule,
+  }
+}
+
+/// Room for `more` entries, asked for fallibly at open.
+fn reserve<T>(vec: &mut Vec<T>, more: usize) -> Result<(), MuxOpenError> {
+  vec
+    .try_reserve_exact(more)
+    .map_err(|_| oom_open(more.saturating_mul(size_of::<T>())))
+}
+
+/// A line of the open's report, its room asked for fallibly.
+fn push(lines: &mut Vec<Uncarried>, line: Uncarried) -> Result<(), MuxOpenError> {
+  reserve(lines, 1)?;
+  // Within the capacity just reserved: no allocation.
+  lines.push(line);
+  Ok(())
+}
+
+/// The open's allocation of `bytes`, which failed.
+fn oom_open(bytes: usize) -> MuxOpenError {
+  MuxOpenError::Ogg {
+    track: None,
+    rule: OggOpenRule::OutOfMemory { bytes },
+  }
+}
+
+/// The MIME type of a still image a FLAC picture block names, of the
+/// codecs MP4 keeps as cover art; `None` of another codec.
+fn cover_mime(codec: CodecId) -> Option<&'static str> {
+  if !is_cover_codec(codec) {
+    return None;
+  }
+  Some(if codec == CodecId::MJPEG {
+    "image/jpeg"
+  } else if codec == CodecId::PNG {
+    "image/png"
+  } else {
+    "image/bmp"
+  })
+}
+
+/// The `METADATA_BLOCK_PICTURE` value of a front cover of `bytes`: a FLAC
+/// picture block (RFC 9639, section 8.8), in base64 (RFC 4648, section
+/// 4), allocated once, fallibly.
+fn picture_field(bytes: &[u8], mime: &str) -> Result<String, MuxOpenError> {
+  // Type, MIME length, MIME, description length (none), width, height,
+  // depth, colours (none known), data length, data.
+  let Ok(len) = u32::try_from(bytes.len()) else {
+    return Err(oom_open(usize::MAX));
+  };
+  let head_len = 4 + 4 + mime.len() + 4 + 16 + 4;
+  let block_len = head_len
+    .checked_add(bytes.len())
+    .ok_or_else(|| oom_open(usize::MAX))?;
+  let encoded = block_len
+    .div_ceil(3)
+    .checked_mul(4)
+    .ok_or_else(|| oom_open(usize::MAX))?;
+  let mut head = [0u8; 4 + 4 + 16 + 4 + 16 + 4];
+  let mut at = 0;
+  let mut put = |field: &[u8]| {
+    head[at..at + field.len()].copy_from_slice(field);
+    at += field.len();
+  };
+  put(&3u32.to_be_bytes());
+  // The MIME types named here are at most 10 bytes.
+  put(&(mime.len() as u32).to_be_bytes());
+  put(mime.as_bytes());
+  put(&0u32.to_be_bytes());
+  put(&[0; 16]);
+  put(&len.to_be_bytes());
+  debug_assert_eq!(at, head_len);
+  let mut out = String::new();
+  out
+    .try_reserve_exact(encoded)
+    .map_err(|_| oom_open(encoded))?;
+  base64_into(&mut out, head[..head_len].iter().chain(bytes).copied());
+  Ok(out)
+}
+
+/// `bytes` in base64 with padding, appended to `out` within its capacity.
+fn base64_into(out: &mut String, bytes: impl Iterator<Item = u8>) {
+  const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut group = [0u8; 3];
+  let mut held = 0;
+  let emit = |group: &[u8; 3], held: usize, out: &mut String| {
+    let n = u32::from(group[0]) << 16 | u32::from(group[1]) << 8 | u32::from(group[2]);
+    for i in 0..4 {
+      if i <= held {
+        out.push(char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 63]));
+      } else {
+        out.push('=');
+      }
+    }
+  };
+  for byte in bytes {
+    group[held] = byte;
+    held += 1;
+    if held == 3 {
+      emit(&group, 3, out);
+      held = 0;
+    }
+  }
+  if held > 0 {
+    group[held..].fill(0);
+    emit(&group, held, out);
+  }
+}
+
+/// The clock oggoat counts a stream in, as a time base; `None` past an
+/// `i32`.
+fn clock_of(rate: oggoat::mapping::TickRate) -> Option<Timebase> {
+  let seconds = i32::try_from(rate.seconds).ok()?;
+  let ticks = core::num::NonZeroI32::new(i32::try_from(rate.ticks).ok()?)?;
+  Some(Timebase::new(seconds, ticks))
+}
+
+/// A track's codec, its headers made from the description: refused by
+/// name where its mapping cannot write them.
+fn ogg_codec<'a, D: AsRef<[u8]>>(
+  track: TrackIndex,
+  codec: CodecId,
+  description: &'a TrackDescription<Ffmpeg, D, CodecTicket>,
+) -> Result<Codec<'a>, MuxOpenError> {
+  let extradata = stream_extradata(description);
+  let header = |refusal| MuxOpenError::Ogg {
+    track: Some(track),
+    rule: OggOpenRule::Header(super::ogg_rules::OggHeaderRule::of(refusal)),
+  };
+  if codec != CodecId::VP8 && extradata.is_empty() {
+    return Err(MuxOpenError::ConfigurationMissing { track, codec });
+  }
+  Ok(if codec == CodecId::OPUS {
+    Codec::Opus(opus::Head::parse(extradata).map_err(header)?)
+  } else if codec == CodecId::VORBIS {
+    Codec::Vorbis(vorbis::Headers::from_extradata(extradata).map_err(header)?)
+  } else if codec == CodecId::FLAC {
+    Codec::Flac(flac::StreamInfo::from_extradata(extradata).map_err(header)?)
+  } else if codec == THEORA {
+    Codec::Theora(theora::Headers::from_extradata(extradata).map_err(header)?)
+  } else {
+    let ticket = description.side_data();
+    let (width, height) = match description.params() {
+      TrackParams::Video(params) => (params.width(), params.height()),
+      _ => (
+        u32::try_from(ticket.width()).unwrap_or(0),
+        u32::try_from(ticket.height()).unwrap_or(0),
+      ),
+    };
+    let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
+      return Err(MuxOpenError::Dimensions { track });
+    };
+    let rate = vp8_frame_rate(description);
+    let mut header = vp8::Header::new(width, height, rate).map_err(header)?;
+    let aspect = ticket.sample_aspect_ratio();
+    if let (Ok(num), Ok(den)) = (u32::try_from(aspect.num()), u32::try_from(aspect.den()))
+      && num > 0
+      && den > 0
+    {
+      header = header
+        .with_aspect_ratio(num, den)
+        .map_err(|refusal| MuxOpenError::Ogg {
+          track: Some(track),
+          rule: OggOpenRule::Header(super::ogg_rules::OggHeaderRule::of(refusal)),
+        })?;
+    }
+    Codec::Vp8(header)
+  })
+}
+
+/// A VP8 stream's frame rate, frames a second as a fraction: the track's,
+/// else its ticket's, else a tick of its time base; `(0, 1)` where none
+/// is known, which oggoat refuses by name.
+fn vp8_frame_rate<D>(description: &TrackDescription<Ffmpeg, D, CodecTicket>) -> (u32, u32) {
+  let positive = |num: i32, den: i32| match (u32::try_from(num), u32::try_from(den)) {
+    (Ok(num), Ok(den)) if num > 0 && den > 0 => Some((num, den)),
+    _ => None,
+  };
+  let stated = match description.params() {
+    TrackParams::Video(params) => params
+      .frame_rate()
+      .and_then(|rate| positive(rate.num(), rate.den().get())),
+    _ => None,
+  };
+  let ticket = description.side_data().framerate();
+  let timebase = description.timebase();
+  stated
+    .or_else(|| positive(ticket.num(), ticket.den()))
+    .or_else(|| positive(timebase.den().get(), timebase.num()))
+    .unwrap_or((0, 1))
+}

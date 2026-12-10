@@ -97,6 +97,9 @@ unexpected_cfgs         = { level = "warn", check-cfg = [
   # Set by `.cargo/config.toml` for `wasm32-*` targets and by
   # CI's `RUSTFLAGS`. `web-sys` gates WebCodecs APIs behind it.
   'cfg(web_sys_unstable_apis)',
+  # CI's nightly step for `mediaencode-ffmpeg`: every match over a family
+  # writer's `#[non_exhaustive]` types denies an omitted variant.
+  'cfg(goat_exhaustive)',
 ] }
 
 [profile.bench]

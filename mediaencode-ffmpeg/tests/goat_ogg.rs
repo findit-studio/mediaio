@@ -1,0 +1,1442 @@
+//! The Ogg road (findit-studio/mediaio#97): what the FFmpeg muxer writes
+//! through oggoat, read back by three readers — FFmpeg's own demuxer (the
+//! one this workspace links, 9.0.1 in CI), symphonia's and the `ogg`
+//! crate's — each read held to the source's packets, timestamps, sample
+//! counts, tags and pictures. Each law has a control: the same remux wired
+//! wrong in one way, which the law must catch.
+
+#[path = "../../mediadecode-ffmpeg/tests/support/mod.rs"]
+mod support;
+
+use std::{
+  fs::File,
+  io::{self, Cursor, Seek, SeekFrom, Write},
+  path::{Path, PathBuf},
+  process::Command,
+};
+
+use mediadecode::{
+  Timestamp,
+  demuxer::{
+    AudioTrackPacket, DemuxAudioPacket, DemuxVideoPacket, DemuxedPacket, Demuxer, TrackIndex,
+    TrackKind, VideoTrackPacket,
+  },
+};
+use mediadecode_ffmpeg::{CodecId, Ffmpeg, FfmpegOwnedDemuxer};
+use mediaencode::{
+  MuxError, Muxer,
+  mediaspine::{demuxer::Chapter, track::TrackDescription},
+};
+use mediaencode_ffmpeg::{
+  ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MuxOpenError, MuxReport, OggLoss,
+  OggPacketRule, OggRule, OutputError, Uncarried,
+};
+use mediaio_ffmpeg::{CodecTicket, FfmpegBytes, PacketLimits};
+use smol_bytes::Utf8Bytes;
+use support::Corpus;
+
+/// The bytes this thread allocates, counted for the law of what a write
+/// allocates (O9): the system's allocator, each allocation's size added
+/// to the allocating thread's own count.
+struct Counting;
+
+std::thread_local! {
+  static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// SAFETY: every call is the system allocator's, with the caller's own
+// arguments; the count touches no allocation, a thread-local of a
+// constant initializer, `try_with` answering nothing once it is gone.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+  unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+    let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size() as u64));
+    // SAFETY: the caller's layout.
+    unsafe { std::alloc::System.alloc(layout) }
+  }
+
+  unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+    let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size() as u64));
+    // SAFETY: as `alloc`.
+    unsafe { std::alloc::System.alloc_zeroed(layout) }
+  }
+
+  unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+    let _ = ALLOCATED.try_with(|n| n.set(n.get() + new_size as u64));
+    // SAFETY: the caller's block, layout and size.
+    unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+    // SAFETY: the caller's block and layout.
+    unsafe { std::alloc::System.dealloc(ptr, layout) }
+  }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn allocated() -> u64 {
+  ALLOCATED.with(std::cell::Cell::get)
+}
+
+// ---------------------------------------------------------------------
+// Fixtures: what FFmpeg's encoders and writers make, at run time.
+// ---------------------------------------------------------------------
+
+/// Whether the `ffmpeg` CLI has the encoder `name`.
+fn has_encoder(name: &str) -> bool {
+  Command::new("ffmpeg")
+    .args(["-hide_banner", "-encoders"])
+    .output()
+    .map(|out| {
+      String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(name))
+    })
+    .unwrap_or(false)
+}
+
+fn ffmpeg(args: &[&str]) {
+  let out = Command::new("ffmpeg")
+    .args(["-y", "-hide_banner", "-loglevel", "error"])
+    .args(args)
+    .output()
+    .expect("run ffmpeg");
+  assert!(
+    out.status.success(),
+    "ffmpeg {args:?}: {}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+}
+
+fn at(corpus: &Corpus, name: &str) -> PathBuf {
+  corpus.dir().join(name)
+}
+
+fn text(path: &Path) -> &str {
+  path.to_str().expect("a UTF-8 path")
+}
+
+/// Opus in Ogg, by FFmpeg's encoder and writer, a language on its track.
+fn opus_ogg(corpus: &Corpus) -> PathBuf {
+  let out = at(corpus, "source-opus.ogg");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=48000:duration=1.37",
+    "-c:a",
+    "opus",
+    "-strict",
+    "-2",
+    "-b:a",
+    "64k",
+    "-metadata:s:a:0",
+    "language=eng",
+    text(&out),
+  ]);
+  out
+}
+
+/// Vorbis in Ogg at 44.1 kHz, by FFmpeg's encoder and writer.
+fn vorbis_ogg(corpus: &Corpus) -> PathBuf {
+  let out = at(corpus, "source-vorbis.ogg");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=1.21",
+    "-c:a",
+    "vorbis",
+    "-strict",
+    "-2",
+    "-ac",
+    "2",
+    text(&out),
+  ]);
+  out
+}
+
+/// FLAC in Ogg, by FFmpeg's encoder and writer.
+fn flac_oga(corpus: &Corpus) -> PathBuf {
+  let out = at(corpus, "source-flac.oga");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=550:sample_rate=44100:duration=0.93",
+    "-c:a",
+    "flac",
+    text(&out),
+  ]);
+  out
+}
+
+/// VP8 at 25 frames a second in Matroska, two chapters with titles, and
+/// a PNG cover attached: the source of the video road. Matroska counts
+/// milliseconds, which a frame at 25 a second lands on exactly.
+fn vp8_mkv(corpus: &Corpus) -> PathBuf {
+  let cover = at(corpus, "cover.png");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=blue:size=16x16:duration=0.04:rate=25",
+    "-frames:v",
+    "1",
+    text(&cover),
+  ]);
+  let meta = at(corpus, "chapters.txt");
+  std::fs::write(
+    &meta,
+    ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=400\ntitle=Opening\n\
+     [CHAPTER]\nTIMEBASE=1/1000\nSTART=400\nEND=1000\ntitle=Rest\n",
+  )
+  .expect("the chapters");
+  let out = at(corpus, "source-vp8.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=64x48:rate=25:duration=1",
+    "-i",
+    text(&meta),
+    "-attach",
+    text(&cover),
+    "-metadata:s:t",
+    "mimetype=image/png",
+    "-map",
+    "0:v",
+    "-map_chapters",
+    "1",
+    "-c:v",
+    "libvpx",
+    "-b:v",
+    "200k",
+    "-g",
+    "10",
+    "-metadata:s:v:0",
+    "language=fra",
+    text(&out),
+  ]);
+  out
+}
+
+/// VP8 and Vorbis in Ogg, by FFmpeg's encoders and writer: video and sound
+/// in one stream, each in its own clock.
+fn vp8_vorbis_ogv(corpus: &Corpus) -> PathBuf {
+  let out = at(corpus, "source-av.ogv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=64x48:rate=25:duration=1",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=48000:duration=1",
+    "-map",
+    "0:v",
+    "-map",
+    "1:a",
+    "-c:v",
+    "libvpx",
+    "-b:v",
+    "200k",
+    "-g",
+    "10",
+    "-c:a",
+    "vorbis",
+    "-strict",
+    "-2",
+    "-ac",
+    "2",
+    text(&out),
+  ]);
+  out
+}
+
+/// Opus in Matroska, whose milliseconds cannot state the encoder's
+/// pre-skip of 2.5 ms: the first packet is read at -3 ms.
+fn opus_mkv(corpus: &Corpus) -> PathBuf {
+  let out = at(corpus, "source-opus.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=48000:duration=0.5",
+    "-c:a",
+    "opus",
+    "-strict",
+    "-2",
+    text(&out),
+  ]);
+  out
+}
+
+// ---------------------------------------------------------------------
+// The remux, with a wiring a control can change.
+// ---------------------------------------------------------------------
+
+type Table = Vec<TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket>>;
+
+type TableWiring = Box<dyn Fn(&mut Table)>;
+type ChapterWiring = Box<dyn Fn(&mut Vec<Chapter<Ffmpeg>>)>;
+type TimeWiring = Box<dyn Fn(TrackIndex, Option<Timestamp>, Option<Timestamp>) -> Times>;
+type ByteWiring = Box<dyn Fn(TrackIndex, usize, &mut Vec<u8>)>;
+
+/// What a remux may wire otherwise than it should: the controls'.
+#[derive(Default)]
+struct Wiring {
+  /// The table, changed before the open.
+  table: Option<TableWiring>,
+  /// The chapters, changed before the open.
+  chapters: Option<ChapterWiring>,
+  /// Each timed packet's presentation time and duration, changed before
+  /// its write; its decode time is its presentation time.
+  times: Option<TimeWiring>,
+  /// Each timed packet's bytes, changed before its write: its track and
+  /// its place among the track's packets.
+  bytes: Option<ByteWiring>,
+}
+
+type Times = (Option<Timestamp>, Option<Timestamp>);
+
+/// Every attachment, the table, the chapters and the timed packets of
+/// `source`.
+fn read_source(
+  source: &Path,
+) -> (
+  Table,
+  Vec<Chapter<Ffmpeg>>,
+  Vec<DemuxedPacket<Ffmpeg, FfmpegBytes>>,
+) {
+  let mut demuxer = FfmpegOwnedDemuxer::open(source).expect("open the source");
+  let mut files: Vec<Option<_>> = demuxer.tracks().iter().map(|_| None).collect();
+  let mut timed = Vec::new();
+  while let Some(packet) = demuxer.next_packet().expect("a packet or the end") {
+    match packet {
+      DemuxedPacket::Attachment(attachment) => {
+        let (track, payload) = attachment.into_parts();
+        files[track.get()] = Some(payload);
+      }
+      packet => timed.push(packet),
+    }
+  }
+  let table = demuxer
+    .tracks()
+    .iter()
+    .zip(files)
+    .map(|(row, file)| {
+      TrackDescription::from_track_info(&**row, file, row.extra().ticket().clone())
+        .expect("a description")
+    })
+    .collect();
+  (table, demuxer.chapters().to_vec(), timed)
+}
+
+/// Remuxes `source` into `container` at `target`, wired as `wiring` says:
+/// the report, or the first refusal by its debug text.
+fn remux(source: &Path, container: &str, target: &Path, wiring: &Wiring) -> MuxReport {
+  let (mut table, mut chapters, timed) = read_source(source);
+  if let Some(change) = &wiring.table {
+    change(&mut table);
+  }
+  if let Some(change) = &wiring.chapters {
+    change(&mut chapters);
+  }
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    File::create(target).expect("create"),
+    ContainerName::new(container),
+    table,
+    &chapters,
+    PacketLimits::default(),
+  )
+  .unwrap_or_else(|error| panic!("the muxer opens: {error:?}"));
+  let mut counts = vec![0usize; 64];
+  for packet in timed {
+    let times = |track, pts, dts, duration| match &wiring.times {
+      Some(change) => {
+        let (pts, duration) = change(track, pts, duration);
+        (pts, pts, duration)
+      }
+      None => (pts, dts, duration),
+    };
+    let bytes = |track: TrackIndex, nth: usize, data: FfmpegBytes| match &wiring.bytes {
+      Some(change) => {
+        let mut changed = data.as_ref().to_vec();
+        change(track, nth, &mut changed);
+        FfmpegBytes::try_copy_from_slice(&changed).expect("a copy")
+      }
+      None => data,
+    };
+    let written = match packet {
+      DemuxedPacket::Video(p) => {
+        let (track, p) = p.into_parts();
+        let nth = counts[track.get()];
+        counts[track.get()] += 1;
+        let (pts, dts, duration) = times(track, p.pts(), p.dts(), p.duration());
+        let flags = p.flags();
+        let (data, extra) = p.into_parts();
+        let p = DemuxVideoPacket::<Ffmpeg, FfmpegBytes>::new(bytes(track, nth, data), extra)
+          .with_pts(pts)
+          .with_dts(dts)
+          .with_duration(duration)
+          .with_flags(flags);
+        muxer
+          .write_video(VideoTrackPacket::new(track, p))
+          .map_err(|error| format!("{:?}", error.map_packet(drop)))
+      }
+      DemuxedPacket::Audio(p) => {
+        let (track, p) = p.into_parts();
+        let nth = counts[track.get()];
+        counts[track.get()] += 1;
+        let (pts, dts, duration) = times(track, p.pts(), p.dts(), p.duration());
+        let flags = p.flags();
+        let (data, extra) = p.into_parts();
+        let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(bytes(track, nth, data), extra)
+          .with_pts(pts)
+          .with_dts(dts)
+          .with_duration(duration)
+          .with_flags(flags);
+        muxer
+          .write_audio(AudioTrackPacket::new(track, p))
+          .map_err(|error| format!("{:?}", error.map_packet(drop)))
+      }
+      other => panic!("a packet the source should not hold: {other:?}"),
+    };
+    written.expect("a packet written");
+  }
+  let (_, report) = muxer.finish_into_sink().expect("the stream finished");
+  report
+}
+
+// ---------------------------------------------------------------------
+// The readers.
+// ---------------------------------------------------------------------
+
+/// An instant, as a fraction of seconds reduced by nothing: compared by
+/// cross-multiplying.
+#[derive(Debug, Clone, Copy)]
+struct Instant(i128, i128);
+
+impl PartialEq for Instant {
+  fn eq(&self, other: &Self) -> bool {
+    self.0 * other.1 == other.0 * self.1
+  }
+}
+
+fn instant(timestamp: Timestamp) -> Instant {
+  let base = timestamp.timebase();
+  Instant(
+    i128::from(timestamp.pts()) * i128::from(base.num()),
+    i128::from(base.den().get()),
+  )
+}
+
+/// One packet as a reader reads it.
+#[derive(Debug, Clone, PartialEq)]
+struct Read {
+  bytes: Vec<u8>,
+  pts: Option<Instant>,
+  duration: Option<Instant>,
+}
+
+/// One stream as FFmpeg's demuxer reads it.
+#[derive(Debug, Clone, PartialEq)]
+struct FfmpegStream {
+  kind: TrackKind,
+  codec: CodecId,
+  language: Option<String>,
+  packets: Vec<Read>,
+}
+
+/// What FFmpeg's demuxer reads of `path`: each stream, the chapters —
+/// each its title, its start and its end — and every attached picture's
+/// bytes.
+#[derive(Debug, Clone, PartialEq)]
+struct FfmpegRead {
+  streams: Vec<FfmpegStream>,
+  chapters: Vec<(Option<String>, Instant, Instant)>,
+  pictures: Vec<Vec<u8>>,
+}
+
+fn ffmpeg_reads(path: &Path) -> FfmpegRead {
+  let mut demuxer = FfmpegOwnedDemuxer::open(path).expect("FFmpeg's demuxer opens it");
+  let mut streams: Vec<FfmpegStream> = demuxer
+    .tracks()
+    .iter()
+    .map(|row| FfmpegStream {
+      kind: row.kind(),
+      codec: row.params().codec(),
+      language: row.language().map(|tag| tag.as_str().to_owned()),
+      packets: Vec::new(),
+    })
+    .collect();
+  let chapters = demuxer
+    .chapters()
+    .iter()
+    .map(|chapter| {
+      (
+        chapter.title().map(|title| title.as_str().to_owned()),
+        instant(chapter.start()),
+        instant(chapter.end()),
+      )
+    })
+    .collect();
+  let mut pictures = Vec::new();
+  while let Some(packet) = demuxer.next_packet().expect("a packet or the end") {
+    let track = packet.track().get();
+    let read = match &packet {
+      DemuxedPacket::Video(p) => {
+        let p = p.packet();
+        Read {
+          bytes: p.data().as_ref().to_vec(),
+          pts: p.pts().map(instant),
+          duration: p.duration().map(instant),
+        }
+      }
+      DemuxedPacket::Audio(p) => {
+        let p = p.packet();
+        Read {
+          bytes: p.data().as_ref().to_vec(),
+          pts: p.pts().map(instant),
+          duration: p.duration().map(instant),
+        }
+      }
+      DemuxedPacket::Attachment(p) => {
+        pictures.push(p.packet().data().as_ref().to_vec());
+        continue;
+      }
+      other => panic!("a packet an Ogg stream does not hold: {other:?}"),
+    };
+    streams[track].packets.push(read);
+  }
+  FfmpegRead {
+    streams,
+    chapters,
+    pictures,
+  }
+}
+
+/// One audio track as symphonia reads it: its packets' bytes, their
+/// timestamps and durations in the track's samples, and the tags and the
+/// pictures of the file.
+#[derive(Debug, Clone, PartialEq)]
+struct SymphoniaTrack {
+  sample_rate: Option<u32>,
+  delay: Option<u32>,
+  packets: Vec<(Vec<u8>, u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SymphoniaRead {
+  tracks: Vec<SymphoniaTrack>,
+  tags: Vec<(String, String)>,
+  pictures: Vec<Vec<u8>>,
+}
+
+fn symphonia_reads(bytes: &[u8]) -> SymphoniaRead {
+  use symphonia::core::{
+    codecs::CODEC_TYPE_NULL, errors::Error, formats::FormatOptions, io::MediaSourceStream,
+    meta::MetadataOptions, probe::Hint,
+  };
+  let source = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+  let mut probed = symphonia::default::get_probe()
+    .format(
+      Hint::new().with_extension("ogg"),
+      source,
+      // Gapless: what an encoder's delay and padding add is trimmed, as
+      // the stream's positions say.
+      &FormatOptions {
+        enable_gapless: true,
+        ..FormatOptions::default()
+      },
+      &MetadataOptions::default(),
+    )
+    .expect("symphonia opens it");
+  let format = &mut probed.format;
+  let (tags, pictures) = format
+    .metadata()
+    .current()
+    .map(|revision| {
+      (
+        revision
+          .tags()
+          .iter()
+          .map(|tag| (tag.key.clone(), tag.value.to_string()))
+          .collect(),
+        revision
+          .visuals()
+          .iter()
+          .map(|visual| visual.data.to_vec())
+          .collect(),
+      )
+    })
+    .unwrap_or_default();
+  let ids: Vec<u32> = format
+    .tracks()
+    .iter()
+    .filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+    .map(|track| track.id)
+    .collect();
+  let mut tracks: Vec<SymphoniaTrack> = format
+    .tracks()
+    .iter()
+    .filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+    .map(|track| SymphoniaTrack {
+      sample_rate: track.codec_params.sample_rate,
+      delay: track.codec_params.delay,
+      packets: Vec::new(),
+    })
+    .collect();
+  loop {
+    let packet = match format.next_packet() {
+      Ok(packet) => packet,
+      Err(Error::IoError(error)) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+      Err(error) => panic!("symphonia stopped at {error}"),
+    };
+    let Some(index) = ids.iter().position(|id| *id == packet.track_id()) else {
+      continue;
+    };
+    tracks[index]
+      .packets
+      .push((packet.buf().to_vec(), packet.ts(), packet.dur()));
+  }
+  SymphoniaRead {
+    tracks,
+    tags,
+    pictures,
+  }
+}
+
+/// A logical stream's serial number, and each packet's bytes and the
+/// position of the page it ends, where it is the page's last.
+type OggStream = (u32, Vec<(Vec<u8>, Option<u64>)>);
+
+/// Each logical stream as the `ogg` crate reads it, in the order of its
+/// first page: its packets' bytes, and the granule position of the page
+/// each packet ends — the one that states its end where it is the page's
+/// last.
+fn ogg_crate_reads(bytes: &[u8]) -> Vec<OggStream> {
+  let mut reader = ogg::PacketReader::new(Cursor::new(bytes));
+  let mut streams: Vec<OggStream> = Vec::new();
+  while let Some(packet) = reader.read_packet().expect("the ogg crate reads it") {
+    let serial = packet.stream_serial();
+    let at = match streams.iter().position(|(s, _)| *s == serial) {
+      Some(at) => at,
+      None => {
+        streams.push((serial, Vec::new()));
+        streams.len() - 1
+      }
+    };
+    let granule = packet.last_in_page().then(|| packet.absgp_page());
+    streams[at].1.push((packet.data, granule));
+  }
+  streams
+}
+
+// ---------------------------------------------------------------------
+// The laws' judgments: the first difference, or none.
+// ---------------------------------------------------------------------
+
+/// FFmpeg's demuxer reads the copy as the source: every stream's kind,
+/// codec and language, every packet's bytes, time and — of audio, which
+/// counts samples — duration, the chapters but the last one's end, and
+/// the pictures.
+fn ffmpeg_reads_as_source(source: &FfmpegRead, copy: &FfmpegRead) -> Result<(), String> {
+  let timed = |read: &FfmpegRead| -> Vec<FfmpegStream> {
+    read
+      .streams
+      .iter()
+      .filter(|stream| stream.kind != TrackKind::Attachment && !stream.packets.is_empty())
+      .cloned()
+      .collect()
+  };
+  let (source_streams, copy_streams) = (timed(source), timed(copy));
+  if source_streams.len() != copy_streams.len() {
+    return Err(format!(
+      "{} timed streams read back, of {}",
+      copy_streams.len(),
+      source_streams.len()
+    ));
+  }
+  for (index, (a, b)) in source_streams.iter().zip(&copy_streams).enumerate() {
+    if (a.kind, a.codec, &a.language) != (b.kind, b.codec, &b.language) {
+      return Err(format!(
+        "stream {index}: {:?} {:?} {:?} read back as {:?} {:?} {:?}",
+        a.kind, a.codec, a.language, b.kind, b.codec, b.language
+      ));
+    }
+    // A video frame in Ogg is read as a tick long, which the report says
+    // (`OggLoss::FrameDurations`): only audio's durations count samples.
+    let counts_samples = a.kind == TrackKind::Audio;
+    if a.packets.len() != b.packets.len() {
+      return Err(format!(
+        "stream {index}: {} packets read back, of {}",
+        b.packets.len(),
+        a.packets.len()
+      ));
+    }
+    for (number, (a, b)) in a.packets.iter().zip(&b.packets).enumerate() {
+      if a.bytes != b.bytes {
+        return Err(format!("stream {index} packet {number}: its bytes"));
+      }
+      if a.pts != b.pts {
+        return Err(format!(
+          "stream {index} packet {number}: read back at {:?}, written at {:?}",
+          b.pts, a.pts
+        ));
+      }
+      if counts_samples && a.duration != b.duration {
+        return Err(format!(
+          "stream {index} packet {number}: read back lasting {:?}, written lasting {:?}",
+          b.duration, a.duration
+        ));
+      }
+    }
+  }
+  let last = source.chapters.len().saturating_sub(1);
+  for (index, (a, b)) in source.chapters.iter().zip(&copy.chapters).enumerate() {
+    if a.0 != b.0 || a.1 != b.1 || (index != last && a.2 != b.2) {
+      return Err(format!("chapter {index}: {a:?} read back as {b:?}"));
+    }
+  }
+  if source.chapters.len() != copy.chapters.len() {
+    return Err(format!(
+      "{} chapters read back, of {}",
+      copy.chapters.len(),
+      source.chapters.len()
+    ));
+  }
+  if source.pictures != copy.pictures {
+    return Err(format!(
+      "{} pictures read back, of {}, or their bytes",
+      copy.pictures.len(),
+      source.pictures.len()
+    ));
+  }
+  Ok(())
+}
+
+/// Symphonia reads each audio stream of the copy as the source's packets:
+/// its bytes in order, and each packet's start and duration in samples —
+/// an Opus stream's counted from its first sample, the pre-skip before it
+/// stated as the track's delay, and a Vorbis stream's first packet, which
+/// only primes the decoder, read as lasting nothing at zero. Gapless, as
+/// the stream's positions say.
+fn symphonia_reads_as_source(source: &FfmpegRead, copy: &SymphoniaRead) -> Result<(), String> {
+  let audio: Vec<&FfmpegStream> = source
+    .streams
+    .iter()
+    .filter(|stream| stream.kind == TrackKind::Audio)
+    .collect();
+  if audio.len() != copy.tracks.len() {
+    return Err(format!(
+      "{} audio tracks read back, of {}",
+      copy.tracks.len(),
+      audio.len()
+    ));
+  }
+  for (index, (stream, track)) in audio.iter().zip(&copy.tracks).enumerate() {
+    let Some(rate) = track.sample_rate else {
+      return Err(format!("track {index}: no sample rate"));
+    };
+    let delay = i128::from(track.delay.unwrap_or(0));
+    if stream.packets.len() != track.packets.len() {
+      return Err(format!(
+        "track {index}: {} packets read back, of {}",
+        track.packets.len(),
+        stream.packets.len()
+      ));
+    }
+    let samples = |at: Instant| at.0 * i128::from(rate) / at.1;
+    for (number, (written, read)) in stream.packets.iter().zip(&track.packets).enumerate() {
+      if written.bytes != read.0 {
+        return Err(format!("track {index} packet {number}: its bytes"));
+      }
+      let (Some(pts), Some(duration)) = (written.pts, written.duration) else {
+        return Err(format!(
+          "track {index} packet {number}: a source of no times"
+        ));
+      };
+      let start = samples(pts) + delay;
+      let end = start + samples(duration);
+      let expected = (start.max(0), (end - start.max(0)).max(0));
+      let read_at = (i128::from(read.1), i128::from(read.2));
+      if read_at != expected {
+        return Err(format!(
+          "track {index} packet {number}: read back at {read_at:?}, written at {expected:?}"
+        ));
+      }
+    }
+  }
+  Ok(())
+}
+
+/// The header packets each codec's mapping opens a stream with.
+fn header_packets(codec: CodecId) -> usize {
+  if codec == CodecId::VORBIS
+    || codec == CodecId::from_raw(ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_THEORA as i32)
+  {
+    3
+  } else {
+    2
+  }
+}
+
+/// The `ogg` crate reads each stream of the copy, in the order of its
+/// first page, as the source's: its header packets, then each packet's
+/// bytes; and of audio, the granule position of each page — its last
+/// packet's — where that packet ends, in samples, an Opus stream's
+/// pre-skip after it.
+fn ogg_crate_reads_as_source(
+  source: &FfmpegRead,
+  copy: &[OggStream],
+  pre_skips: &[u64],
+) -> Result<(), String> {
+  let timed: Vec<&FfmpegStream> = source
+    .streams
+    .iter()
+    .filter(|stream| stream.kind != TrackKind::Attachment && !stream.packets.is_empty())
+    .collect();
+  if timed.len() != copy.len() {
+    return Err(format!(
+      "{} streams read back, of {}",
+      copy.len(),
+      timed.len()
+    ));
+  }
+  for (index, (stream, (_, read))) in timed.iter().zip(copy).enumerate() {
+    let headers = header_packets(stream.codec);
+    if read.len() != headers + stream.packets.len() {
+      return Err(format!(
+        "stream {index}: {} packets read back, of {} and {headers} headers",
+        read.len(),
+        stream.packets.len()
+      ));
+    }
+    for (number, (written, read)) in stream.packets.iter().zip(&read[headers..]).enumerate() {
+      if written.bytes != read.0 {
+        return Err(format!("stream {index} packet {number}: its bytes"));
+      }
+      if stream.kind != TrackKind::Audio {
+        continue;
+      }
+      let (Some(pts), Some(duration), Some(granule)) = (written.pts, written.duration, read.1)
+      else {
+        continue;
+      };
+      // FFmpeg's reader counts an Ogg audio stream in its samples: a time
+      // base of one over its rate.
+      assert_eq!(pts.1, duration.1, "one clock");
+      let end = pts.0 + duration.0 + i128::from(pre_skips.get(index).copied().unwrap_or(0));
+      if i128::from(granule) != end {
+        return Err(format!(
+          "stream {index} packet {number}: a page's position of {granule}, of a packet ending at {end}"
+        ));
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Every reader's judgment of `copy` against `source`: FFmpeg's, then
+/// symphonia's where the copy has audio, then the `ogg` crate's.
+fn every_reader(source: &Path, copy: &Path, pre_skips: &[u64]) -> Result<(), String> {
+  let (before, after) = (ffmpeg_reads(source), ffmpeg_reads(copy));
+  ffmpeg_reads_as_source(&before, &after).map_err(|error| format!("FFmpeg: {error}"))?;
+  let bytes = std::fs::read(copy).expect("the copy");
+  if before
+    .streams
+    .iter()
+    .any(|stream| stream.kind == TrackKind::Audio)
+  {
+    symphonia_reads_as_source(&before, &symphonia_reads(&bytes))
+      .map_err(|error| format!("symphonia: {error}"))?;
+  }
+  ogg_crate_reads_as_source(&before, &ogg_crate_reads(&bytes), pre_skips)
+    .map_err(|error| format!("the ogg crate: {error}"))
+}
+
+fn shifted(by: i64) -> TimeWiring {
+  Box::new(move |_, pts, duration| {
+    (
+      pts.map(|pts| Timestamp::new(pts.pts() + by, pts.timebase())),
+      duration,
+    )
+  })
+}
+
+/// **O1 — Opus into `opus` reads back by every reader.** An Ogg Opus
+/// stream FFmpeg wrote, remuxed through oggoat: FFmpeg's demuxer reads
+/// every packet's bytes, time and duration, and the language, as the
+/// source's; symphonia the bytes and the samples, the pre-skip its delay;
+/// the `ogg` crate the bytes and each page's position. Nothing reported.
+///
+/// Controls: the times wired a frame late, and the language wired as
+/// another — each caught.
+#[test]
+fn o1_opus_reads_back_by_every_reader() {
+  let Some(corpus) = Corpus::new() else { return };
+  let source = opus_ogg(&corpus);
+  let copy = at(&corpus, "o1.opus");
+  let report = remux(&source, "opus", &copy, &Wiring::default());
+  assert!(report.is_empty(), "{report:?}");
+  let pre_skip = 120;
+  every_reader(&source, &copy, &[pre_skip]).expect("every reader reads the source");
+  let tags = symphonia_reads(&std::fs::read(&copy).expect("the copy")).tags;
+  assert!(
+    tags.contains(&("LANGUAGE".into(), "eng".into())),
+    "{tags:?}"
+  );
+
+  // Control: every packet a frame late — written, and read late.
+  let late = at(&corpus, "o1-late.opus");
+  remux(
+    &source,
+    "opus",
+    &late,
+    &Wiring {
+      times: Some(shifted(960)),
+      ..Wiring::default()
+    },
+  );
+  let (before, after) = (ffmpeg_reads(&source), ffmpeg_reads(&late));
+  let caught = ffmpeg_reads_as_source(&before, &after).expect_err("FFmpeg reads it late");
+  assert!(caught.contains("read back at"), "{caught}");
+  let bytes = std::fs::read(&late).expect("the copy");
+  symphonia_reads_as_source(&before, &symphonia_reads(&bytes)).expect_err("symphonia too");
+  ogg_crate_reads_as_source(&before, &ogg_crate_reads(&bytes), &[pre_skip])
+    .expect_err("the ogg crate too");
+
+  // Control: the language wired as another.
+  let other = at(&corpus, "o1-language.opus");
+  remux(
+    &source,
+    "opus",
+    &other,
+    &Wiring {
+      table: Some(Box::new(|table| {
+        table[0].set_language(Some(Utf8Bytes::from_static("fra")));
+      })),
+      ..Wiring::default()
+    },
+  );
+  let caught = ffmpeg_reads_as_source(&before, &ffmpeg_reads(&other)).expect_err("caught");
+  assert!(caught.contains("fra"), "{caught}");
+}
+
+/// **O2 — Vorbis into `oga` reads back by every reader**, its last
+/// packet's end trim among the samples: FFmpeg's demuxer, symphonia's and
+/// the `ogg` crate's. The comment header the encoder left in the
+/// extradata is reported, the track's own written in its place, and so is
+/// the encoder's side data, which Ogg has no place for.
+///
+/// Control: the durations wired as none, so that the last packet's trim
+/// is not stated — each reader catches the samples it then counts.
+#[test]
+fn o2_vorbis_reads_back_by_every_reader() {
+  let Some(corpus) = Corpus::new() else { return };
+  let source = vorbis_ogg(&corpus);
+  let copy = at(&corpus, "o2.oga");
+  let report = remux(&source, "oga", &copy, &Wiring::default());
+  let track = TrackIndex::new(0);
+  assert!(
+    matches!(report.uncarried(), [
+      Uncarried::Ogg { track: t, loss: OggLoss::EncoderComment { .. } },
+      Uncarried::SideData { track: s, .. },
+    ] if *t == track && *s == track),
+    "{report:?}"
+  );
+  every_reader(&source, &copy, &[0]).expect("every reader reads the source");
+
+  // Control: no duration stated — the last packet's trim lost.
+  let untrimmed = at(&corpus, "o2-untrimmed.oga");
+  remux(
+    &source,
+    "oga",
+    &untrimmed,
+    &Wiring {
+      times: Some(Box::new(|_, pts, _| (pts, None))),
+      ..Wiring::default()
+    },
+  );
+  let before = ffmpeg_reads(&source);
+  let caught = ffmpeg_reads_as_source(&before, &ffmpeg_reads(&untrimmed)).expect_err("FFmpeg");
+  assert!(caught.contains("lasting"), "{caught}");
+  let bytes = std::fs::read(&untrimmed).expect("the copy");
+  symphonia_reads_as_source(&before, &symphonia_reads(&bytes)).expect_err("symphonia");
+  ogg_crate_reads_as_source(&before, &ogg_crate_reads(&bytes), &[0]).expect_err("the ogg crate");
+}
+
+/// **O3 — FLAC into `oga` reads back by every reader**, nothing reported.
+///
+/// Control: one byte of one frame's body wired otherwise — still a frame,
+/// written — which each reader catches.
+#[test]
+fn o3_flac_reads_back_by_every_reader() {
+  let Some(corpus) = Corpus::new() else { return };
+  let source = flac_oga(&corpus);
+  let copy = at(&corpus, "o3.oga");
+  let report = remux(&source, "oga", &copy, &Wiring::default());
+  assert!(report.is_empty(), "{report:?}");
+  every_reader(&source, &copy, &[0]).expect("every reader reads the source");
+
+  let flipped = at(&corpus, "o3-flipped.oga");
+  remux(
+    &source,
+    "oga",
+    &flipped,
+    &Wiring {
+      bytes: Some(Box::new(|_, nth, bytes| {
+        if nth == 5 {
+          let last = bytes.len() - 3;
+          bytes[last] ^= 0x10;
+        }
+      })),
+      ..Wiring::default()
+    },
+  );
+  let before = ffmpeg_reads(&source);
+  let caught = ffmpeg_reads_as_source(&before, &ffmpeg_reads(&flipped)).expect_err("FFmpeg");
+  assert!(caught.contains("its bytes"), "{caught}");
+  let bytes = std::fs::read(&flipped).expect("the copy");
+  symphonia_reads_as_source(&before, &symphonia_reads(&bytes)).expect_err("symphonia");
+  ogg_crate_reads_as_source(&before, &ogg_crate_reads(&bytes), &[0]).expect_err("the ogg crate");
+}
+
+/// **O4 — VP8 into `ogv` with its chapters, their titles, its language
+/// and its cover reads back by FFmpeg's demuxer and the `ogg` crate.**
+/// The chapters are numbered by their ids, which read back; the last
+/// one's end, which Ogg does not keep, is reported, and so is the
+/// cover's filename. Symphonia opens no stream without audio.
+///
+/// Controls: a chapter's title wired otherwise, and the source's cover
+/// held to another picture — each caught.
+#[test]
+fn o4_vp8_with_chapters_language_and_cover_reads_back() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !has_encoder("libvpx") {
+    eprintln!("skip: this ffmpeg has no libvpx");
+    return;
+  }
+  let source = vp8_mkv(&corpus);
+  let copy = at(&corpus, "o4.ogv");
+  let report = remux(&source, "ogv", &copy, &Wiring::default());
+  assert_eq!(
+    report.uncarried(),
+    [
+      Uncarried::Filename {
+        track: TrackIndex::new(1),
+        filename: Utf8Bytes::from_static("cover.png"),
+      },
+      Uncarried::ChapterSpan { chapter: 1 },
+    ],
+  );
+  every_reader(&source, &copy, &[]).expect("every reader reads the source");
+  let (before, after) = (ffmpeg_reads(&source), ffmpeg_reads(&copy));
+  assert_eq!(after.chapters.len(), 2, "the premise: two chapters");
+  assert_eq!(after.pictures.len(), 1, "the premise: a cover");
+  assert_eq!(after.streams[0].language.as_deref(), Some("fra"));
+
+  // Control: a chapter's title wired otherwise.
+  let retitled = at(&corpus, "o4-title.ogv");
+  remux(
+    &source,
+    "ogv",
+    &retitled,
+    &Wiring {
+      chapters: Some(Box::new(|chapters| {
+        chapters[1].set_title(Some(Utf8Bytes::from_static("Elsewhere")));
+      })),
+      ..Wiring::default()
+    },
+  );
+  let caught = ffmpeg_reads_as_source(&before, &ffmpeg_reads(&retitled)).expect_err("caught");
+  assert!(caught.contains("chapter 1"), "{caught}");
+
+  // Control: the cover held to another picture.
+  let mut other = before.clone();
+  other.pictures[0][20] ^= 1;
+  let caught = ffmpeg_reads_as_source(&other, &after).expect_err("caught");
+  assert!(caught.contains("pictures"), "{caught}");
+}
+
+/// **O5 — video and sound in one `ogg` read back by every reader**: VP8
+/// and Vorbis, each in its own clock, the frames' times as the source's.
+///
+/// Control: the video wired a frame late — caught.
+#[test]
+fn o5_video_and_sound_read_back_by_every_reader() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !has_encoder("libvpx") {
+    eprintln!("skip: this ffmpeg has no libvpx");
+    return;
+  }
+  let source = vp8_vorbis_ogv(&corpus);
+  let copy = at(&corpus, "o5.ogg");
+  remux(&source, "ogg", &copy, &Wiring::default());
+  every_reader(&source, &copy, &[0, 0]).expect("every reader reads the source");
+
+  let late = at(&corpus, "o5-late.ogg");
+  remux(
+    &source,
+    "ogg",
+    &late,
+    &Wiring {
+      times: Some(Box::new(|track, pts, duration| {
+        if track.get() == 0 {
+          shifted(1)(track, pts, duration)
+        } else {
+          (pts, duration)
+        }
+      })),
+      ..Wiring::default()
+    },
+  );
+  let caught = every_reader(&source, &late, &[0, 0]).expect_err("caught");
+  assert!(caught.starts_with("FFmpeg: stream 0"), "{caught}");
+}
+
+/// **O6 — what Ogg cannot hold is refused by name, before anything is
+/// written, the packet handed back.** A subtitle, an MP3 track or VP8
+/// in `opus` at open; `spx` is still not written; Opus from Matroska,
+/// whose milliseconds put its first packet before its pre-skip; Vorbis
+/// from Matroska, whose milliseconds land between its samples; and a
+/// stream of headers alone at its end.
+#[test]
+fn o6_what_ogg_cannot_hold_is_refused_by_name() {
+  let Some(corpus) = Corpus::new() else { return };
+
+  // At open: a codec the flavour does not take.
+  let source = vorbis_ogg(&corpus);
+  let (table, _, _) = read_source(&source);
+  let refused = FfmpegOwnedMuxer::open(
+    File::create(at(&corpus, "o6.opus")).expect("create"),
+    ContainerName::new("opus"),
+    table,
+    &[],
+    PacketLimits::default(),
+  );
+  assert!(
+    matches!(refused, Err(MuxOpenError::CodecNotCarried { track, codec })
+      if track.get() == 0 && codec == CodecId::VORBIS),
+    "{refused:?}"
+  );
+  let (table, _, _) = read_source(&source);
+  let refused = FfmpegOwnedMuxer::open(
+    File::create(at(&corpus, "o6.spx")).expect("create"),
+    ContainerName::new("spx"),
+    table,
+    &[],
+    PacketLimits::default(),
+  );
+  assert!(
+    matches!(refused, Err(MuxOpenError::ContainerNotSupported { .. })),
+    "{refused:?}"
+  );
+
+  // A packet: Opus from Matroska — its first packet read at -3 ms, past
+  // the pre-skip of 2.5 ms — refused by name and handed back.
+  let source = opus_mkv(&corpus);
+  let (table, _, timed) = read_source(&source);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    File::create(at(&corpus, "o6-mkv.opus")).expect("create"),
+    ContainerName::new("opus"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("the table is one Ogg holds");
+  let Some(DemuxedPacket::Audio(first)) = timed.into_iter().next() else {
+    panic!("an audio packet");
+  };
+  let (track, first) = first.into_parts();
+  match muxer.write_audio(AudioTrackPacket::new(track, first.clone())) {
+    Err(MuxError::Backend {
+      refusal:
+        FfmpegMuxRefusal::Ogg {
+          track: Some(at),
+          rule: OggRule::Packet(OggPacketRule::Unrepresentable { pts: -144, .. }),
+        },
+      packet,
+    }) => {
+      assert_eq!(at, track);
+      assert_eq!(
+        packet.packet().data().as_ref(),
+        first.data().as_ref(),
+        "handed back"
+      );
+    }
+    other => panic!("{:?}", other.map_err(|error| error.map_packet(drop))),
+  }
+  // And the end of a stream that took no packet: headers alone.
+  let fault = muxer.finish_into_sink().expect_err("refused");
+  assert!(
+    matches!(
+      fault.refusal(),
+      Some(FfmpegMuxRefusal::Ogg {
+        track: None,
+        rule: OggRule::NothingWritten
+      })
+    ),
+    "{fault:?}"
+  );
+
+  // Vorbis from Matroska at 44.1 kHz: a millisecond lands between samples.
+  let mkv = at(&corpus, "source-vorbis.mkv");
+  ffmpeg(&["-i", text(&vorbis_ogg(&corpus)), "-c", "copy", text(&mkv)]);
+  let (table, _, timed) = read_source(&mkv);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    File::create(at(&corpus, "o6-mkv.oga")).expect("create"),
+    ContainerName::new("oga"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("the table is one Ogg holds");
+  let mut refusal = None;
+  for packet in timed {
+    let DemuxedPacket::Audio(p) = packet else {
+      continue;
+    };
+    if let Err(error) = muxer.write_audio(p) {
+      refusal = Some(error.map_packet(drop));
+      break;
+    }
+  }
+  assert!(
+    matches!(
+      refusal,
+      Some(MuxError::Backend {
+        refusal: FfmpegMuxRefusal::ClockInexact { .. },
+        ..
+      })
+    ),
+    "{refusal:?}"
+  );
+}
+
+/// **O7 — a sink that fails ends the output.** A sink that refuses a
+/// write: the write's fault names it, and every write after it, and
+/// `finish`, is refused by name, nothing reaching the sink. A sink that
+/// panics: the panic is caught and named.
+#[test]
+fn o7_a_sink_that_fails_ends_the_output() {
+  let Some(corpus) = Corpus::new() else { return };
+  let source = opus_ogg(&corpus);
+
+  /// A sink that takes `room` bytes, then fails — or panics.
+  #[derive(Debug)]
+  struct Failing {
+    room: usize,
+    panics: bool,
+    taken: usize,
+  }
+  impl Write for Failing {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+      if self.taken + bytes.len() > self.room {
+        if self.panics {
+          panic!("the sink gave way");
+        }
+        return Err(io::Error::other("the sink is full"));
+      }
+      self.taken += bytes.len();
+      Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+  impl Seek for Failing {
+    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+      Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+  }
+
+  for panics in [false, true] {
+    let (table, _, timed) = read_source(&source);
+    let (mut muxer, _) = FfmpegOwnedMuxer::open(
+      Failing {
+        room: 4096,
+        panics,
+        taken: 0,
+      },
+      ContainerName::new("opus"),
+      table,
+      &[],
+      PacketLimits::default(),
+    )
+    .expect("the header pages fit");
+    let mut fault = None;
+    let mut after = None;
+    for packet in timed {
+      let DemuxedPacket::Audio(p) = packet else {
+        continue;
+      };
+      match muxer.write_audio(p) {
+        Ok(()) => {}
+        Err(MuxError::Fault(found)) if fault.is_none() => fault = Some(found),
+        Err(error) => {
+          after = Some(error.map_packet(drop));
+          break;
+        }
+      }
+    }
+    let fault = fault.expect("the sink's failure is a fault");
+    if panics {
+      assert_eq!(
+        fault.sink_panic().map(Utf8Bytes::as_str),
+        Some("the sink gave way")
+      );
+    } else {
+      assert!(
+        matches!(fault.error(), Some(OutputError::Sink(_))),
+        "{fault:?}"
+      );
+    }
+    assert!(
+      matches!(
+        after,
+        Some(MuxError::Backend {
+          refusal: FfmpegMuxRefusal::OutputFailed,
+          ..
+        })
+      ),
+      "{after:?}"
+    );
+    let end = muxer.finish_into_sink().expect_err("refused");
+    assert_eq!(end.refusal(), Some(FfmpegMuxRefusal::OutputFailed));
+  }
+}
+
+/// **O8 — the report's lines are named, and a stream's order is
+/// reported.** An attachment Ogg has no place for, a disposition, and a
+/// cover written into a comment read back after the timed streams.
+#[test]
+fn o8_what_ogg_does_not_keep_is_reported() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !has_encoder("libvpx") {
+    eprintln!("skip: this ffmpeg has no libvpx");
+    return;
+  }
+  // The cover first in the table: read back after the video.
+  let source = vp8_mkv(&corpus);
+  let (mut table, chapters, timed) = read_source(&source);
+  table.swap(0, 1);
+  let target = at(&corpus, "o8.ogv");
+  let (mut muxer, opened) = FfmpegOwnedMuxer::open(
+    File::create(&target).expect("create"),
+    ContainerName::new("ogv"),
+    table,
+    &chapters,
+    PacketLimits::default(),
+  )
+  .expect("open");
+  assert!(
+    opened.uncarried().contains(&Uncarried::StreamOrder {
+      track: TrackIndex::new(1),
+      read_as: 0,
+    }) && opened.uncarried().contains(&Uncarried::StreamOrder {
+      track: TrackIndex::new(0),
+      read_as: 1,
+    }),
+    "{opened:?}"
+  );
+  for packet in timed {
+    let DemuxedPacket::Video(p) = packet else {
+      continue;
+    };
+    let (_, p) = p.into_parts();
+    muxer
+      .write_video(VideoTrackPacket::new(TrackIndex::new(1), p))
+      .map_err(|error| error.map_packet(drop))
+      .expect("written");
+  }
+  muxer.finish().expect("finished");
+  let read = ffmpeg_reads(&target);
+  assert_eq!(read.streams[0].kind, TrackKind::Video);
+  assert_eq!(read.pictures.len(), 1);
+}
+
+/// **O9 — a packet allocates nothing.** Every write of an Opus stream —
+/// the first among them — into a sink with room for it allocates no
+/// byte: the writer's buffers and the report's room were had at open, and
+/// a page's bytes are written from the packet itself. A refusal allocates
+/// nothing either (Vorbis from Matroska, [`FfmpegMuxRefusal::ClockInexact`]).
+///
+/// Control: the same writes into a sink that grows — the count sees the
+/// sink's growth inside the write.
+#[test]
+fn o9_a_packet_allocates_nothing() {
+  let Some(corpus) = Corpus::new() else { return };
+  let source = opus_ogg(&corpus);
+  let spent = |sink: Cursor<Vec<u8>>| -> u64 {
+    let (table, _, timed) = read_source(&source);
+    let (mut muxer, _) = FfmpegOwnedMuxer::open(
+      sink,
+      ContainerName::new("opus"),
+      table,
+      &[],
+      PacketLimits::default(),
+    )
+    .expect("open");
+    let mut most = 0;
+    for packet in timed {
+      let DemuxedPacket::Audio(p) = packet else {
+        continue;
+      };
+      let before = allocated();
+      muxer
+        .write_audio(p)
+        .map_err(|error| error.map_packet(drop))
+        .expect("written");
+      most = most.max(allocated() - before);
+    }
+    muxer.finish().expect("finished");
+    most
+  };
+  assert_eq!(
+    spent(Cursor::new(Vec::with_capacity(1 << 20))),
+    0,
+    "a write allocated"
+  );
+  assert!(
+    spent(Cursor::new(Vec::new())) > 0,
+    "control: the sink's growth is counted"
+  );
+
+  // A refusal: nothing allocated, the packet handed back.
+  let mkv = at(&corpus, "o9-vorbis.mkv");
+  ffmpeg(&["-i", text(&vorbis_ogg(&corpus)), "-c", "copy", text(&mkv)]);
+  let (table, _, timed) = read_source(&mkv);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    Cursor::new(Vec::with_capacity(1 << 20)),
+    ContainerName::new("oga"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("open");
+  for packet in timed {
+    let DemuxedPacket::Audio(p) = packet else {
+      continue;
+    };
+    let before = allocated();
+    let result = muxer.write_audio(p);
+    let spent = allocated() - before;
+    if let Err(error) = result {
+      assert!(matches!(
+        error,
+        MuxError::Backend {
+          refusal: FfmpegMuxRefusal::ClockInexact { .. },
+          ..
+        }
+      ));
+      assert_eq!(spent, 0, "a refusal allocated");
+      return;
+    }
+  }
+  panic!("the premise: a millisecond lands between two samples");
+}

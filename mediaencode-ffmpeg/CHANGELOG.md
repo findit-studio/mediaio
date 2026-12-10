@@ -13,6 +13,32 @@ crate moves only when it changes.
 
 ### Added
 
+- **Ogg, through the family's own writer** (findit-studio/mediaio#97).
+  `ogg`, `oga`, `ogv` and `opus` are no longer withheld: `CarrierMuxer`
+  routes them, by the muxer libavformat resolves the name to, to oggoat,
+  a sans-I/O Ogg writer — FFmpeg still encodes and demuxes the packets —
+  and writes the pages it answers into the caller's sink, under the
+  sink's guard, copying no packet's bytes. Opus, Vorbis, FLAC, Theora
+  and VP8 (`opus` takes Opus; `oga` audio), each track's language in its
+  comment, the chapters with their titles and ids, and a cover picture as
+  the first stream's `METADATA_BLOCK_PICTURE`; the writer's buffers and
+  the report's room are had at open, fallibly, and a packet allocates
+  nothing. Every refusal and loss oggoat names reaches this crate's by
+  name, one variant for each of the writer's — `MuxOpenError::Ogg` and
+  `OggOpenRule`, `FfmpegMuxRefusal::Ogg` and `OggRule` (with
+  `OggPacketRule`, `OggPageRule`, `OggEndRule`, `OggHeaderRule`,
+  `OggCommentRule`), `Uncarried::Ogg` and `OggLoss` — and one a later
+  revision adds is kept whole as the writer said it (`Unnamed`,
+  `GoatWriter`); CI's nightly step denies a variant no arm names
+  (`ci/goat_exhaustive.sh`). An audio time between two of the stream's
+  samples is refused (`FfmpegMuxRefusal::ClockInexact`, new); a video
+  frame's is counted at the nearest tick of its frame rate, and reported
+  (`Rewrite::TimesRounded`, new); a stream a reader numbers otherwise
+  than the table is reported (`Uncarried::StreamOrder`, new). The laws
+  read every file back with FFmpeg's demuxer, symphonia and the `ogg`
+  crate (`tests/goat_ogg.rs`). File-level tags have no channel in the
+  muxer yet, for any container (the census's A15).
+
 - **The write audit** (findit-studio/mediaio#95): what FFmpeg wrote, read
   as the caller's sink takes it — the base's tap on the writer guard,
   walking the file in constant memory, keeping no byte and allocating
@@ -502,10 +528,10 @@ crate moves only when it changes.
   formats no longer in use are refused at open by the muxer's name
   (`MuxOpenError::ContainerNotSupported`, renamed from
   `ContainerNotAudited`), their rules, refusals and seams gone with them;
-  Ogg, MP3 and raw MP2, audited, are withheld by name and the reason
-  (`MuxOpenError::ContainerWithheld`; `Withheld`, new —
-  `OggPageBuffering` until findit-studio/oggoat, `Mp3XingFrame` and
-  `Mp2AwaitsMpegoat` until findit-studio/mpegoat, mediaio#98). The MOV
+  MP3 and raw MP2, audited, are withheld by name and the reason
+  (`MuxOpenError::ContainerWithheld`; `Withheld`, new — `Mp3XingFrame`
+  and `Mp2AwaitsMpegoat` until findit-studio/mpegoat, mediaio#98); Ogg,
+  withheld so until findit-studio/oggoat, is written by it (above). The MOV
   family writes a stream's encryption initialization as its `pssh` boxes
   again, a key id of no bytes refused at open, before libavutil parses
   it (`MuxOpenError::KeyIdWithoutBytes`, new).

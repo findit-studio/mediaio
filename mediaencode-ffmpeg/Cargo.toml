@@ -46,6 +46,11 @@ thiserror      = { workspace = true }
 mediadecode        = { workspace = true, features = ["std"] }
 mediadecode-ffmpeg = { workspace = true, features = ["std"] }
 tempfile           = { workspace = true }
+# The readers the Ogg road's laws hold its files to, beside FFmpeg's
+# demuxer (findit-studio/mediaio#97): none of them is a dependency of the
+# library.
+ogg                = "0.9"
+symphonia          = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "flac"] }
 
 [package.metadata.docs.rs]
 all-features = true
