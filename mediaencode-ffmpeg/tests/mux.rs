@@ -169,7 +169,7 @@ use mediaencode::{
 use mediaencode_ffmpeg::{
   AutomaticFilter, BitRateBox, ContainerName, FfmpegMuxRefusal, FfmpegMuxer, FfmpegOwnedMuxer,
   Found, LayoutReadBack, MuxFault, MuxOpenError, MuxOptions, MuxStage, OutputError, OutputText,
-  PayloadRule, Rewrite, SideDataFate, Uncarried, Why, Withheld, WriteBtrt, WrittenPart,
+  PayloadRule, Rewrite, SideDataFate, Uncarried, Why, WriteBtrt, WrittenPart,
 };
 use mediaio_ffmpeg::{
   CodecTicket, FfmpegBytes, PacketLimits,
@@ -6638,17 +6638,11 @@ fn l72_a_configurations_packet_is_taken_where_the_container_takes_it() {
 
 /// The muxers this release writes, by the names libavformat resolves
 /// (table H of the census): the modern formats the owner keeps (R21) —
-/// Ogg's four through the family's own writer, oggoat (#97).
-const AUDITED: [&str; 23] = [
+/// Ogg's four through the family's own writer, oggoat (#97), and MPEG
+/// audio's two through mpegoat (#98).
+const AUDITED: [&str; 25] = [
   "mov", "mp4", "ipod", "avif", "matroska", "webm", "mpegts", "flv", "ivf", "wav", "w64", "adts",
-  "ac3", "eac3", "dts", "flac", "h264", "hevc", "obu", "ogg", "oga", "ogv", "opus",
-];
-
-/// The muxers this release audited and withholds, each by its reason
-/// (R21, the owner's ruling on letter 1; MP2, the owner's ruling of R22).
-const WITHHELD: [(&str, Withheld); 2] = [
-  ("mp3", Withheld::Mp3XingFrame),
-  ("mp2", Withheld::Mp2AwaitsMpegoat),
+  "ac3", "eac3", "dts", "flac", "h264", "hevc", "obu", "ogg", "oga", "ogv", "opus", "mp3", "mp2",
 ];
 
 /// **L73 — a muxer opens only where this release audited it** (table H of
@@ -6657,17 +6651,13 @@ const WITHHELD: [(&str, Withheld); 2] = [
 /// where this release does not write it
 /// ([`MuxOpenError::ContainerNotSupported`]) — before any stream is added,
 /// nothing written — or, where it writes no byte
-/// stream, as before ([`MuxOpenError::NoByteStream`]); each one it audited
-/// and withholds, by that name and the reason
-/// ([`MuxOpenError::ContainerWithheld`]); each audited one it writes
-/// passes the check, to the table's own refusal (a track whose ticket is
-/// another codec's, [`MuxOpenError::TicketMismatch`]), nothing written
-/// either.
+/// stream, as before ([`MuxOpenError::NoByteStream`]); each audited one it
+/// writes — by libavformat, or by the family's own writers — passes the
+/// check, to the table's own refusal (a track whose ticket is another
+/// codec's, [`MuxOpenError::TicketMismatch`]), nothing written either.
 ///
-/// PLANT: the check skipped: `srt` reaches the table's refusal; the
-/// withholding skipped: `mp3` refused as not supported; MP3's reason
-/// another's, `mp3` refused for Ogg's; MP2 not withheld, `mp2` refused as
-/// not supported.
+/// PLANT: the check skipped: `srt` reaches the table's refusal; `mp3` or
+/// `mp2` not routed to mpegoat: refused as not supported.
 #[test]
 fn l73_a_muxer_opens_only_where_this_release_audited_it() {
   use ffmpeg_next::ffi::{AVFMT_NOFILE, av_muxer_iterate};
@@ -6699,8 +6689,7 @@ fn l73_a_muxer_opens_only_where_this_release_audited_it() {
     .expect("a description")
   };
   let target = output(&corpus, "l73.out");
-  let (mut registered, mut admitted, mut withheld, mut refused) =
-    (0, Vec::new(), Vec::new(), Vec::new());
+  let (mut registered, mut admitted, mut refused) = (0, Vec::new(), Vec::new());
   let mut opaque = core::ptr::null_mut();
   loop {
     // SAFETY: `opaque` is the iteration state `av_muxer_iterate` keeps,
@@ -6746,13 +6735,6 @@ fn l73_a_muxer_opens_only_where_this_release_audited_it() {
         "{name}: past the check, {result:?}"
       );
       admitted.push(first);
-    } else if let Some(&(_, reason)) = WITHHELD.iter().find(|(held, _)| *held == first) {
-      assert!(
-        matches!(&result, Err(MuxOpenError::ContainerWithheld { name: held, reason: of })
-          if held.as_str() == name && *of == reason),
-        "{name}: {result:?}"
-      );
-      withheld.push(first);
     } else {
       assert!(
         matches!(&result, Err(MuxOpenError::ContainerNotSupported { name: refused })
@@ -6775,9 +6757,6 @@ fn l73_a_muxer_opens_only_where_this_release_audited_it() {
     AUDITED.len(),
     "every audited name, each one muxer's"
   );
-  withheld.sort_unstable();
-  withheld.dedup();
-  assert_eq!(withheld.len(), WITHHELD.len(), "every withheld name");
   assert!(refused.contains(&"srt") && refused.contains(&"image2pipe"));
   // The formats this release wrote before R21, refused as any other.
   for dropped in ["avi", "asf", "nut", "mxf", "mpeg", "ismv", "3gp", "f4v"] {

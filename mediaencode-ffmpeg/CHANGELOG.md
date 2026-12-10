@@ -39,6 +39,34 @@ crate moves only when it changes.
   crate (`tests/goat_ogg.rs`). File-level tags have no channel in the
   muxer yet, for any container (the census's A15).
 
+- **MPEG audio, through the family's own writer** (findit-studio/mediaio#98).
+  `mp3` and `mp2` are no longer withheld: `CarrierMuxer` routes them to
+  mpegoat, a sans-I/O MPEG audio writer that allocates nothing, and
+  writes what it answers into the caller's sink, one frame a packet. MP3
+  carries the ID3v2 tag — the track's language as `TLAN`, the first
+  still-image attachment as a front-cover `APIC`, each chapter as a
+  `CHAP` with its title under a `CTOC` — and the Xing frame with its LAME
+  tag, reserved before the first frame and written back at its place at
+  `finish`: its encoder delay and padding made of the packets' trims as
+  FFmpeg's writer makes them. A sink that answers it cannot seek gets no
+  Xing frame, and what it would hold is reported by name; a sink that
+  does not stand where the stream left it at `finish` — moved by another
+  hand, or a file opened to append — is refused
+  (`FfmpegMuxRefusal::SinkMoved`, new). `mp2` is its frames alone, its
+  chapters, language and attachments reported. Every refusal and loss
+  mpegoat names reaches this crate's by name — `MuxOpenError::Mpeg` and
+  `MpegOpenRule` (with `Id3v2Rule` and `Id3v2Place`, the tag's places
+  named by the table's tracks and chapters), `FfmpegMuxRefusal::Mpeg`
+  and `MpegRule` (with `MpegFrameRule`, `MpegHeaderRule`, `LameRule`),
+  `Uncarried::Mpeg` and `MpegLoss` — with the same nightly guard. A
+  packet whose time is not its frames' is written and reported
+  (`Rewrite::Timeline`); a stream whose first packet skips nothing,
+  which FFmpeg's readers then trim by the decoder's delay, is reported
+  (`Rewrite::DecoderDelayTrimmed`, new). The laws read every file back
+  with FFmpeg's demuxer and mpg123 (`tests/goat_mpeg.rs`).
+  `MuxOpenError::ContainerWithheld` and `Withheld`, added in this release
+  for Ogg, MP3 and MP2, are gone with the last of them.
+
 - **The write audit** (findit-studio/mediaio#95): what FFmpeg wrote, read
   as the caller's sink takes it — the base's tap on the writer guard,
   walking the file in constant memory, keeping no byte and allocating
@@ -114,10 +142,9 @@ crate moves only when it changes.
   release audited and keeps (`ContainerName`): the MOV family's MP4, MOV,
   iPod and AVIF, Matroska and WebM, MPEG-TS, FLV, IVF, WAV and Wave64,
   and the raw streams of ADTS AAC, AC-3, E-AC-3, DTS, FLAC, H.264, HEVC
-  and AV1 — Ogg, MP3 and raw MP2, audited, withheld by name and the
-  reason until the project's own Ogg and MPEG audio writers land
-  (`MuxOpenError::ContainerWithheld`, `Withheld`), and any other
-  libavformat names refused at open by the muxer's name
+  and AV1 — Ogg, MP3 and raw MP2 through the family's own writers
+  (above) — and any other libavformat names refused at open by the
+  muxer's name
   (`MuxOpenError::ContainerNotSupported`). `open` takes the sink, the container, the track
   table with each track's `CodecTicket`, the chapters and the packet
   limits, refuses by name what the container cannot take
@@ -528,10 +555,9 @@ crate moves only when it changes.
   formats no longer in use are refused at open by the muxer's name
   (`MuxOpenError::ContainerNotSupported`, renamed from
   `ContainerNotAudited`), their rules, refusals and seams gone with them;
-  MP3 and raw MP2, audited, are withheld by name and the reason
-  (`MuxOpenError::ContainerWithheld`; `Withheld`, new — `Mp3XingFrame`
-  and `Mp2AwaitsMpegoat` until findit-studio/mpegoat, mediaio#98); Ogg,
-  withheld so until findit-studio/oggoat, is written by it (above). The MOV
+  MP3 and raw MP2, and Ogg, withheld so until the family's own writers,
+  findit-studio/mpegoat and findit-studio/oggoat, are written by them
+  (above). The MOV
   family writes a stream's encryption initialization as its `pssh` boxes
   again, a key id of no bytes refused at open, before libavutil parses
   it (`MuxOpenError::KeyIdWithoutBytes`, new).

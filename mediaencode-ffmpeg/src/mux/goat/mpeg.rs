@@ -1,0 +1,846 @@
+//! MPEG audio, through mpegoat (findit-studio/mediaio#98): `mp3`, of MP3,
+//! and `mp2`, of MP2 — the two muxers libavformat names MPEG audio by,
+//! each of the one codec it takes (`mp3enc.c` 590–596; `ff_mp2_muxer`,
+//! `rawenc.c` 521–534, `FF_OFMT_FLAG_ONLY_DEFAULT_CODECS`, in FFmpeg
+//! 9.0.1). No muxer libavformat names takes layer I, MP1, and so this
+//! release names none: an MP1 track is refused as any codec the container
+//! does not take ([`MuxOpenError::CodecNotCarried`]).
+//!
+//! # What each track becomes
+//!
+//! | track | `mp3` | `mp2` |
+//! |---|---|---|
+//! | the audio track — one, and only one ([`MpegOpenRule::AudioTracks`]) | its frames, one a packet, after the ID3v2 tag and the Xing frame | its frames, one a packet, and nothing else (`rawenc.c`) |
+//! | its language | the ID3v2 tag's `TLAN`, which FFmpeg reads back as the file's `language`; an empty one reported ([`Uncarried::Language`]) | reported ([`Uncarried::Language`]) |
+//! | its disposition | reported ([`Uncarried::Disposition`]) | reported |
+//! | the first attachment of a still image — JPEG, PNG, BMP | an `APIC` frame, front cover, which FFmpeg reads back as an attached picture after the audio; its filename and its disposition beyond the attached picture's reported | reported ([`Uncarried::Attachment`]) |
+//! | any other attachment | reported ([`Uncarried::Attachment`]) | reported |
+//! | a video, subtitle or data track, or audio of another codec | refused ([`MuxOpenError::CodecNotCarried`]) | refused |
+//!
+//! Each chapter of `mp3` is a `CHAP` frame of the ID3v2 tag, under its
+//! `CTOC`, titled with a `TIT2`, its start and end in milliseconds: one
+//! no millisecond counts is reported ([`Uncarried::ChapterSpan`]), and so
+//! is its id, which FFmpeg's reader numbers by the chapter's place
+//! ([`Uncarried::ChapterId`]). `mp2` writes no chapter
+//! ([`Uncarried::Chapter`]).
+//!
+//! # The Xing frame and the sink
+//!
+//! mpegoat reserves the Xing frame — with its LAME tag — before the first
+//! frame, and fills it in at `finish`, the one seek back the stream owes
+//! (`GoatSink::patch`). The sink is asked where it stands at open: one
+//! that answers it cannot seek, a pipe, gets no Xing frame at all, and
+//! what it would have held is reported by name (`MpegLoss::FrameCount`,
+//! `SeekTable`, `AudioChecksum`, and at the end the delay and padding,
+//! [`MpegLoss::Gapless`]). The LAME tag names the encoder `Lavf`, as
+//! FFmpeg's own writer does where the stream states no encoder of its own
+//! (`mp3enc.c` 248–259), which is the string FFmpeg and symphonia take the
+//! delay and padding beside.
+//!
+//! # Times
+//!
+//! The stream writes no time: a reader counts every frame's time from the
+//! frames before it — 1152 samples a frame of layer II, and of layer III
+//! of MPEG-1, 576 of MPEG-2 and 2.5 — so each packet's presentation time
+//! is judged against the samples written before it, and the first packet
+//! not at its place is reported ([`Rewrite::Timeline`]), as a duration
+//! other than its frame's samples is ([`Rewrite::Durations`]). A time is
+//! at its place where it is the nearest its own clock counts the samples
+//! in, or a tick off where that clock is coarser than a sample — a
+//! Matroska millisecond.
+//!
+//! **The trim.** A stream's encoder delay and padding are the LAME tag's,
+//! made of the packets' trims as FFmpeg's writer makes them (`mp3enc.c`
+//! 357–375; [`mpegoat::Gapless::from_skip_samples`]): the delay of the
+//! samples the first packet skips — its skip-samples side data, or, of an
+//! encoder's first packet, the samples its time stands before zero — less
+//! the decoder's own 529; the padding of the samples the last packet
+//! discards — its side data's, or the samples its duration falls short of
+//! its frame's — and the decoder's 529. One the tag cannot hold is
+//! refused by name with the packet ([`MpegRule::Gapless`]); a skip on
+//! another packet than the first, and a discard on another than the
+//! last, are not written and reported ([`Uncarried::SideData`], or
+//! [`Rewrite::Durations`] where a duration stated it). A stream whose
+//! first packet skips nothing is written with a delay of zero, as
+//! FFmpeg's writer writes it, which its readers take as the decoder's own
+//! 529 samples to drop: reported ([`Rewrite::DecoderDelayTrimmed`]).
+//! `mp2` holds no trim: one stated is reported. Any other kind of packet
+//! side data is not written, reported once a kind
+//! ([`Uncarried::SideData`]).
+
+use std::io::{Seek, Write};
+
+use ffmpeg_next::ffi::AVPacketSideDataType;
+use mediaencode::{
+  MuxError,
+  mediaspine::{
+    Timebase, Timestamp,
+    demuxer::{AudioTrackPacket, Chapter, TrackDisposition, TrackIndex, TrackKind},
+    mediatime::Rounding,
+    track::TrackDescription,
+  },
+};
+use mediaio_ffmpeg::{
+  CarrierOps, CodecId, CodecTicket, Ffmpeg, FfmpegCarrier,
+  extras::{SideDataEntry, packet_side_data_name},
+};
+use mpegoat::{
+  Chapter as Id3Chapter, Encoder, FrameHeader, FrameId, Gapless, Id3v2, Layer, Options, Picture,
+  PictureType, Sink, TextFrame, Writer,
+};
+use smol_bytes::Utf8Bytes;
+
+use super::{
+  Face, GoatSink, count, cover_mime,
+  mpeg_rules::{LameRule, MpegFrameRule, MpegLoss, MpegOpenRule, MpegRule, Places},
+};
+use crate::mux::{
+  ContainerName, FfmpegMuxRefusal, MP2, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
+  Rewrite, SideDataFate, Uncarried, media_type_agrees,
+};
+
+/// The muxers libavformat names MPEG audio by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::mux) enum MpegFlavour {
+  /// `mp3`: MP3, with its tags and its Xing frame.
+  Mp3,
+  /// `mp2`: MP2's frames alone.
+  Mp2,
+}
+
+impl MpegFlavour {
+  /// The flavour of the muxer libavformat resolved a name to; `None` of
+  /// another muxer.
+  pub(in crate::mux) fn of(muxer: &str) -> Option<Self> {
+    Some(match muxer {
+      "mp3" => Self::Mp3,
+      "mp2" => Self::Mp2,
+      _ => return None,
+    })
+  }
+
+  const fn layer(self) -> Layer {
+    match self {
+      Self::Mp3 => Layer::III,
+      Self::Mp2 => Layer::II,
+    }
+  }
+
+  fn takes(self, codec: CodecId) -> bool {
+    match self {
+      Self::Mp3 => codec == CodecId::MP3,
+      Self::Mp2 => codec == MP2,
+    }
+  }
+}
+
+/// The most report lines one packet adds beside its side data's kinds:
+/// the writer's at the first frame — the Xing frame's three, free format
+/// — and the timeline, the durations, a skip and a discard not written.
+const PACKET_LINES: usize = 8;
+
+/// The most report lines `finish` adds: the writer's at the end, and the
+/// decoder's delay.
+const END_LINES: usize = 16;
+
+/// How a packet stated the samples its frame's end is trimmed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trim {
+  /// Its skip-samples side data.
+  SideData,
+  /// Its duration, short of its frame's samples.
+  Duration,
+}
+
+/// What the road keeps of the stream as it is written.
+#[derive(Debug, Clone, Copy, Default)]
+struct Run {
+  /// The frames written.
+  frames: u64,
+  /// Their samples.
+  samples: i64,
+  /// Where the first frame is presented, in samples: zero, or before it
+  /// by an encoder's delay.
+  start: i64,
+  /// The samples the first packet skips, where it states any.
+  skip: Option<u32>,
+  /// Whether a packet stated a delay or a padding.
+  gapless: bool,
+  /// The end trim the last packet stated: lost where another follows.
+  trim: Option<Trim>,
+  /// Whether a packet off its place was reported.
+  timeline: bool,
+  /// Whether a duration other than its frame's was reported.
+  durations: bool,
+  /// Whether a trim not written was reported, of side data.
+  trims: bool,
+  /// The packet side-data kinds reported.
+  sides: u64,
+}
+
+/// An MPEG audio muxer: mpegoat's writer, and the caller's sink.
+pub(in crate::mux) struct MpegMuxer<W> {
+  sink: GoatSink<W>,
+  writer: Writer,
+  container: ContainerName,
+  report: MuxReport,
+  /// The entries of the writer's report mirrored into `report`.
+  synced: usize,
+  /// The face's state of each track of the table; `None` of a track no
+  /// packet is offered for.
+  faces: Vec<Option<Face>>,
+  /// The audio track.
+  track: TrackIndex,
+  /// What of the table the tag's places were made of.
+  places: Places,
+  /// The stream's layer.
+  layer: Layer,
+  /// The sample rate: the ticket's, then the first frame's.
+  rate: u32,
+  run: Run,
+}
+
+/// How a write failed: refused, the packet handed back; or a fault.
+enum Failed {
+  Refused(Refusal),
+  Fault(MuxFault),
+}
+
+impl<W: Write + Seek> MpegMuxer<W> {
+  /// Judges the table and opens the stream: the ID3v2 tag written into
+  /// `sink`, the report of what is known at open answered.
+  pub(in crate::mux) fn open<D: AsRef<[u8]>>(
+    sink: W,
+    container: ContainerName,
+    flavour: MpegFlavour,
+    tracks: &[TrackDescription<Ffmpeg, D, CodecTicket>],
+    chapters: &[Chapter<Ffmpeg>],
+  ) -> Result<(Self, MuxReport), MuxOpenError> {
+    let layer = flavour.layer();
+    // Layer I and II streams are frames alone: no tag.
+    let tagged = layer == Layer::III;
+    let mut lines: Vec<Uncarried> = Vec::new();
+    let mut audio: Option<TrackIndex> = None;
+    let mut found = 0;
+    let mut language: Option<&str> = None;
+    let mut cover: Option<(TrackIndex, &[u8], &'static str)> = None;
+    for (index, description) in tracks.iter().enumerate() {
+      let track = TrackIndex::new(index);
+      let codec = description.codec();
+      if codec.raw() != description.side_data().codec_id() {
+        return Err(MuxOpenError::TicketMismatch { track });
+      }
+      if description.kind() != TrackKind::Unknown
+        && !media_type_agrees(
+          description.kind(),
+          description.side_data().codec_type(),
+          codec.media_type(),
+        )
+      {
+        return Err(MuxOpenError::MediaTypeMismatch { track });
+      }
+      if let Some(tag) = description.language()
+        && tag.as_str().contains('\0')
+      {
+        return Err(MuxOpenError::TextWithNul {
+          track,
+          text: mediaio_ffmpeg::output::OutputText::Language,
+        });
+      }
+      match description.kind() {
+        TrackKind::Unknown => return Err(MuxOpenError::UnknownTrackKind { track }),
+        TrackKind::Attachment => {
+          let file = description.file();
+          let bytes = file.map_or(&[][..], |file| file.payload().data().as_ref());
+          match cover_mime(codec) {
+            Some(mime) if tagged && cover.is_none() && !bytes.is_empty() => {
+              cover = Some((track, bytes, mime));
+              if let Some(filename) = file.and_then(|file| file.filename()) {
+                push(
+                  &mut lines,
+                  Uncarried::Filename {
+                    track,
+                    filename: filename.clone(),
+                  },
+                )?;
+              }
+              let flags = description
+                .disposition()
+                .difference(TrackDisposition::ATTACHED_PIC);
+              if !flags.is_empty() {
+                push(&mut lines, Uncarried::Disposition { track, flags })?;
+              }
+              let added = TrackDisposition::ATTACHED_PIC.difference(description.disposition());
+              if !added.is_empty() {
+                push(
+                  &mut lines,
+                  Uncarried::DispositionAdded {
+                    track,
+                    flags: added,
+                  },
+                )?;
+              }
+            }
+            _ => push(&mut lines, Uncarried::Attachment { track })?,
+          }
+        }
+        TrackKind::Video | TrackKind::Subtitle | TrackKind::Data => {
+          return Err(MuxOpenError::CodecNotCarried { track, codec });
+        }
+        TrackKind::Audio => {
+          if !flavour.takes(codec) {
+            return Err(MuxOpenError::CodecNotCarried { track, codec });
+          }
+          found += 1;
+          if audio.is_some() {
+            continue;
+          }
+          audio = Some(track);
+          match description.language() {
+            Some(tag) if tagged && !tag.as_str().is_empty() => language = Some(tag.as_str()),
+            Some(tag) => push(
+              &mut lines,
+              Uncarried::Language {
+                track,
+                tag: tag.clone(),
+              },
+            )?,
+            None => {}
+          }
+          let flags = description.disposition();
+          if !flags.is_empty() {
+            push(&mut lines, Uncarried::Disposition { track, flags })?;
+          }
+        }
+      }
+    }
+    let Some(audio) = audio.filter(|_| found == 1) else {
+      return Err(MuxOpenError::Mpeg {
+        track: None,
+        rule: MpegOpenRule::AudioTracks { found },
+      });
+    };
+    let description = &tracks[audio.get()];
+    let Some(rate) = u32::try_from(description.side_data().sample_rate())
+      .ok()
+      .filter(|&rate| sample_clock(rate).is_some())
+    else {
+      return Err(MuxOpenError::ConfigurationInvalid {
+        track: audio,
+        codec: description.codec(),
+      });
+    };
+    let places = Places {
+      audio,
+      cover: cover.map(|(track, _, _)| track),
+    };
+
+    // The chapters, each a `CHAP` of its span in milliseconds and its
+    // title; none in a stream of frames alone.
+    let millis = Timebase::new(
+      1,
+      core::num::NonZeroI32::new(1000).expect("1000 is not zero"),
+    );
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let mut titles: Vec<[TextFrame<'_>; 1]> = Vec::new();
+    if tagged {
+      reserve(&mut spans, chapters.len())?;
+      reserve(&mut titles, chapters.len())?;
+    }
+    for (index, chapter) in chapters.iter().enumerate() {
+      if !tagged {
+        push(&mut lines, Uncarried::Chapter { chapter: index })?;
+        continue;
+      }
+      let (start, end) = (chapter.start(), chapter.end());
+      if start.pts() < 0 || end < start {
+        return Err(MuxOpenError::ChapterSpan { chapter: index });
+      }
+      let title = chapter.title().map_or("", Utf8Bytes::as_str);
+      if title.contains('\0') {
+        return Err(MuxOpenError::ChapterTitleWithNul { chapter: index });
+      }
+      let ms = |at: Timestamp| {
+        at.checked_rescale_with(millis, Rounding::Nearest)
+          .and_then(|ms| u32::try_from(ms.pts()).ok())
+      };
+      let (Some(start_ms), Some(end_ms)) = (ms(start), ms(end)) else {
+        return Err(MuxOpenError::ChapterSpan { chapter: index });
+      };
+      // Within the capacity reserved above: no allocation.
+      spans.push((start_ms, end_ms));
+      titles.push([TextFrame::new(FrameId::TIT2, title)]);
+      if chapter.id() != index as i64 {
+        push(
+          &mut lines,
+          Uncarried::ChapterId {
+            chapter: index,
+            id: chapter.id(),
+          },
+        )?;
+      }
+      let exact = |at: Timestamp| {
+        at.timebase()
+          .checked_rescale_exact(at.pts(), millis)
+          .is_some()
+      };
+      if !exact(start) || !exact(end) {
+        push(&mut lines, Uncarried::ChapterSpan { chapter: index })?;
+      }
+    }
+    let mut marks: Vec<Id3Chapter<'_>> = Vec::new();
+    reserve(&mut marks, spans.len())?;
+    for (index, &(start_ms, end_ms)) in spans.iter().enumerate() {
+      // An untitled chapter is a `CHAP` of no `TIT2`: mpegoat reports it.
+      let titled = chapters[index]
+        .title()
+        .is_some_and(|title| !title.is_empty());
+      let text = if titled { &titles[index][..] } else { &[][..] };
+      // Within the capacity reserved above: no allocation.
+      marks.push(Id3Chapter::new(start_ms, end_ms, text));
+    }
+
+    // The tag: the language, the cover, the chapters.
+    let text = language.map(|tag| [TextFrame::new(FrameId::TLAN, tag)]);
+    let picture =
+      cover.map(|(_, bytes, mime)| [Picture::new(mime, bytes).with_kind(PictureType::FrontCover)]);
+    let mut tag = Id3v2::new();
+    if let Some(text) = &text {
+      tag = tag.with_text(text);
+    }
+    if let Some(picture) = &picture {
+      tag = tag.with_pictures(picture);
+    }
+    if !marks.is_empty() {
+      tag = tag.with_chapters(&marks);
+    }
+    let holds = text.is_some() || picture.is_some() || !marks.is_empty();
+
+    // Where the sink stands: one that cannot seek gets no Xing frame.
+    let mut sink = GoatSink::seeking(sink)?;
+    let mut options = Options::new(layer).with_sink(if sink.seeks() {
+      Sink::Seekable
+    } else {
+      Sink::Unseekable
+    });
+    if tagged {
+      options = options.with_encoder(Encoder::LAVF);
+      if holds {
+        options = options.with_id3v2(tag);
+      }
+    }
+    let (writer, mut head) = Writer::open(&options).map_err(|refusal| MuxOpenError::Mpeg {
+      track: None,
+      rule: MpegOpenRule::of(refusal, places),
+    })?;
+
+    let mut faces = Vec::new();
+    reserve(&mut faces, tracks.len())?;
+    faces.resize(tracks.len(), None);
+    faces[audio.get()] = Some(Face {
+      kind: TrackKind::Audio,
+      last: None,
+    });
+    // Room for what the writer reported at open, for what a packet adds,
+    // and for what the end adds: neither the first packet nor `finish`
+    // asks for memory unless a packet's lines pass it.
+    let at_open = writer.report().uncarried().len();
+    reserve(&mut lines, at_open + PACKET_LINES + END_LINES)?;
+
+    // The tag, before any frame.
+    while let Some(run) = head.next() {
+      sink.write(run, MuxStage::Header)?;
+    }
+    let mut muxer = Self {
+      sink,
+      writer,
+      container,
+      report: MuxReport { uncarried: lines },
+      synced: 0,
+      faces,
+      track: audio,
+      places,
+      layer,
+      rate,
+      run: Run::default(),
+    };
+    muxer.sync_reserved();
+    let report = muxer.report.clone();
+    Ok((muxer, report))
+  }
+}
+
+impl<W: Write + Seek> MpegMuxer<W> {
+  /// What the container could not carry: what the open answered, then
+  /// what writing learned.
+  pub(in crate::mux) const fn report(&self) -> &MuxReport {
+    &self.report
+  }
+
+  /// The container: the muxer libavformat resolved the name to.
+  pub(in crate::mux) const fn container(&self) -> &ContainerName {
+    &self.container
+  }
+
+  /// An audio packet, written or refused by name and handed back.
+  // The face's own error, which hands the packet back whole.
+  #[allow(clippy::result_large_err, clippy::type_complexity)]
+  pub(in crate::mux) fn write_audio<C: FfmpegCarrier + CarrierOps>(
+    &mut self,
+    packet: AudioTrackPacket<Ffmpeg, C::Buffer>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, AudioTrackPacket<Ffmpeg, C::Buffer>>> {
+    let p = packet.packet();
+    let outcome = self.write(
+      packet.track(),
+      (p.pts(), p.dts(), p.duration()),
+      p.data().as_ref(),
+      p.extra().side_data(),
+    );
+    match outcome {
+      Ok(()) => Ok(()),
+      Err(Failed::Refused(refusal)) => Err(refusal.with_packet(packet)),
+      Err(Failed::Fault(fault)) => Err(MuxError::Fault(fault)),
+    }
+  }
+
+  /// A packet of a kind no MPEG audio track is — a video's, a subtitle's,
+  /// a data packet — refused by the face's rule, handed back.
+  pub(in crate::mux) fn refuse_kind<P>(
+    &self,
+    track: TrackIndex,
+    offered: TrackKind,
+    packet: P,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, P>> {
+    let refusal = match count(
+      &self.faces,
+      track,
+      offered,
+      (None, None, None),
+      |_| None,
+      false,
+    ) {
+      Err(refusal) => refusal,
+      // Never: no track of the table is of the kind.
+      Ok(_) => Refusal::Portable(mediaencode::MuxRefusal::UnknownTrack { track }),
+    };
+    Err(refusal.with_packet(packet))
+  }
+
+  fn write(
+    &mut self,
+    track: TrackIndex,
+    times: (Option<Timestamp>, Option<Timestamp>, Option<Timestamp>),
+    data: &[u8],
+    side_data: &[SideDataEntry],
+  ) -> Result<(), Failed> {
+    if self.sink.failed() {
+      return Err(Failed::Refused(Refusal::Container(
+        FfmpegMuxRefusal::OutputFailed,
+      )));
+    }
+    let opens = self.run.frames == 0;
+    let header = data
+      .first_chunk::<4>()
+      .and_then(|bytes| FrameHeader::parse(*bytes).ok());
+    // The stream's clock: its samples, of the first frame's rate.
+    let rate = match header {
+      Some(header) if opens => header.sample_rate(),
+      _ => self.rate,
+    };
+    let clock = sample_clock(rate);
+    let counted = count(&self.faces, track, TrackKind::Audio, times, |_| clock, true)
+      .map_err(Failed::Refused)?;
+    let (pts, _, duration) = times;
+    let presented = pts.unwrap_or(counted.dts);
+    let refused =
+      |rule| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::Mpeg { track, rule }));
+
+    // The trims the packet states: its skip-samples side data, else — of
+    // the end — a duration short of its frame's samples.
+    let skip_kind = AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+    let stated = side_data
+      .iter()
+      .find(|entry| entry.kind() == skip_kind)
+      .and_then(|entry| skip_samples(entry.data()));
+    let samples = header.map_or(0, FrameHeader::samples);
+    let short = counted
+      .duration
+      .filter(|&duration| duration < u64::from(samples))
+      .map(|duration| samples - duration as u32);
+    let (discard, trim) = match (stated, short) {
+      (Some((_, discard)), _) if discard > 0 => (Some(discard), Some(Trim::SideData)),
+      (_, Some(short)) => (Some(short), Some(Trim::Duration)),
+      // Side data that discards nothing: FFmpeg's writer pads by the
+      // decoder's delay alone.
+      (Some(_), None) => (Some(0), None),
+      (None, None) => (None, None),
+    };
+    let skipped = stated.map_or(0, |(skip, _)| skip);
+    // The first packet's skip: its side data's, or the samples an
+    // encoder's first packet stands before zero.
+    let skip = if opens {
+      if skipped > 0 {
+        Some(skipped)
+      } else if counted.start < 0 {
+        Some(u32::try_from(-counted.start).unwrap_or(u32::MAX))
+      } else {
+        None
+      }
+    } else {
+      self.run.skip
+    };
+    // The delay and padding the stream states, were this packet its last:
+    // stated again at every packet once any states one, as FFmpeg's writer
+    // takes the padding of the last packet alone, none where it states
+    // none.
+    let states = skip.is_some() || discard.is_some() || self.run.gapless;
+    let gapless = if self.layer == Layer::III && states {
+      let made = match skip {
+        Some(skip) => Gapless::from_skip_samples(skip, discard.unwrap_or(0)).and_then(|made| {
+          if discard.is_some() {
+            Ok(made)
+          } else {
+            Gapless::new(u32::from(made.delay()), 0)
+          }
+        }),
+        None => Gapless::new(
+          0,
+          discard.map_or(0, |discard| discard.saturating_add(Gapless::DECODER_DELAY)),
+        ),
+      };
+      Some(made.map_err(|refusal| refused(MpegRule::Gapless(LameRule::of(refusal))))?)
+    } else {
+      None
+    };
+
+    // Room for what the packet adds to the report.
+    let mut sides = 0u64;
+    for entry in side_data {
+      if entry.kind() != skip_kind && (self.run.sides | sides) & kind_bit(entry.kind()) == 0 {
+        sides |= kind_bit(entry.kind());
+      }
+    }
+    self
+      .report
+      .uncarried
+      .try_reserve(sides.count_ones() as usize + PACKET_LINES)
+      .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
+
+    // The writer judges the frame whole before it changes.
+    let Self { sink, writer, .. } = self;
+    let yielded = writer
+      .frame(data)
+      .map_err(|refusal| refused(MpegRule::Frame(MpegFrameRule::of(refusal))))?;
+    // Admitted: from here the packet is the file's.
+    let stage = MuxStage::Write { track };
+    for slice in yielded.slices() {
+      sink.write(slice, stage).map_err(Failed::Fault)?;
+    }
+    if let Some(gapless) = gapless {
+      writer.set_gapless(gapless);
+      self.run.gapless = true;
+    }
+    if let Some(face) = &mut self.faces[track.get()] {
+      face.last = Some(counted.dts);
+    }
+    if opens {
+      self.rate = rate;
+      self.run.skip = skip;
+      // An encoder's first packet stands before zero by its delay.
+      self.run.start = if skipped == 0 {
+        counted.start.min(0)
+      } else {
+        0
+      };
+    }
+    let run = &mut self.run;
+    let lines = &mut self.report.uncarried;
+    // Within the capacity reserved above: no allocation.
+    let mut rewritten = |rewrite| lines.push(Uncarried::Rewritten { track, rewrite });
+    let expected = run.start.saturating_add(run.samples);
+    if !run.timeline && !at_place(expected, rate, presented) {
+      run.timeline = true;
+      rewritten(Rewrite::Timeline);
+    }
+    // The end trim an earlier packet stated, which this one follows.
+    let lost = run.trim.take();
+    run.trim = trim;
+    let trimmed = self.layer == Layer::III;
+    let durations_kept = duration.is_none_or(|duration| {
+      at_place(i64::from(samples), rate, duration)
+        || (trimmed
+          && discard.is_some_and(|discard| {
+            at_place(i64::from(samples) - i64::from(discard), rate, duration)
+          }))
+    });
+    if !run.durations && (!durations_kept || lost == Some(Trim::Duration)) {
+      run.durations = true;
+      rewritten(Rewrite::Durations);
+    }
+    run.frames += 1;
+    run.samples = run.samples.saturating_add(i64::from(samples));
+    // A trim the stream does not hold: a skip after the first packet, a
+    // discard before the last, any of `mp2`'s.
+    let side_lost =
+      (stated.is_some() && !trimmed) || (!opens && skipped > 0) || lost == Some(Trim::SideData);
+    if side_lost && !run.trims {
+      run.trims = true;
+      lines.push(Uncarried::SideData {
+        track,
+        kind: skip_kind,
+        name: packet_side_data_name(skip_kind),
+        fate: SideDataFate::Dropped,
+      });
+    }
+    if sides != 0 {
+      run.sides |= sides;
+      for entry in side_data {
+        let bit = kind_bit(entry.kind());
+        if sides & bit != 0 {
+          sides &= !bit;
+          lines.push(Uncarried::SideData {
+            track,
+            kind: entry.kind(),
+            name: packet_side_data_name(entry.kind()),
+            fate: SideDataFate::Dropped,
+          });
+        }
+      }
+    }
+    self.sync_reserved();
+    Ok(())
+  }
+
+  /// Finishes the stream: its tail written, its Xing frame filled in at
+  /// its place, and the sink handed back with the whole report.
+  pub(in crate::mux) fn finish_into_sink(self) -> Result<(W, MuxReport), MuxFault> {
+    let stage = MuxStage::Trailer;
+    if self.sink.failed() {
+      return Err(MuxFault::refused(stage, FfmpegMuxRefusal::OutputFailed));
+    }
+    let Self {
+      mut sink,
+      writer,
+      mut report,
+      synced,
+      track,
+      places,
+      run,
+      ..
+    } = self;
+    report
+      .uncarried
+      .try_reserve(END_LINES)
+      .map_err(|_| MuxFault::refused(stage, FfmpegMuxRefusal::OutOfMemory { track }))?;
+    let finished = writer.finish();
+    match finished.patch() {
+      Some(patch) => sink.patch(finished.tail(), patch.offset(), patch.bytes(), stage)?,
+      None => sink.write(finished.tail(), stage)?,
+    }
+    // Within the capacity reserved above: no allocation.
+    for &line in &finished.report().uncarried()[synced..] {
+      report.uncarried.push(Uncarried::Mpeg {
+        track,
+        loss: MpegLoss::of(line, places),
+      });
+    }
+    if finished.patch().is_some() && run.skip.is_none() {
+      report.uncarried.push(Uncarried::Rewritten {
+        track,
+        rewrite: Rewrite::DecoderDelayTrimmed,
+      });
+    }
+    let sink = sink.finish()?;
+    Ok((sink, report))
+  }
+
+  /// The writer's report since the last call, mirrored into this one's,
+  /// within room already reserved.
+  fn sync_reserved(&mut self) {
+    let all = self.writer.report().uncarried();
+    for &line in &all[self.synced..] {
+      self.report.uncarried.push(Uncarried::Mpeg {
+        track: self.track,
+        loss: MpegLoss::of(line, self.places),
+      });
+    }
+    self.synced = all.len();
+  }
+}
+
+impl<W> core::fmt::Debug for MpegMuxer<W> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("MpegMuxer")
+      .field("container", &self.container)
+      .field("track", &self.track)
+      .field("frames", &self.run.frames)
+      .field("written", &self.sink.written())
+      .finish_non_exhaustive()
+  }
+}
+
+/// A packet side-data kind's bit in a track's set of kinds reported; the
+/// kinds past 63 share the last.
+fn kind_bit(kind: i32) -> u64 {
+  1 << kind.clamp(0, 63)
+}
+
+/// The skip and the discard of skip-samples side data — two
+/// little-endian 32-bit counts, then two reasons — where it holds the
+/// ten bytes FFmpeg's writer reads (`mp3enc.c` 369).
+fn skip_samples(data: &[u8]) -> Option<(u32, u32)> {
+  if data.len() < 10 {
+    return None;
+  }
+  let skip = u32::from_le_bytes(data[0..4].try_into().ok()?);
+  let discard = u32::from_le_bytes(data[4..8].try_into().ok()?);
+  Some((skip, discard))
+}
+
+/// The clock a stream of `rate` samples a second counts in; `None` of a
+/// rate of none, or past an `i32`.
+fn sample_clock(rate: u32) -> Option<Timebase> {
+  let ticks = core::num::NonZeroI32::new(i32::try_from(rate).ok()?)?;
+  Some(Timebase::new(1, ticks))
+}
+
+/// Whether `at`, a time of its own clock, is where `samples` of a stream
+/// of `rate` lie: the nearest its clock counts them in, or a tick off
+/// where its tick is longer than a sample.
+fn at_place(samples: i64, rate: u32, at: Timestamp) -> bool {
+  let Some(clock) = sample_clock(rate) else {
+    return false;
+  };
+  let base = at.timebase();
+  let Some(nearest) = clock.checked_rescale_with(samples, base, Rounding::Nearest) else {
+    return false;
+  };
+  // A tick of `base` is `num / den` seconds; longer than a sample where
+  // `num × rate > den`.
+  let coarse = i64::from(base.num()) * i64::from(rate) > i64::from(base.den().get());
+  let slack = i64::from(coarse);
+  (at.pts() - nearest).abs() <= slack
+}
+
+/// Room for `more` entries, asked for fallibly at open.
+fn reserve<T>(vec: &mut Vec<T>, more: usize) -> Result<(), MuxOpenError> {
+  vec
+    .try_reserve_exact(more)
+    .map_err(|_| oom_open(more.saturating_mul(size_of::<T>())))
+}
+
+/// A line of the open's report, its room asked for fallibly.
+fn push(lines: &mut Vec<Uncarried>, line: Uncarried) -> Result<(), MuxOpenError> {
+  reserve(lines, 1)?;
+  // Within the capacity just reserved: no allocation.
+  lines.push(line);
+  Ok(())
+}
+
+/// The open's allocation of `bytes`, which failed.
+fn oom_open(bytes: usize) -> MuxOpenError {
+  MuxOpenError::Mpeg {
+    track: None,
+    rule: MpegOpenRule::OutOfMemory { bytes },
+  }
+}

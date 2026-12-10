@@ -1,0 +1,1124 @@
+//! The MPEG audio road (findit-studio/mediaio#98): what the FFmpeg muxer
+//! writes through mpegoat, read back by two readers — FFmpeg's own
+//! demuxer (the one this workspace links, 9.0.1 in CI; `ffprobe` for the
+//! file's tags) and mpg123's decoder — each read held to the source's
+//! frames, timestamps, trims, sample counts, chapters, tags and pictures.
+//! Each law has a control: the same remux wired wrong in one way, which
+//! the law must catch.
+
+#[path = "../../mediadecode-ffmpeg/tests/support/mod.rs"]
+mod support;
+
+use std::{
+  fs::File,
+  io::{self, Cursor, Seek, SeekFrom, Write},
+  path::{Path, PathBuf},
+  process::Command,
+  sync::{Arc, Mutex},
+};
+
+use mediadecode::{
+  Timestamp,
+  demuxer::{AudioTrackPacket, DemuxAudioPacket, DemuxedPacket, Demuxer, TrackIndex, TrackKind},
+};
+use mediadecode_ffmpeg::{CodecId, Ffmpeg, FfmpegOwnedDemuxer};
+use mediaencode::{
+  MuxError, Muxer,
+  mediaspine::{demuxer::Chapter, track::TrackDescription},
+};
+use mediaencode_ffmpeg::{
+  ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MpegFrameRule, MpegLoss, MpegOpenRule,
+  MpegRule, MuxOpenError, MuxReport, Rewrite, Uncarried,
+};
+use mediaio_ffmpeg::{CodecTicket, FfmpegBytes, PacketLimits};
+use smol_bytes::Utf8Bytes;
+use support::Corpus;
+
+/// The bytes this thread allocates, counted for the law of what a write
+/// allocates (M7): the system's allocator, each allocation's size added
+/// to the allocating thread's own count.
+struct Counting;
+
+std::thread_local! {
+  static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// SAFETY: every call is the system allocator's, with the caller's own
+// arguments; the count touches no allocation, a thread-local of a
+// constant initializer, `try_with` answering nothing once it is gone.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+  unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+    let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size() as u64));
+    // SAFETY: the caller's layout.
+    unsafe { std::alloc::System.alloc(layout) }
+  }
+
+  unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+    let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size() as u64));
+    // SAFETY: as `alloc`.
+    unsafe { std::alloc::System.alloc_zeroed(layout) }
+  }
+
+  unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+    let _ = ALLOCATED.try_with(|n| n.set(n.get() + new_size as u64));
+    // SAFETY: the caller's block, layout and size.
+    unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+    // SAFETY: the caller's block and layout.
+    unsafe { std::alloc::System.dealloc(ptr, layout) }
+  }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn allocated() -> u64 {
+  ALLOCATED.with(std::cell::Cell::get)
+}
+
+// ---------------------------------------------------------------------
+// Fixtures: what FFmpeg's encoders and writers make, at run time.
+// ---------------------------------------------------------------------
+
+/// Whether the `ffmpeg` CLI has the encoder `name`, and `mpg123` runs.
+fn tools(encoder: &str) -> bool {
+  let has = Command::new("ffmpeg")
+    .args(["-hide_banner", "-encoders"])
+    .output()
+    .map(|out| {
+      String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(encoder))
+    })
+    .unwrap_or(false);
+  let mpg123 = Command::new("mpg123").arg("--version").output().is_ok();
+  if !(has && mpg123) {
+    eprintln!("skipped: ffmpeg's {encoder} encoder or mpg123 is missing");
+  }
+  has && mpg123
+}
+
+fn ffmpeg(args: &[&str]) {
+  let out = Command::new("ffmpeg")
+    .args(["-y", "-hide_banner", "-loglevel", "error"])
+    .args(args)
+    .output()
+    .expect("run ffmpeg");
+  assert!(
+    out.status.success(),
+    "ffmpeg {args:?}: {}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+}
+
+fn at(corpus: &Corpus, name: &str) -> PathBuf {
+  corpus.dir().join(name)
+}
+
+fn text(path: &Path) -> &str {
+  path.to_str().expect("a UTF-8 path")
+}
+
+/// MP3 by LAME through FFmpeg's writer: its LAME tag's delay and padding,
+/// two chapters with titles, and a PNG front cover.
+fn lame_mp3(corpus: &Corpus) -> PathBuf {
+  let cover = at(corpus, "mpeg-cover.png");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=red:size=16x16:duration=0.04:rate=25",
+    "-frames:v",
+    "1",
+    text(&cover),
+  ]);
+  let meta = at(corpus, "mpeg-chapters.txt");
+  std::fs::write(
+    &meta,
+    ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=Opening\n\
+     [CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=1300\ntitle=Rest\n",
+  )
+  .expect("the chapters");
+  let out = at(corpus, "source-lame.mp3");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=44100:duration=1.3",
+    "-i",
+    text(&meta),
+    "-i",
+    text(&cover),
+    "-map",
+    "0:a",
+    "-map",
+    "2:v",
+    "-map_chapters",
+    "1",
+    "-c:a",
+    "libmp3lame",
+    "-b:a",
+    "128k",
+    "-c:v",
+    "copy",
+    "-disposition:v",
+    "attached_pic",
+    text(&out),
+  ]);
+  out
+}
+
+/// MPEG audio layer II, by FFmpeg's encoder, as its raw stream.
+fn mp2(corpus: &Corpus) -> PathBuf {
+  let out = at(corpus, "source.mp2");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=550:sample_rate=48000:duration=0.9",
+    "-c:a",
+    "mp2",
+    "-b:a",
+    "192k",
+    text(&out),
+  ]);
+  out
+}
+
+// ---------------------------------------------------------------------
+// The remux, with a wiring a control can change.
+// ---------------------------------------------------------------------
+
+type Table = Vec<TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket>>;
+type TableWiring = Box<dyn Fn(&mut Table)>;
+type ChapterWiring = Box<dyn Fn(&mut Vec<Chapter<Ffmpeg>>)>;
+type TimeWiring = Box<dyn Fn(Option<Timestamp>) -> Option<Timestamp>>;
+type ByteWiring = Box<dyn Fn(usize, &mut Vec<u8>)>;
+
+/// What a remux may wire otherwise than it should: the controls'.
+#[derive(Default)]
+struct Wiring {
+  /// The table, changed before the open.
+  table: Option<TableWiring>,
+  /// The chapters, changed before the open.
+  chapters: Option<ChapterWiring>,
+  /// Each packet's presentation and decode time, changed before its
+  /// write.
+  times: Option<TimeWiring>,
+  /// Each packet's bytes, changed before its write: its place.
+  bytes: Option<ByteWiring>,
+}
+
+/// The table, the chapters and the audio packets of `source`.
+fn read_source(
+  source: &Path,
+) -> (
+  Table,
+  Vec<Chapter<Ffmpeg>>,
+  Vec<AudioTrackPacket<Ffmpeg, FfmpegBytes>>,
+) {
+  let mut demuxer = FfmpegOwnedDemuxer::open(source).expect("open the source");
+  let mut files: Vec<Option<_>> = demuxer.tracks().iter().map(|_| None).collect();
+  let mut audio = Vec::new();
+  while let Some(packet) = demuxer.next_packet().expect("a packet or the end") {
+    match packet {
+      DemuxedPacket::Attachment(attachment) => {
+        let (track, payload) = attachment.into_parts();
+        files[track.get()] = Some(payload);
+      }
+      DemuxedPacket::Audio(packet) => audio.push(packet),
+      other => panic!("a packet the source should not hold: {other:?}"),
+    }
+  }
+  let table = demuxer
+    .tracks()
+    .iter()
+    .zip(files)
+    .map(|(row, file)| {
+      TrackDescription::from_track_info(&**row, file, row.extra().ticket().clone())
+        .expect("a description")
+    })
+    .collect();
+  (table, demuxer.chapters().to_vec(), audio)
+}
+
+/// Remuxes `source` into `container` over `sink`, wired as `wiring` says:
+/// the sink and the report, or the first refusal by its debug text.
+fn remux_into<W: Write + Seek + Send + 'static>(
+  source: &Path,
+  container: &str,
+  sink: W,
+  wiring: &Wiring,
+) -> Result<(W, MuxReport), String> {
+  let (mut table, mut chapters, audio) = read_source(source);
+  if let Some(change) = &wiring.table {
+    change(&mut table);
+  }
+  if let Some(change) = &wiring.chapters {
+    change(&mut chapters);
+  }
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    sink,
+    ContainerName::new(container),
+    table,
+    &chapters,
+    PacketLimits::default(),
+  )
+  .map_err(|error| format!("{error:?}"))?;
+  for (nth, packet) in audio.into_iter().enumerate() {
+    let (track, p) = packet.into_parts();
+    let (pts, dts, duration) = match &wiring.times {
+      Some(change) => {
+        let pts = change(p.pts());
+        (pts, pts, p.duration())
+      }
+      None => (p.pts(), p.dts(), p.duration()),
+    };
+    let flags = p.flags();
+    let (data, extra) = p.into_parts();
+    let data = match &wiring.bytes {
+      Some(change) => {
+        let mut changed = data.as_ref().to_vec();
+        change(nth, &mut changed);
+        FfmpegBytes::try_copy_from_slice(&changed).expect("a copy")
+      }
+      None => data,
+    };
+    let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
+      .with_pts(pts)
+      .with_dts(dts)
+      .with_duration(duration)
+      .with_flags(flags);
+    muxer
+      .write_audio(AudioTrackPacket::new(track, p))
+      .map_err(|error| format!("{:?}", error.map_packet(drop)))?;
+  }
+  muxer
+    .finish_into_sink()
+    .map_err(|fault| format!("{fault:?}"))
+}
+
+/// [`remux_into`] a file at `target`: the report.
+fn remux(source: &Path, container: &str, target: &Path, wiring: &Wiring) -> MuxReport {
+  let sink = File::create(target).expect("create");
+  remux_into(source, container, sink, wiring)
+    .unwrap_or_else(|error| panic!("the remux: {error}"))
+    .1
+}
+
+// ---------------------------------------------------------------------
+// The readers.
+// ---------------------------------------------------------------------
+
+/// An instant, as a fraction of seconds: compared by cross-multiplying.
+#[derive(Debug, Clone, Copy)]
+struct Instant(i128, i128);
+
+impl PartialEq for Instant {
+  fn eq(&self, other: &Self) -> bool {
+    self.0 * other.1 == other.0 * self.1
+  }
+}
+
+fn instant(timestamp: Timestamp) -> Instant {
+  let base = timestamp.timebase();
+  Instant(
+    i128::from(timestamp.pts()) * i128::from(base.num()),
+    i128::from(base.den().get()),
+  )
+}
+
+/// One frame as FFmpeg's demuxer reads it: its bytes, its time, its
+/// duration, and the samples its skip-samples side data trims.
+#[derive(Debug, Clone, PartialEq)]
+struct Read {
+  bytes: Vec<u8>,
+  pts: Option<Instant>,
+  duration: Option<Instant>,
+  trim: Option<(u32, u32)>,
+}
+
+/// What FFmpeg reads of a file: the audio stream's codec and frames, the
+/// chapters — each its title, start and end — every attached picture's
+/// bytes, and the file's `language` tag, as `ffprobe` reads it.
+#[derive(Debug, Clone, PartialEq)]
+struct FfmpegRead {
+  codec: CodecId,
+  frames: Vec<Read>,
+  chapters: Vec<(Option<String>, Instant, Instant)>,
+  pictures: Vec<Vec<u8>>,
+  language: String,
+}
+
+fn ffmpeg_reads(path: &Path) -> FfmpegRead {
+  let mut demuxer = FfmpegOwnedDemuxer::open(path).expect("FFmpeg's demuxer opens it");
+  let codec = demuxer
+    .tracks()
+    .iter()
+    .find(|row| row.kind() == TrackKind::Audio)
+    .expect("an audio stream")
+    .params()
+    .codec();
+  let chapters = demuxer
+    .chapters()
+    .iter()
+    .map(|chapter| {
+      (
+        chapter.title().map(|title| title.as_str().to_owned()),
+        instant(chapter.start()),
+        instant(chapter.end()),
+      )
+    })
+    .collect();
+  let skip = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+  let mut frames = Vec::new();
+  let mut pictures = Vec::new();
+  while let Some(packet) = demuxer.next_packet().expect("a packet or the end") {
+    match &packet {
+      DemuxedPacket::Audio(p) => {
+        let p = p.packet();
+        let trim = p
+          .extra()
+          .side_data()
+          .iter()
+          .find(|entry| entry.kind() == skip)
+          .map(|entry| {
+            let data = entry.data();
+            (
+              u32::from_le_bytes(data[0..4].try_into().expect("four bytes")),
+              u32::from_le_bytes(data[4..8].try_into().expect("four bytes")),
+            )
+          });
+        frames.push(Read {
+          bytes: p.data().as_ref().to_vec(),
+          pts: p.pts().map(instant),
+          duration: p.duration().map(instant),
+          trim,
+        });
+      }
+      DemuxedPacket::Attachment(p) => pictures.push(p.packet().data().as_ref().to_vec()),
+      other => panic!("a packet an MPEG audio file does not hold: {other:?}"),
+    }
+  }
+  let probe = Command::new("ffprobe")
+    .args([
+      "-v",
+      "error",
+      "-show_entries",
+      "format_tags=language",
+      "-of",
+      "default=nw=1:nk=1",
+      text(path),
+    ])
+    .output()
+    .expect("run ffprobe");
+  FfmpegRead {
+    codec,
+    frames,
+    chapters,
+    pictures,
+    language: String::from_utf8_lossy(&probe.stdout).trim().to_owned(),
+  }
+}
+
+/// The samples mpg123 decodes of `path`, gapless, as 16-bit PCM.
+fn mpg123_decodes(path: &Path) -> Vec<u8> {
+  let out = Command::new("mpg123")
+    .args(["-q", "-s", text(path)])
+    .output()
+    .expect("run mpg123");
+  assert!(out.status.success(), "mpg123 {}", text(path));
+  out.stdout
+}
+
+// ---------------------------------------------------------------------
+// The laws' judgments: the first difference, or none.
+// ---------------------------------------------------------------------
+
+/// FFmpeg reads the copy as the source: the codec, every frame's bytes,
+/// time, duration and trim, the chapters, and the pictures.
+fn ffmpeg_reads_as_source(source: &FfmpegRead, copy: &FfmpegRead) -> Result<(), String> {
+  if source.codec != copy.codec {
+    return Err(format!("{:?} read back as {:?}", source.codec, copy.codec));
+  }
+  if source.frames.len() != copy.frames.len() {
+    return Err(format!(
+      "{} frames read back, of {}",
+      copy.frames.len(),
+      source.frames.len()
+    ));
+  }
+  for (number, (a, b)) in source.frames.iter().zip(&copy.frames).enumerate() {
+    if a.bytes != b.bytes {
+      return Err(format!("frame {number}: its bytes"));
+    }
+    if a.pts != b.pts || a.duration != b.duration {
+      return Err(format!(
+        "frame {number}: read back at {:?} lasting {:?}, written at {:?} lasting {:?}",
+        b.pts, b.duration, a.pts, a.duration
+      ));
+    }
+    if a.trim != b.trim {
+      return Err(format!(
+        "frame {number}: read back trimmed {:?}, written trimmed {:?}",
+        b.trim, a.trim
+      ));
+    }
+  }
+  if source.chapters != copy.chapters {
+    return Err(format!(
+      "the chapters {:?} read back as {:?}",
+      source.chapters, copy.chapters
+    ));
+  }
+  if source.pictures != copy.pictures {
+    return Err(format!(
+      "{} pictures read back, of {}, or their bytes",
+      copy.pictures.len(),
+      source.pictures.len()
+    ));
+  }
+  Ok(())
+}
+
+/// mpg123 decodes the copy to the source's samples, every one.
+fn mpg123_decodes_as_source(source: &Path, copy: &Path) -> Result<(), String> {
+  let (a, b) = (mpg123_decodes(source), mpg123_decodes(copy));
+  if a.len() != b.len() {
+    return Err(format!(
+      "{} bytes of samples decoded, of {}",
+      b.len(),
+      a.len()
+    ));
+  }
+  if a != b {
+    return Err("the samples decoded".into());
+  }
+  Ok(())
+}
+
+fn mpeg_losses(report: &MuxReport) -> Vec<MpegLoss> {
+  report
+    .uncarried()
+    .iter()
+    .filter_map(|line| match line {
+      Uncarried::Mpeg { loss, .. } => Some(*loss),
+      _ => None,
+    })
+    .collect()
+}
+
+fn rewrites(report: &MuxReport) -> Vec<Rewrite> {
+  report
+    .uncarried()
+    .iter()
+    .filter_map(|line| match line {
+      Uncarried::Rewritten { rewrite, .. } => Some(*rewrite),
+      _ => None,
+    })
+    .collect()
+}
+
+/// A sink that cannot seek: a pipe.
+#[derive(Debug, Default)]
+struct Pipe(Vec<u8>);
+
+impl Write for Pipe {
+  fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    self.0.extend_from_slice(bytes);
+    Ok(bytes.len())
+  }
+  fn flush(&mut self) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+impl Seek for Pipe {
+  fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+    Err(io::Error::from(io::ErrorKind::NotSeekable))
+  }
+}
+
+// ---------------------------------------------------------------------
+// The laws.
+// ---------------------------------------------------------------------
+
+/// **M1 — MP3 into `mp3` reads back by FFmpeg and mpg123**: every frame,
+/// its time, its duration and its trim — the LAME tag's delay and padding
+/// made from the source's skip-samples side data — the chapters with
+/// their titles and spans, the cover, and the track's language as the
+/// file's `TLAN`; mpg123 decodes every sample the source decodes to.
+/// Nothing reported.
+///
+/// Controls: a frame's byte flipped — both readers catch it; a chapter's
+/// title wired as another — FFmpeg catches it; the first packet's skip
+/// wired away, its time moved before zero by none — the trim is lost to
+/// both readers, and the stream reported as trimmed by the decoder's
+/// delay alone.
+#[test]
+fn m1_mp3_reads_back_by_ffmpeg_and_mpg123() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = lame_mp3(&corpus);
+  let copy = at(&corpus, "m1.mp3");
+  let language = || Wiring {
+    table: Some(Box::new(|table: &mut Table| {
+      table[0].set_language(Some(Utf8Bytes::from_static("eng")));
+    })),
+    ..Wiring::default()
+  };
+  let report = remux(&source, "mp3", &copy, &language());
+  assert!(report.is_empty(), "{report:?}");
+  let before = ffmpeg_reads(&source);
+  assert!(before.frames[0].trim.is_some(), "the premise: a LAME delay");
+  assert_eq!(before.pictures.len(), 1, "the premise: a cover");
+  assert_eq!(before.chapters.len(), 2, "the premise: two chapters");
+  let after = ffmpeg_reads(&copy);
+  ffmpeg_reads_as_source(&before, &after).expect("FFmpeg reads the source");
+  assert_eq!(after.language, "eng");
+  mpg123_decodes_as_source(&source, &copy).expect("mpg123 decodes the source");
+
+  // Control: a frame's byte flipped.
+  let flipped = at(&corpus, "m1-flipped.mp3");
+  remux(
+    &source,
+    "mp3",
+    &flipped,
+    &Wiring {
+      bytes: Some(Box::new(|nth, bytes: &mut Vec<u8>| {
+        if nth == 7 {
+          let last = bytes.len() - 1;
+          bytes[last] ^= 0x5a;
+        }
+      })),
+      ..language()
+    },
+  );
+  let caught = ffmpeg_reads_as_source(&before, &ffmpeg_reads(&flipped)).expect_err("caught");
+  assert!(caught.contains("frame 7: its bytes"), "{caught}");
+  mpg123_decodes_as_source(&source, &flipped).expect_err("mpg123 too");
+
+  // Control: a chapter's title wired as another.
+  let retitled = at(&corpus, "m1-retitled.mp3");
+  remux(
+    &source,
+    "mp3",
+    &retitled,
+    &Wiring {
+      chapters: Some(Box::new(|chapters: &mut Vec<Chapter<Ffmpeg>>| {
+        chapters[1].set_title(Some(Utf8Bytes::from_static("Another")));
+      })),
+      ..language()
+    },
+  );
+  let caught = ffmpeg_reads_as_source(&before, &ffmpeg_reads(&retitled)).expect_err("caught");
+  assert!(caught.contains("Another"), "{caught}");
+}
+
+/// **M2 — a sink that cannot seek gets no Xing frame, and its losses are
+/// reported by name**: the frames read back by FFmpeg as written, each at
+/// its time; what the Xing frame would have held — the count, the table
+/// of contents, the CRC, and the delay and padding — reported, and the
+/// trim is indeed not read back.
+///
+/// Control: the same remux into a file, which seeks: none of those lines,
+/// and the trim read back.
+#[test]
+fn m2_a_sink_that_cannot_seek_reports_the_xing_frame() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = lame_mp3(&corpus);
+  let (pipe, report) =
+    remux_into(&source, "mp3", Pipe::default(), &Wiring::default()).expect("written");
+  let losses = mpeg_losses(&report);
+  for named in [
+    MpegLoss::FrameCount,
+    MpegLoss::SeekTable,
+    MpegLoss::AudioChecksum,
+  ] {
+    assert!(losses.contains(&named), "{named:?} in {report:?}");
+  }
+  assert!(
+    losses
+      .iter()
+      .any(|loss| matches!(loss, MpegLoss::Gapless { delay: 576, .. })),
+    "{report:?}"
+  );
+  let copy = at(&corpus, "m2.mp3");
+  std::fs::write(&copy, &pipe.0).expect("the copy");
+  let (before, after) = (ffmpeg_reads(&source), ffmpeg_reads(&copy));
+  assert_eq!(before.frames.len(), after.frames.len());
+  for (a, b) in before.frames.iter().zip(&after.frames) {
+    assert_eq!(
+      (&a.bytes, a.pts),
+      (&b.bytes, b.pts),
+      "every frame as written"
+    );
+  }
+  assert!(
+    after.frames[0].trim.is_none(),
+    "the delay is not read back, as reported"
+  );
+
+  // Control: a file seeks — no such line, and the trim read back.
+  let file = at(&corpus, "m2-file.mp3");
+  let report = remux(&source, "mp3", &file, &Wiring::default());
+  assert!(mpeg_losses(&report).is_empty(), "{report:?}");
+  assert_eq!(ffmpeg_reads(&file).frames[0].trim, before.frames[0].trim);
+}
+
+/// **M3 — MP2 into `mp2` reads back by FFmpeg and mpg123**: its frames
+/// alone, each at its time; the chapters and the language, which the
+/// raw stream does not hold, reported by name.
+///
+/// Control: a frame's byte flipped — both readers catch it.
+#[test]
+fn m3_mp2_reads_back_by_ffmpeg_and_mpg123() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("mp2") {
+    return;
+  }
+  let source = mp2(&corpus);
+  let copy = at(&corpus, "m3.mp2");
+  let report = remux(
+    &source,
+    "mp2",
+    &copy,
+    &Wiring {
+      table: Some(Box::new(|table: &mut Table| {
+        table[0].set_language(Some(Utf8Bytes::from_static("deu")));
+      })),
+      ..Wiring::default()
+    },
+  );
+  assert_eq!(
+    report.uncarried(),
+    &[Uncarried::Language {
+      track: TrackIndex::new(0),
+      tag: Utf8Bytes::from_static("deu"),
+    }],
+    "{report:?}"
+  );
+  let before = ffmpeg_reads(&source);
+  ffmpeg_reads_as_source(&before, &ffmpeg_reads(&copy)).expect("FFmpeg reads the source");
+  mpg123_decodes_as_source(&source, &copy).expect("mpg123 decodes the source");
+  assert_eq!(
+    std::fs::read(&source).expect("the source"),
+    std::fs::read(&copy).expect("the copy"),
+    "the raw stream, as FFmpeg's writer writes it"
+  );
+
+  // Control: a frame's byte flipped.
+  let flipped = at(&corpus, "m3-flipped.mp2");
+  remux(
+    &source,
+    "mp2",
+    &flipped,
+    &Wiring {
+      bytes: Some(Box::new(|nth, bytes: &mut Vec<u8>| {
+        // Mid-frame, in the subband samples: a layer II frame's last
+        // bytes may be ancillary data no decoder reads.
+        if nth == 3 {
+          let middle = bytes.len() / 2;
+          bytes[middle] ^= 0x5a;
+        }
+      })),
+      ..Wiring::default()
+    },
+  );
+  ffmpeg_reads_as_source(&before, &ffmpeg_reads(&flipped)).expect_err("FFmpeg catches it");
+  mpg123_decodes_as_source(&source, &flipped).expect_err("mpg123 too");
+}
+
+/// **M4 — what MPEG audio cannot hold is refused by name, before anything
+/// is written**: MP2 into `mp3`; a table of two audio tracks; a packet of
+/// two frames, handed back with nothing written, the next written as if
+/// it never came; a first packet that skips fewer samples than the
+/// decoder's own delay. And the stream's place: a packet whose time is
+/// not its frames' is written, and reported.
+///
+/// Control (of the last): the times as they are — nothing reported.
+#[test]
+fn m4_what_mpeg_audio_cannot_hold_is_refused_by_name() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !(tools("libmp3lame") && tools("mp2")) {
+    return;
+  }
+  let lame = lame_mp3(&corpus);
+  let sink = || Cursor::new(Vec::new());
+
+  // MP2 into `mp3`.
+  let refused =
+    remux_into(&mp2(&corpus), "mp3", sink(), &Wiring::default()).expect_err("refused at open");
+  assert!(refused.starts_with("CodecNotCarried"), "{refused}");
+
+  // Two audio tracks.
+  let first = |_| {
+    read_source(&lame)
+      .0
+      .into_iter()
+      .next()
+      .expect("the audio track")
+  };
+  let doubled: Table = (0..2).map(first).collect();
+  let result = FfmpegOwnedMuxer::open(
+    sink(),
+    ContainerName::new("mp3"),
+    doubled,
+    &[],
+    PacketLimits::default(),
+  );
+  assert!(
+    matches!(
+      result,
+      Err(MuxOpenError::Mpeg {
+        rule: MpegOpenRule::AudioTracks { found: 2 },
+        ..
+      })
+    ),
+    "{result:?}"
+  );
+
+  // A packet of two frames: refused by its length, handed back whole.
+  let (table, chapters, audio) = read_source(&lame);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    sink(),
+    ContainerName::new("mp3"),
+    table,
+    &chapters,
+    PacketLimits::default(),
+  )
+  .expect("open");
+  let second = audio[1].packet().data().as_ref().to_vec();
+  for (nth, packet) in audio.into_iter().enumerate() {
+    if nth != 0 {
+      muxer
+        .write_audio(packet)
+        .map_err(|error| error.map_packet(drop))
+        .expect("written");
+      continue;
+    }
+    let (track, p) = packet.into_parts();
+    let (pts, dts, duration, flags) = (p.pts(), p.dts(), p.duration(), p.flags());
+    let (data, extra) = p.into_parts();
+    let mut joined = data.as_ref().to_vec();
+    joined.extend_from_slice(&second);
+    let offered = FfmpegBytes::try_copy_from_slice(&joined).expect("a copy");
+    let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(offered, extra.clone())
+      .with_pts(pts)
+      .with_dts(dts)
+      .with_duration(duration)
+      .with_flags(flags);
+    match muxer.write_audio(AudioTrackPacket::new(track, p)) {
+      Err(MuxError::Backend {
+        refusal:
+          FfmpegMuxRefusal::Mpeg {
+            rule: MpegRule::Frame(MpegFrameRule::Length { expected, offered }),
+            ..
+          },
+        packet: back,
+      }) => {
+        assert_eq!(offered, joined.len());
+        assert_eq!(expected as usize, data.as_ref().len());
+        assert_eq!(
+          back.packet().data().as_ref(),
+          &joined[..],
+          "handed back whole"
+        );
+      }
+      other => panic!("{:?}", other.map_err(|error| error.map_packet(drop))),
+    }
+    // The packet as it is: written.
+    let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
+      .with_pts(pts)
+      .with_dts(dts)
+      .with_duration(duration)
+      .with_flags(flags);
+    muxer
+      .write_audio(AudioTrackPacket::new(track, p))
+      .map_err(|error| error.map_packet(drop))
+      .expect("written");
+  }
+  let (written, report) = muxer.finish_into_sink().expect("finished");
+  assert!(report.is_empty(), "{report:?}");
+  let copy = at(&corpus, "m4-joined.mp3");
+  std::fs::write(&copy, written.into_inner()).expect("the copy");
+  ffmpeg_reads_as_source(&ffmpeg_reads(&lame), &ffmpeg_reads(&copy))
+    .expect("the refused packet left nothing behind");
+
+  // An encoder's first packet that stands 100 samples before zero: a
+  // skip below the decoder's 529, which the LAME tag counts from.
+  let refused = remux_into(
+    &mp3_without_trim(&corpus, &lame),
+    "mp3",
+    sink(),
+    &Wiring {
+      times: Some(shifted(-100)),
+      ..Wiring::default()
+    },
+  )
+  .expect_err("refused");
+  assert!(
+    refused.contains("Gapless(Skip { samples: 100 })"),
+    "{refused}"
+  );
+
+  // A stream off its place: every packet a frame late.
+  let (_, report) = remux_into(
+    &lame,
+    "mp3",
+    sink(),
+    &Wiring {
+      times: Some(shifted(1152)),
+      ..Wiring::default()
+    },
+  )
+  .expect("written");
+  assert_eq!(rewrites(&report), [Rewrite::Timeline], "{report:?}");
+  // Control: the times as they are.
+  let (_, report) = remux_into(&lame, "mp3", sink(), &Wiring::default()).expect("written");
+  assert!(rewrites(&report).is_empty(), "{report:?}");
+}
+
+/// The frames of `lame` rewritten by FFmpeg's writer with no Xing frame:
+/// read back with no trim, each from zero.
+fn mp3_without_trim(corpus: &Corpus, lame: &Path) -> PathBuf {
+  let out = at(corpus, "source-untrimmed.mp3");
+  ffmpeg(&[
+    "-i",
+    text(lame),
+    "-map",
+    "0:a",
+    "-map_chapters",
+    "-1",
+    "-c",
+    "copy",
+    "-write_xing",
+    "0",
+    text(&out),
+  ]);
+  out
+}
+
+/// Every time `samples` of a 44.1 kHz stream later, in its own clock.
+fn shifted(samples: i64) -> TimeWiring {
+  Box::new(move |pts: Option<Timestamp>| {
+    pts.map(|pts| {
+      let base = pts.timebase();
+      let ticks = samples * i64::from(base.den().get()) / (i64::from(base.num()) * 44_100);
+      Timestamp::new(pts.pts() + ticks, base)
+    })
+  })
+}
+
+/// **M5 — a stream whose first packet skips nothing is reported as
+/// trimmed by the decoder's delay**: the LAME tag's delay of zero, which
+/// FFmpeg reads as the 529 samples of the decoder's own to drop.
+///
+/// Control: the source's own trim — nothing reported.
+#[test]
+fn m5_a_stream_of_no_trim_is_reported_trimmed() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let lame = lame_mp3(&corpus);
+  let untrimmed = mp3_without_trim(&corpus, &lame);
+  let copy = at(&corpus, "m5.mp3");
+  let report = remux(&untrimmed, "mp3", &copy, &Wiring::default());
+  assert_eq!(
+    rewrites(&report),
+    [Rewrite::DecoderDelayTrimmed],
+    "{report:?}"
+  );
+  assert_eq!(
+    ffmpeg_reads(&copy).frames[0].trim,
+    Some((529, 0)),
+    "FFmpeg drops the decoder's delay"
+  );
+  assert!(ffmpeg_reads(&untrimmed).frames[0].trim.is_none());
+  // Control: the source's own trim.
+  let report = remux(
+    &lame,
+    "mp3",
+    &at(&corpus, "m5-lame.mp3"),
+    &Wiring::default(),
+  );
+  assert!(rewrites(&report).is_empty(), "{report:?}");
+}
+
+/// **M6 — the one seek back is refused where the sink did not stand where
+/// the stream left it**: a file opened to append takes the Xing frame at
+/// its end, which the sink's place after the patch tells; a sink moved
+/// by another hand before `finish` gets neither the tail nor the patch.
+/// Each refused by name ([`FfmpegMuxRefusal::SinkMoved`]).
+///
+/// Control: the same sink unmoved, a file opened to write — finished, and
+/// read back.
+#[test]
+fn m6_a_sink_moved_is_refused_by_name() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let lame = lame_mp3(&corpus);
+
+  // A file opened to append.
+  let appended = at(&corpus, "m6-append.mp3");
+  let _ = std::fs::remove_file(&appended);
+  let file = File::options()
+    .append(true)
+    .create(true)
+    .open(&appended)
+    .expect("open to append");
+  let refused = remux_into(&lame, "mp3", file, &Wiring::default()).expect_err("refused");
+  assert!(refused.contains("SinkMoved"), "{refused}");
+
+  /// A file through a handle another hand shares.
+  #[derive(Debug, Clone)]
+  struct Shared(Arc<Mutex<Cursor<Vec<u8>>>>);
+  impl Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+      self.0.lock().expect("the lock").write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+  impl Seek for Shared {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+      self.0.lock().expect("the lock").seek(to)
+    }
+  }
+  for moved in [true, false] {
+    let shared = Shared(Arc::new(Mutex::new(Cursor::new(Vec::new()))));
+    let other = shared.clone();
+    let (table, chapters, audio) = read_source(&lame);
+    let (mut muxer, _) = FfmpegOwnedMuxer::open(
+      shared,
+      ContainerName::new("mp3"),
+      table,
+      &chapters,
+      PacketLimits::default(),
+    )
+    .expect("open");
+    for packet in audio {
+      muxer
+        .write_audio(packet)
+        .map_err(|error| error.map_packet(drop))
+        .expect("written");
+    }
+    if moved {
+      other
+        .0
+        .lock()
+        .expect("the lock")
+        .seek(SeekFrom::Start(3))
+        .expect("moved");
+      let fault = muxer.finish_into_sink().expect_err("refused");
+      assert!(
+        matches!(
+          fault.refusal(),
+          Some(FfmpegMuxRefusal::SinkMoved { found: 3, .. })
+        ),
+        "{fault:?}"
+      );
+    } else {
+      muxer.finish_into_sink().expect("finished");
+      let copy = at(&corpus, "m6-unmoved.mp3");
+      std::fs::write(&copy, other.0.lock().expect("the lock").get_ref()).expect("the copy");
+      ffmpeg_reads_as_source(&ffmpeg_reads(&lame), &ffmpeg_reads(&copy))
+        .expect("control: read back");
+    }
+  }
+}
+
+/// **M7 — a packet allocates nothing.** Every write of an MP3 stream into
+/// a sink with room allocates no byte, the Xing frame's reservation among
+/// them; a refusal neither.
+///
+/// Control: a sink that grows — its growth is counted.
+#[test]
+fn m7_a_packet_allocates_nothing() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let lame = lame_mp3(&corpus);
+  let spent = |sink: Cursor<Vec<u8>>| -> u64 {
+    let (table, chapters, audio) = read_source(&lame);
+    let (mut muxer, _) = FfmpegOwnedMuxer::open(
+      sink,
+      ContainerName::new("mp3"),
+      table,
+      &chapters,
+      PacketLimits::default(),
+    )
+    .expect("open");
+    let mut most = 0;
+    for packet in audio {
+      let before = allocated();
+      muxer
+        .write_audio(packet)
+        .map_err(|error| error.map_packet(drop))
+        .expect("written");
+      most = most.max(allocated() - before);
+    }
+    muxer.finish().expect("finished");
+    most
+  };
+  assert_eq!(
+    spent(Cursor::new(Vec::with_capacity(1 << 20))),
+    0,
+    "a write allocated"
+  );
+  assert!(
+    spent(Cursor::new(Vec::new())) > 0,
+    "control: the sink's growth is counted"
+  );
+
+  // A refusal: a byte short of its frame.
+  let (table, _, audio) = read_source(&lame);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    Cursor::new(Vec::with_capacity(1 << 20)),
+    ContainerName::new("mp3"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("open");
+  let packet = audio.into_iter().next().expect("a packet");
+  let (track, p) = packet.into_parts();
+  let (pts, dts, duration) = (p.pts(), p.dts(), p.duration());
+  let (data, extra) = p.into_parts();
+  let short =
+    FfmpegBytes::try_copy_from_slice(&data.as_ref()[..data.as_ref().len() - 1]).expect("a copy");
+  let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(short, extra)
+    .with_pts(pts)
+    .with_dts(dts)
+    .with_duration(duration);
+  let before = allocated();
+  let result = muxer.write_audio(AudioTrackPacket::new(track, p));
+  let spent = allocated() - before;
+  assert!(
+    matches!(
+      result,
+      Err(MuxError::Backend {
+        refusal: FfmpegMuxRefusal::Mpeg {
+          rule: MpegRule::Frame(MpegFrameRule::Length { .. }),
+          ..
+        },
+        ..
+      })
+    ),
+    "{:?}",
+    result.map_err(|error| error.map_packet(drop))
+  );
+  assert_eq!(spent, 0, "a refusal allocated");
+}

@@ -63,12 +63,12 @@ use oggoat::{
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Counted, Face, GoatSink, count,
+  Counted, Face, GoatSink, count, cover_mime,
   ogg_rules::{OggLoss, OggOpenRule, OggRule},
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal, Rewrite,
-  SideDataFate, Uncarried, is_cover_codec, media_type_agrees, stream_extradata,
+  SideDataFate, Uncarried, media_type_agrees, stream_extradata,
 };
 
 /// Theora, which `CodecId` names no constant for.
@@ -808,21 +808,6 @@ fn oom_open(bytes: usize) -> MuxOpenError {
     track: None,
     rule: OggOpenRule::OutOfMemory { bytes },
   }
-}
-
-/// The MIME type of a still image a FLAC picture block names, of the
-/// codecs MP4 keeps as cover art; `None` of another codec.
-fn cover_mime(codec: CodecId) -> Option<&'static str> {
-  if !is_cover_codec(codec) {
-    return None;
-  }
-  Some(if codec == CodecId::MJPEG {
-    "image/jpeg"
-  } else if codec == CodecId::PNG {
-    "image/png"
-  } else {
-    "image/bmp"
-  })
 }
 
 /// The `METADATA_BLOCK_PICTURE` value of a front cover of `bytes`: a FLAC

@@ -3,7 +3,7 @@
 //!
 //! libavformat's Ogg writer can corrupt memory where an allocation fails
 //! (the census's A14), and so can its MP3 writer (A17), so those
-//! containers are not written by libavformat: [`CarrierMuxer`] routes
+//! containers are not written by libavformat: [`CarrierMuxer`](super::CarrierMuxer) routes
 //! them, by the muxer libavformat resolves their name to
 //! ([`resolve`](mediaio_ffmpeg::output::resolve)), to the
 //! family's own writers. FFmpeg still encodes — and a remux still demuxes
@@ -25,7 +25,9 @@
 //! writer's buffers (oggoat's page buffer a track and its header
 //! packets) and this layer's tables, the report's room for what a packet
 //! and the end may add among them — and a failure is refused by name
-//! ([`OggOpenRule::OutOfMemory`]). A packet allocates nothing: what it
+//! ([`OggOpenRule::OutOfMemory`], [`MpegOpenRule::OutOfMemory`]); mpegoat
+//! itself allocates nothing, its writer — the Xing frame it reserves
+//! among it — a fixed buffer. A packet allocates nothing: what it
 //! adds to the report goes in the room the open reserved, asked for
 //! again, fallibly, before the write where a packet's lines would pass it
 //! — a failure refuses the packet by name
@@ -39,7 +41,14 @@
 //! ([`OutputError::SinkPanic`]), and a sink that failed — a panic, a
 //! write — is never written again: every later write, and `finish`, is
 //! refused ([`FfmpegMuxRefusal::OutputFailed`]) and the file ends where
-//! the failure left it.
+//! the failure left it. The one seek back a stream may owe — MPEG audio's
+//! Xing frame, filled in at `finish` — is the sink's too
+//! ([`GoatSink::patch`]): the sink is asked where it stands at open, and
+//! one that answers it cannot seek, a pipe, is owed none, its stream
+//! written without the frame and what the frame would hold reported; at
+//! `finish` a sink that does not stand where the stream left it — moved
+//! by another hand, or a file opened to append, which takes the patch at
+//! its end — is refused by name ([`FfmpegMuxRefusal::SinkMoved`]).
 //!
 //! # Every refusal and every loss, by name
 //!
@@ -73,7 +82,7 @@
 
 use core::fmt;
 use std::{
-  io::Write,
+  io::{self, Seek, Write},
   panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -88,11 +97,19 @@ use mediaencode::{
 use mediaio_ffmpeg::output::OutputError;
 use smol_bytes::Utf8Bytes;
 
-use super::{FfmpegMuxRefusal, MuxFault, MuxStage, Refusal};
+use mediaio_ffmpeg::CodecId;
 
+use super::{FfmpegMuxRefusal, MuxFault, MuxStage, Refusal, is_cover_codec};
+
+pub(super) mod mpeg;
+mod mpeg_rules;
 pub(super) mod ogg;
 mod ogg_rules;
 
+pub use mpeg_rules::{
+  Id3v1Field, Id3v2Place, Id3v2Rule, LameRule, MpegChannelMode, MpegFrameRule, MpegHeaderRule,
+  MpegLayer, MpegLoss, MpegOpenRule, MpegReader, MpegRule,
+};
 pub use ogg_rules::{
   OggCommentRule, OggEndRule, OggHeaderRule, OggLoss, OggOpenRule, OggPacketRule, OggPageRule,
   OggRule,
@@ -134,8 +151,6 @@ pub struct Unnamed {
 
 /// The writer's value, of its own type: kept whole, out of this crate's
 /// API.
-// Each named for its writer: the MPEG audio writer's join them.
-#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Said {
   OggHeader(oggoat::mapping::HeaderRefusal),
@@ -146,6 +161,13 @@ pub(crate) enum Said {
   OggPage(oggoat::page::PageRefusal),
   OggCall(oggoat::mux::MuxRefusal),
   OggLoss(oggoat::mux::Uncarried),
+  MpegHeader(mpegoat::HeaderRefusal),
+  MpegFrame(mpegoat::FrameRefusal),
+  MpegLame(mpegoat::LameRefusal),
+  MpegId3v2(mpegoat::Id3v2Refusal),
+  MpegOpen(mpegoat::OpenError),
+  MpegLoss(mpegoat::Uncarried),
+  MpegReader(mpegoat::Reader),
 }
 
 impl Unnamed {
@@ -165,6 +187,13 @@ impl Unnamed {
       | Said::OggPage(_)
       | Said::OggCall(_)
       | Said::OggLoss(_) => GoatWriter::Oggoat,
+      Said::MpegHeader(_)
+      | Said::MpegFrame(_)
+      | Said::MpegLame(_)
+      | Said::MpegId3v2(_)
+      | Said::MpegOpen(_)
+      | Said::MpegLoss(_)
+      | Said::MpegReader(_) => GoatWriter::Mpegoat,
     }
   }
 
@@ -180,6 +209,13 @@ impl Unnamed {
       Said::OggPage(_) => "oggoat::page::PageRefusal",
       Said::OggCall(_) => "oggoat::mux::MuxRefusal",
       Said::OggLoss(_) => "oggoat::mux::Uncarried",
+      Said::MpegHeader(_) => "mpegoat::header::HeaderRefusal",
+      Said::MpegFrame(_) => "mpegoat::writer::FrameRefusal",
+      Said::MpegLame(_) => "mpegoat::xing::LameRefusal",
+      Said::MpegId3v2(_) => "mpegoat::id3v2::Id3v2Refusal",
+      Said::MpegOpen(_) => "mpegoat::writer::OpenError",
+      Said::MpegLoss(_) => "mpegoat::report::Uncarried",
+      Said::MpegReader(_) => "mpegoat::report::Reader",
     }
   }
 }
@@ -196,7 +232,7 @@ impl fmt::Debug for Unnamed {
 
 impl fmt::Display for Unnamed {
   /// The writer, its type, and the value's own text: its `Display`, or of
-  /// a type of none — a report's entry — its `Debug`.
+  /// a type of none — oggoat's report entry — its `Debug`.
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "{} {}: ", self.writer(), self.kind())?;
     match &self.said {
@@ -208,6 +244,13 @@ impl fmt::Display for Unnamed {
       Said::OggPage(said) => write!(f, "{said}"),
       Said::OggCall(said) => write!(f, "{said}"),
       Said::OggLoss(said) => write!(f, "{said:?}"),
+      Said::MpegHeader(said) => write!(f, "{said}"),
+      Said::MpegFrame(said) => write!(f, "{said}"),
+      Said::MpegLame(said) => write!(f, "{said}"),
+      Said::MpegId3v2(said) => write!(f, "{said}"),
+      Said::MpegOpen(said) => write!(f, "{said}"),
+      Said::MpegLoss(said) => write!(f, "{said}"),
+      Said::MpegReader(said) => write!(f, "{said}"),
     }
   }
 }
@@ -317,8 +360,7 @@ pub(super) fn count(
 }
 
 /// The caller's sink, written by a road of the family's own writers: each
-/// run whole, under a guard, from where the sink stood at open
-/// ([`Self::open`]).
+/// run whole, under a guard, from where the sink stood at open.
 ///
 /// A failure of any kind is kept and ends the output: every later call
 /// answers it without reaching the sink. A panic in the sink is caught —
@@ -328,7 +370,6 @@ pub(super) struct GoatSink<W> {
   sink: W,
   /// Where the sink stood at open, where it seeks: a stream's offsets
   /// count from there. `None` of a sink written only forwards.
-  #[allow(dead_code)]
   start: Option<u64>,
   /// The bytes written since open.
   written: u64,
@@ -345,6 +386,11 @@ impl<W> GoatSink<W> {
   /// The bytes written since open.
   pub(super) const fn written(&self) -> u64 {
     self.written
+  }
+
+  /// Whether the sink seeks: [`Self::seeking`] found where it stands.
+  pub(super) const fn seeks(&self) -> bool {
+    self.start.is_some()
   }
 }
 
@@ -397,6 +443,116 @@ impl<W: Write> GoatSink<W> {
     self.failed = true;
     MuxFault::new(stage, error)
   }
+}
+
+impl<W: Write + Seek> GoatSink<W> {
+  /// The sink, asked where it stands, under the guard: one that answers
+  /// is written from there and may be sent back
+  /// ([`Self::patch`]); one that answers it cannot seek
+  /// ([`io::ErrorKind::NotSeekable`], [`io::ErrorKind::Unsupported`]) — a
+  /// pipe — is written forwards alone. Any other failure, or a panic, is
+  /// the sink's fault, named.
+  pub(super) fn seeking(mut sink: W) -> Result<Self, MuxFault> {
+    let stage = MuxStage::Open;
+    match guarded(&mut sink, Seek::stream_position) {
+      Ok(Ok(start)) => Ok(Self {
+        sink,
+        start: Some(start),
+        written: 0,
+        failed: false,
+      }),
+      Ok(Err(error))
+        if matches!(
+          error.kind(),
+          io::ErrorKind::NotSeekable | io::ErrorKind::Unsupported
+        ) =>
+      {
+        Ok(Self::streaming(sink))
+      }
+      Ok(Err(error)) => Err(MuxFault::new(stage, OutputError::SinkSeek(error))),
+      Err(panic) => Err(MuxFault::new(stage, panic)),
+    }
+  }
+
+  /// Writes `tail` at the stream's end, then `bytes` over what was written
+  /// at `offset` from where the sink stood at open, and sends the sink
+  /// back to the end — the one seek back a stream may owe (mpegoat's
+  /// Xing frame).
+  ///
+  /// The sink is asked where it stands first: a sink moved or written by
+  /// another hand since open does not stand where the stream ends, and
+  /// gets neither the tail nor the patch. It is asked again after the
+  /// patch: a sink that took the seek and wrote elsewhere all the same — a
+  /// file opened to append — did not take the patch at its place. Either
+  /// is refused by name ([`FfmpegMuxRefusal::SinkMoved`]), and the sink is
+  /// not written again.
+  pub(super) fn patch(
+    &mut self,
+    tail: &[u8],
+    offset: u64,
+    bytes: &[u8],
+    stage: MuxStage,
+  ) -> Result<(), MuxFault> {
+    self.usable(stage)?;
+    let Some(start) = self.start else {
+      // Never: a stream over a sink that does not seek owes no patch.
+      return self.write(tail, stage);
+    };
+    let end = start.saturating_add(self.written);
+    self.stands_at(end, stage)?;
+    self.write(tail, stage)?;
+    let at = start.saturating_add(offset);
+    self.seek_to(at, stage)?;
+    match guarded(&mut self.sink, |sink| sink.write_all(bytes)) {
+      Ok(Ok(())) => {}
+      Ok(Err(error)) => return Err(self.fail(stage, OutputError::Sink(error))),
+      Err(panic) => return Err(self.fail(stage, panic)),
+    }
+    self.stands_at(at.saturating_add(bytes.len() as u64), stage)?;
+    self.seek_to(end.saturating_add(tail.len() as u64), stage)
+  }
+
+  /// Whether the sink stands at `expected`; else refused, by name.
+  fn stands_at(&mut self, expected: u64, stage: MuxStage) -> Result<(), MuxFault> {
+    let found = match guarded(&mut self.sink, Seek::stream_position) {
+      Ok(Ok(found)) => found,
+      Ok(Err(error)) => return Err(self.fail(stage, OutputError::SinkSeek(error))),
+      Err(panic) => return Err(self.fail(stage, panic)),
+    };
+    if found != expected {
+      self.failed = true;
+      return Err(MuxFault::refused(
+        stage,
+        FfmpegMuxRefusal::SinkMoved { expected, found },
+      ));
+    }
+    Ok(())
+  }
+
+  /// Sends the sink to `at`, from where it stood at open's zero.
+  fn seek_to(&mut self, at: u64, stage: MuxStage) -> Result<(), MuxFault> {
+    match guarded(&mut self.sink, |sink| sink.seek(io::SeekFrom::Start(at))) {
+      Ok(Ok(_)) => Ok(()),
+      Ok(Err(error)) => Err(self.fail(stage, OutputError::SinkSeek(error))),
+      Err(panic) => Err(self.fail(stage, panic)),
+    }
+  }
+}
+
+/// The MIME type of a still image a FLAC picture block or an ID3v2
+/// `APIC` frame names, of the codecs MP4 keeps as cover art; `None` of
+/// another codec.
+pub(super) fn cover_mime(codec: CodecId) -> Option<&'static str> {
+  if !is_cover_codec(codec) {
+    return None;
+  }
+  Some(if codec == CodecId::MJPEG {
+    "image/jpeg"
+  } else if codec == CodecId::PNG {
+    "image/png"
+  } else {
+    "image/bmp"
+  })
 }
 
 /// `call` over the sink, a panic caught and named as libavformat's sink's
