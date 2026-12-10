@@ -10,8 +10,8 @@ name: CI / ffmpeg
 # so every job restores (or, on a cache miss, builds) FFmpeg 9.0.1 through
 # `.github/actions/ffmpeg`, in one of two variants — `full` (GPL, with the
 # codec libraries and the `ffmpeg` program the integration tests' fixtures
-# are made with) and `lgpl` (no GPL code). macOS only: the hardware lanes
-# need VideoToolbox.
+# are made with) and `lgpl` (no GPL code). macOS, as the hardware lanes
+# need VideoToolbox — but for the goat laws' x86_64 job, on Linux.
 on:
   push:
     branches: [main]
@@ -179,6 +179,45 @@ jobs:
       run: cargo test -p mediaencode-ffmpeg --lib --features gpl
     - name: The umbrella with ffmpeg
       run: cargo test -p mediaio --features ffmpeg
+
+  # The goat laws on x86_64 (findit-studio/mediaio#97, #98). Every other
+  # job runs on arm64 macOS, where oggoat's CRC takes its PMULL road;
+  # here it takes PCLMULQDQ, which oggoat asks the processor for at run
+  # time (its `std`, the write adapter's default) and every x86_64 runner
+  # has — the job checks it does. Each page the laws read back, by
+  # FFmpeg's demuxer and the `ogg` crate, is checked against its CRC.
+  goat-x86_64:
+    name: goat laws (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-full-goat-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-ffmpeg-full-goat-
+    - uses: ./.github/actions/ffmpeg
+      with:
+        variant: full
+    - name: Install Rust
+      run: rustup update stable && rustup default stable
+    # libmpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs).
+    - name: Install libmpg123
+      run: sudo apt-get install -y -q libmpg123-dev
+    - name: The processor has PCLMULQDQ and SSSE3
+      run: |
+        uname -m
+        grep -qw pclmulqdq /proc/cpuinfo
+        grep -qw ssse3 /proc/cpuinfo
+    - name: The goat road's unit tests and laws
+      run: |
+        cargo test -p mediaencode-ffmpeg --features test-support --lib goat
+        cargo test -p mediaencode-ffmpeg --features test-support --test goat_ogg --test goat_mpeg
 
   goat-exhaustive:
     # The family writers' `#[non_exhaustive]` types, matched with an arm a

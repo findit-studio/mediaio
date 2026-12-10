@@ -1,7 +1,8 @@
 name: Pinned FFmpeg
 description: >-
   Restores one variant of the pinned FFmpeg build from the cache, or builds
-  it with ci/ffmpeg.sh, and points pkg-config and PATH at it.
+  it with ci/ffmpeg.sh, and points pkg-config and PATH at it — on macOS,
+  its codec libraries Homebrew's, and on Linux, Ubuntu's.
 
 inputs:
   variant:
@@ -20,19 +21,36 @@ runs:
         VARIANT: ${{ inputs.variant }}
       run: |
         set -euo pipefail
-        libs=""
-        if [ "$VARIANT" = full ]; then
-          libs="x264 x265 lame libvpx"
-        fi
-        # shellcheck disable=SC2086 # the word list is the point
-        brew install pkgconf $libs
-        if [ -n "$libs" ]; then
-          # The cached build links these libraries by path, so a new
-          # version of any of them is a new build.
-          # shellcheck disable=SC2086
-          hash="$(brew list --versions $libs | sort | shasum -a 256 | cut -c1-16)"
+        if [ "$RUNNER_OS" = Linux ]; then
+          # Ubuntu's packages: nasm for FFmpeg's x86 assembly.
+          libs=""
+          if [ "$VARIANT" = full ]; then
+            libs="libx264-dev libx265-dev libmp3lame-dev libvpx-dev"
+          fi
+          sudo apt-get update -q
+          # shellcheck disable=SC2086 # the word list is the point
+          sudo apt-get install -y -q pkg-config nasm $libs
+          if [ -n "$libs" ]; then
+            # shellcheck disable=SC2086
+            hash="$(dpkg-query -W -f '${Package} ${Version}\n' $libs | sort | shasum -a 256 | cut -c1-16)"
+          else
+            hash="none"
+          fi
         else
-          hash="none"
+          libs=""
+          if [ "$VARIANT" = full ]; then
+            libs="x264 x265 lame libvpx"
+          fi
+          # shellcheck disable=SC2086 # the word list is the point
+          brew install pkgconf $libs
+          if [ -n "$libs" ]; then
+            # The cached build links these libraries by path, so a new
+            # version of any of them is a new build.
+            # shellcheck disable=SC2086
+            hash="$(brew list --versions $libs | sort | shasum -a 256 | cut -c1-16)"
+          else
+            hash="none"
+          fi
         fi
         echo "hash=$hash" >> "$GITHUB_OUTPUT"
         echo "prefix=$HOME/ffmpeg/$VARIANT" >> "$GITHUB_OUTPUT"
@@ -71,4 +89,9 @@ runs:
         set -euo pipefail
         echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
         echo "$PREFIX/bin" >> "$GITHUB_PATH"
+        # Linux's loader finds the shared libraries by its path; macOS's
+        # by the install names the build records.
+        if [ "$RUNNER_OS" = Linux ]; then
+          echo "LD_LIBRARY_PATH=$PREFIX/lib" >> "$GITHUB_ENV"
+        fi
         PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion libavcodec
