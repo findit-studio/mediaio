@@ -13,6 +13,7 @@
 //! | the audio track — one, and only one ([`MpegOpenRule::AudioTracks`]) | its frames, one a packet, after the ID3v2 tag and the Xing frame | its frames, one a packet, and nothing else (`rawenc.c`) |
 //! | its language | the ID3v2 tag's `TLAN`, which FFmpeg reads back as the file's `language`; an empty one reported ([`Uncarried::Language`]) | reported ([`Uncarried::Language`]) |
 //! | its disposition | reported ([`Uncarried::Disposition`]) | reported |
+//! | its coded side data — replay gain among it, which FFmpeg reads from a LAME tag or the ID3v2 tag's `REPLAYGAIN_*` | not written, reported ([`Uncarried::CodedSideData`], once a kind) | reported |
 //! | the first attachment of a still image — JPEG, PNG, BMP | an `APIC` frame, front cover, which FFmpeg reads back as an attached picture after the audio; its filename and its disposition beyond the attached picture's reported | reported ([`Uncarried::Attachment`]) |
 //! | any other attachment | reported ([`Uncarried::Attachment`]) | reported |
 //! | a video, subtitle or data track, or audio of another codec | refused ([`MuxOpenError::CodecNotCarried`]) | refused |
@@ -105,7 +106,7 @@ use mpegoat::{
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Face, GoatSink, Offered, agrees, count, cover_mime, first_start,
+  Face, GoatSink, Offered, agrees, coded_side_data_lost, count, cover_mime, first_start,
   mpeg_rules::{LameRule, MpegFrameRule, MpegLoss, MpegOpenRule, MpegRule, Places},
   on_clock, report_copy,
 };
@@ -326,6 +327,9 @@ impl<W: Write + Seek> MpegMuxer<W> {
           if !flags.is_empty() {
             push(&mut lines, Uncarried::Disposition { track, flags })?;
           }
+          coded_side_data_lost(track, description.side_data(), |line| {
+            push(&mut lines, line)
+          })?;
         }
       }
     }

@@ -158,7 +158,9 @@ use smol_bytes::Utf8Bytes;
 
 use mediaio_ffmpeg::CodecId;
 
-use super::{FfmpegMuxRefusal, MuxFault, MuxStage, Refusal, is_cover_codec};
+use super::{
+  CodedSideDataReadBack, FfmpegMuxRefusal, MuxFault, MuxStage, Refusal, Uncarried, is_cover_codec,
+};
 
 pub(super) mod mpeg;
 mod mpeg_rules;
@@ -448,6 +450,32 @@ pub(super) fn ticks_of(
       timestamp: at,
     })),
   }
+}
+
+/// Each kind of coded side data `ticket` declares of `track` — replay
+/// gain, a display's colour volume, whatever the track's parameters
+/// carry — as a line of the open's report, once a kind: neither road
+/// writes any, and FFmpeg's readers read none back
+/// ([`Uncarried::CodedSideData`], [`CodedSideDataReadBack::Lost`]).
+pub(super) fn coded_side_data_lost(
+  track: TrackIndex,
+  ticket: &mediaio_ffmpeg::CodecTicket,
+  mut push: impl FnMut(Uncarried) -> Result<(), super::MuxOpenError>,
+) -> Result<(), super::MuxOpenError> {
+  let entries = ticket.coded_side_data();
+  for (nth, entry) in entries.iter().enumerate() {
+    let kind = entry.kind();
+    if entries[..nth].iter().any(|earlier| earlier.kind() == kind) {
+      continue;
+    }
+    push(Uncarried::CodedSideData {
+      track,
+      kind,
+      name: mediaio_ffmpeg::extras::packet_side_data_name(kind),
+      read_back: CodedSideDataReadBack::Lost,
+    })?;
+  }
+  Ok(())
 }
 
 /// A copy of `report`, its room asked for fallibly: the report the open

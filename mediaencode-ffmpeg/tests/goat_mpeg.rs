@@ -30,8 +30,8 @@ use mediaencode::{
   mediaspine::{demuxer::Chapter, track::TrackDescription},
 };
 use mediaencode_ffmpeg::{
-  ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MpegFrameRule, MpegLoss, MpegOpenRule,
-  MpegRule, MuxOpenError, MuxReport, OutputError, Rewrite, Uncarried,
+  CodedSideDataReadBack, ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MpegFrameRule,
+  MpegLoss, MpegOpenRule, MpegRule, MuxOpenError, MuxReport, OutputError, Rewrite, Uncarried,
 };
 use mediaio_ffmpeg::{CodecTicket, FfmpegBytes, PacketLimits};
 use smol_bytes::Utf8Bytes;
@@ -1993,4 +1993,91 @@ fn m12_a_stream_ffmpeg_numbers_otherwise_is_reported() {
   let (reported, kinds) = written("m12-control.mp3", false);
   assert_eq!(kinds, [TrackKind::Audio, TrackKind::Attachment]);
   assert_eq!(reported, []);
+}
+
+/// The kinds of coded side data FFmpeg's demuxer hands the application of
+/// each of `path`'s streams.
+fn coded_kinds(path: &Path) -> Vec<Vec<i32>> {
+  let demuxer = FfmpegOwnedDemuxer::open(path).expect("FFmpeg's demuxer opens it");
+  demuxer
+    .tracks()
+    .iter()
+    .map(|row| {
+      row
+        .extra()
+        .ticket()
+        .coded_side_data()
+        .iter()
+        .map(|entry| entry.kind())
+        .collect()
+    })
+    .collect()
+}
+
+/// **M13 — a track's replay gain is not written, and reported by name.**
+/// LAME's MP3 whose tags state a track gain and peak, which FFmpeg's
+/// reader hands over as the track's coded side data (`AV_PKT_DATA_REPLAYGAIN`):
+/// into `mp3`, the copy holds none — FFmpeg reads none back — and the
+/// report says so once ([`Uncarried::CodedSideData`],
+/// [`CodedSideDataReadBack::Lost`]).
+///
+/// Control: the same stream of no gain — nothing of the kind declared,
+/// nothing reported.
+#[test]
+fn m13_replay_gain_is_reported_not_written() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let gain = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_REPLAYGAIN as i32;
+  let lines = |report: &MuxReport| -> Vec<(usize, i32, CodedSideDataReadBack)> {
+    report
+      .uncarried()
+      .iter()
+      .filter_map(|line| match line {
+        Uncarried::CodedSideData {
+          track,
+          kind,
+          read_back,
+          ..
+        } => Some((track.get(), *kind, *read_back)),
+        _ => None,
+      })
+      .collect()
+  };
+  for gained in [true, false] {
+    let source = at(&corpus, &format!("m13-{gained}-source.mp3"));
+    let mut args = vec![
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=330:sample_rate=44100:duration=0.6",
+      "-c:a",
+      "libmp3lame",
+    ];
+    if gained {
+      args.extend([
+        "-metadata",
+        "REPLAYGAIN_TRACK_GAIN=-6.00 dB",
+        "-metadata",
+        "REPLAYGAIN_TRACK_PEAK=0.5",
+      ]);
+    }
+    args.push(text(&source));
+    ffmpeg(&args);
+    assert_eq!(
+      coded_kinds(&source)[0].contains(&gain),
+      gained,
+      "the premise: the source's gain"
+    );
+    let copy = at(&corpus, &format!("m13-{gained}.mp3"));
+    let report = remux(&source, "mp3", &copy, &Wiring::default());
+    assert!(!coded_kinds(&copy)[0].contains(&gain), "no gain written");
+    let expected = if gained {
+      vec![(0, gain, CodedSideDataReadBack::Lost)]
+    } else {
+      vec![]
+    };
+    assert_eq!(lines(&report), expected, "{gained}: {report:?}");
+  }
 }

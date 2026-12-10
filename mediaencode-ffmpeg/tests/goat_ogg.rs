@@ -28,8 +28,8 @@ use mediaencode::{
   mediaspine::{demuxer::Chapter, track::TrackDescription},
 };
 use mediaencode_ffmpeg::{
-  ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MuxOpenError, MuxReport, OggLoss,
-  OggPacketRule, OggRule, OutputError, Uncarried,
+  CodedSideDataReadBack, ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MuxOpenError,
+  MuxReport, OggLoss, OggPacketRule, OggRule, OutputError, Uncarried,
 };
 use mediaio_ffmpeg::{CodecTicket, FfmpegBytes, PacketLimits};
 use smol_bytes::Utf8Bytes;
@@ -2290,4 +2290,77 @@ fn o14_a_chapters_end_is_the_next_by_start() {
     ],
   );
   assert_eq!(reported, [0, 1, 2], "{read:?}");
+}
+
+/// **O15 — a track's replay gain is not written, and reported by name.**
+/// Vorbis whose comment states a track gain and peak, which FFmpeg's
+/// reader hands over as the track's coded side data
+/// (`AV_PKT_DATA_REPLAYGAIN`, `oggparsevorbis.c`): into `oga`, the copy
+/// holds none — FFmpeg reads none back — and the report says so once
+/// ([`Uncarried::CodedSideData`], [`CodedSideDataReadBack::Lost`]).
+///
+/// Control: the same stream of no gain — nothing declared, nothing
+/// reported.
+#[test]
+fn o15_replay_gain_is_reported_not_written() {
+  let Some(corpus) = Corpus::new() else { return };
+  let gain = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_REPLAYGAIN as i32;
+  let coded = |path: &Path| -> Vec<i32> {
+    let demuxer = FfmpegOwnedDemuxer::open(path).expect("FFmpeg's demuxer opens it");
+    demuxer.tracks()[0]
+      .extra()
+      .ticket()
+      .coded_side_data()
+      .iter()
+      .map(|entry| entry.kind())
+      .collect()
+  };
+  for gained in [true, false] {
+    let source = at(&corpus, &format!("o15-{gained}-source.ogg"));
+    let mut args = vec![
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=330:sample_rate=44100:duration=1.21",
+      "-c:a",
+      "vorbis",
+      "-strict",
+      "-2",
+      "-ac",
+      "2",
+    ];
+    if gained {
+      args.extend([
+        "-metadata",
+        "REPLAYGAIN_TRACK_GAIN=-6.00 dB",
+        "-metadata",
+        "REPLAYGAIN_TRACK_PEAK=0.5",
+      ]);
+    }
+    args.push(text(&source));
+    ffmpeg(&args);
+    assert_eq!(coded(&source).contains(&gain), gained, "the premise");
+    let copy = at(&corpus, &format!("o15-{gained}.oga"));
+    let report = remux(&source, "oga", &copy, &Wiring::default());
+    assert!(!coded(&copy).contains(&gain), "no gain written");
+    let lines: Vec<(usize, i32, CodedSideDataReadBack)> = report
+      .uncarried()
+      .iter()
+      .filter_map(|line| match line {
+        Uncarried::CodedSideData {
+          track,
+          kind,
+          read_back,
+          ..
+        } => Some((track.get(), *kind, *read_back)),
+        _ => None,
+      })
+      .collect();
+    let expected = if gained {
+      vec![(0, gain, CodedSideDataReadBack::Lost)]
+    } else {
+      vec![]
+    };
+    assert_eq!(lines, expected, "{gained}: {report:?}");
+  }
 }

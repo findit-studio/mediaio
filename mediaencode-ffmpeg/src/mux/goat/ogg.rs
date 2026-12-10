@@ -5,7 +5,7 @@
 //!
 //! | track | written as | what is reported |
 //! |---|---|---|
-//! | audio or video of a codec the flavour takes (`opus`: Opus; `oga`: Opus, Vorbis, FLAC; `ogg`, `ogv`: those and Theora, VP8) | a logical stream, its headers made by oggoat's mapping from the track's extradata — VP8's from its dimensions, its frame rate and its aspect ratio — and its comment of the track's language (`LANGUAGE`) | the disposition ([`Uncarried::Disposition`]); a stream a reader numbers otherwise than the table ([`Uncarried::StreamOrder`]: a Theora stream's first page goes first, and a track not written moves the later ones); oggoat's report ([`OggLoss`]) |
+//! | audio or video of a codec the flavour takes (`opus`: Opus; `oga`: Opus, Vorbis, FLAC; `ogg`, `ogv`: those and Theora, VP8) | a logical stream, its headers made by oggoat's mapping from the track's extradata — VP8's from its dimensions, its frame rate and its aspect ratio — and its comment of the track's language (`LANGUAGE`) | the disposition ([`Uncarried::Disposition`]); its coded side data — replay gain among it — which no stream holds ([`Uncarried::CodedSideData`], once a kind); a stream a reader numbers otherwise than the table ([`Uncarried::StreamOrder`]: a Theora stream's first page goes first, and a track not written moves the later ones); oggoat's report ([`OggLoss`]) |
 //! | another codec, a subtitle or a data track | refused ([`MuxOpenError::CodecNotCarried`]) | — |
 //! | an attachment of a still image — JPEG, PNG, BMP — the first one | a FLAC picture block, front cover, in the `METADATA_BLOCK_PICTURE` field of the comment of the stream a reader reads first, which FFmpeg's reader reads back as an attached picture after the timed streams | its filename ([`Uncarried::Filename`]); its disposition beyond the attached picture's |
 //! | any other attachment | not written | [`Uncarried::Attachment`] |
@@ -76,7 +76,7 @@ use oggoat::{
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Face, GoatSink, Offered, count, cover_mime, first_start,
+  Face, GoatSink, Offered, coded_side_data_lost, count, cover_mime, first_start,
   ogg_rules::{OggLoss, OggOpenRule, OggRule},
   on_clock, report_copy, ticks_of,
 };
@@ -323,6 +323,9 @@ impl<W: Write + Seek> OggMuxer<W> {
           if !flags.is_empty() {
             push(&mut lines, Uncarried::Disposition { track, flags })?;
           }
+          coded_side_data_lost(track, description.side_data(), |line| {
+            push(&mut lines, line)
+          })?;
         }
       }
     }
