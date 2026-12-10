@@ -21,6 +21,13 @@
 //! clock does not count exactly ([`FfmpegMuxRefusal::ClockInexact`]), a
 //! track the container has no place for.
 //!
+//! **The options.** What [`MuxOptions`](super::MuxOptions) holds is
+//! libavformat's: the bound on what the muxer copies of a packet into
+//! libavformat's, its automatic filters, MOV's `btrt`, Matroska's block
+//! and cluster bounds, the write audit of what libavformat wrote. None
+//! applies to a road of the family's own writers, which copies no packet,
+//! runs no filter and writes what it is answered, and none is read.
+//!
 //! **Allocation.** What a road holds is allocated at open, fallibly — the
 //! writer's buffers (oggoat's page buffer a track and its header
 //! packets) and this layer's tables, the report's room for what a packet
