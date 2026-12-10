@@ -2582,3 +2582,158 @@ fn o17_the_cover_reads_back_as_the_front_cover() {
   assert_ne!(reads[0].0, reads[1].0, "symphonia tells them apart");
   assert_ne!(reads[0].1, reads[1].1, "libavformat tells them apart");
 }
+
+/// The fixture of libtheora's own writing: 12 frames of 64x48 at
+/// 24000/1001, a keyframe every 4th, each packet on a page of its own
+/// (`tests/fixtures/theora/README.md` says how it was made).
+fn theora_fixture() -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/theora/theora-12f.ogv")
+}
+
+/// Every frame FFmpeg's decoder decodes of the first video stream of
+/// `path`, through libavcodec's API: each plane's visible rows.
+fn ffmpeg_decodes(path: &Path) -> Vec<Vec<u8>> {
+  let mut input = ffmpeg_next::format::input(path).expect("libavformat opens it");
+  let stream = input
+    .streams()
+    .best(ffmpeg_next::media::Type::Video)
+    .expect("a video stream");
+  let index = stream.index();
+  let mut decoder = ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())
+    .expect("a context")
+    .decoder()
+    .video()
+    .expect("a video decoder");
+  let mut frames = Vec::new();
+  let mut frame = ffmpeg_next::util::frame::video::Video::empty();
+  let mut drain = |decoder: &mut ffmpeg_next::decoder::Video, frames: &mut Vec<Vec<u8>>| {
+    while decoder.receive_frame(&mut frame).is_ok() {
+      let mut pixels = Vec::new();
+      for plane in 0..frame.planes() {
+        let (width, stride) = (frame.plane_width(plane) as usize, frame.stride(plane));
+        for row in 0..frame.plane_height(plane) as usize {
+          pixels.extend_from_slice(&frame.data(plane)[row * stride..][..width]);
+        }
+      }
+      frames.push(pixels);
+    }
+  };
+  for (stream, packet) in input.packets() {
+    if stream.index() == index {
+      decoder.send_packet(&packet).expect("a packet decoded");
+      drain(&mut decoder, &mut frames);
+    }
+  }
+  decoder.send_eof().expect("the end");
+  drain(&mut decoder, &mut frames);
+  frames
+}
+
+/// Each packet's granule position of the one stream of `bytes` past its
+/// three headers, as the `ogg` crate reads the page it ends.
+fn theora_granules(bytes: &[u8]) -> Vec<Option<u64>> {
+  let streams = ogg_crate_reads(bytes);
+  assert_eq!(streams.len(), 1, "one stream");
+  streams[0].1[3..]
+    .iter()
+    .map(|(_, granule)| *granule)
+    .collect()
+}
+
+/// **O18 — Theora that libtheora wrote reads back by FFmpeg and the `ogg`
+/// crate.** The committed fixture, remuxed into `ogv` through oggoat:
+/// FFmpeg's demuxer reads every frame's bytes and time as the source's,
+/// its decoder decodes the same pixels, and every page's granule position
+/// — the last keyframe's number, counted from 1 as bitstream 3.2.1
+/// counts, shifted by libtheora's six bits, and the frames since — is
+/// the one libtheora wrote for that frame.
+///
+/// Controls: every frame wired a frame late — caught by FFmpeg's times
+/// and by the granule positions; and the judge of the granules catches
+/// one off by one. The source's comment header is reported
+/// ([`OggLoss::EncoderComment`]).
+#[test]
+fn o18_theora_reads_back_by_ffmpeg_and_the_ogg_crate() {
+  let dir = tempfile::tempdir().expect("a directory");
+  let source = theora_fixture();
+  let copy = dir.path().join("o18.ogv");
+  let report = remux(&source, "ogv", &copy, &Wiring::default());
+  // The source's comment header — libtheora's vendor string — is not
+  // the copy's, as of every Xiph codec (O2).
+  assert_eq!(
+    report.uncarried(),
+    [Uncarried::Ogg {
+      track: TrackIndex::new(0),
+      loss: OggLoss::EncoderComment { bytes: 62 },
+    }],
+  );
+  every_reader(&source, &copy, &[]).expect("every reader reads the source");
+
+  let read = ffmpeg_reads(&copy);
+  assert_eq!(read.streams.len(), 1, "the premise: one stream");
+  assert_eq!(read.streams[0].packets.len(), 12, "the premise: 12 frames");
+  let decoded = ffmpeg_decodes(&copy);
+  assert_eq!(decoded.len(), 12, "FFmpeg decodes every frame");
+  assert_eq!(decoded, ffmpeg_decodes(&source), "the source's pixels");
+
+  let written = theora_granules(&std::fs::read(&source).expect("the source"));
+  assert!(
+    written.iter().all(Option::is_some),
+    "the premise: each source packet ends a page"
+  );
+  assert_eq!(
+    written[3..6],
+    [Some((1 << 6) + 3), Some(5 << 6), Some((5 << 6) + 1)],
+    "the premise: bitstream 3.2.1's granules, frames counted from 1, a keyframe at the 5th"
+  );
+  let granules = theora_granules(&std::fs::read(&copy).expect("the copy"));
+  assert!(granules.iter().any(Option::is_some), "a page ends a frame");
+  let judge = |granules: &[Option<u64>], written: &[Option<u64>]| -> Result<(), String> {
+    if granules.len() != written.len() {
+      return Err(format!("{} frames, of {}", granules.len(), written.len()));
+    }
+    for (frame, (read, written)) in granules.iter().zip(written).enumerate() {
+      if read.is_some() && read != written {
+        return Err(format!(
+          "frame {frame}: a granule of {read:?}, of {written:?}"
+        ));
+      }
+    }
+    Ok(())
+  };
+  judge(&granules, &written).expect("libtheora's granules");
+  assert_eq!(
+    granules.last(),
+    written.last(),
+    "the last page states the end"
+  );
+
+  // Control: the judge catches one granule off by one.
+  let mut off = written.clone();
+  let at = granules
+    .iter()
+    .position(Option::is_some)
+    .expect("a granule");
+  off[at] = off[at].map(|granule| granule + 1);
+  judge(&granules, &off).expect_err("caught");
+
+  // Control: every frame a frame late.
+  let late = dir.path().join("o18-late.ogv");
+  remux(
+    &source,
+    "ogv",
+    &late,
+    &Wiring {
+      times: Some(shifted(1)),
+      ..Wiring::default()
+    },
+  );
+  let caught = every_reader(&source, &late, &[]).expect_err("caught");
+  assert!(caught.starts_with("FFmpeg: stream 0"), "{caught}");
+  let caught = judge(
+    &theora_granules(&std::fs::read(&late).expect("the copy")),
+    &written,
+  )
+  .expect_err("caught");
+  assert!(caught.starts_with("frame"), "{caught}");
+}
