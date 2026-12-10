@@ -15,10 +15,13 @@
 //! milliseconds, numbered by their ids where every id is one a comment
 //! states — 0 to 999, each above the one before — which a reader reads
 //! back as the id; else by their places, each id reported
-//! ([`Uncarried::ChapterId`]). A start no millisecond counts, or an end
-//! other than the next chapter's start — the last chapter's every time —
-//! is reported ([`Uncarried::ChapterSpan`]), as Ogg keeps no chapter's
-//! end: a reader ends each where the next begins.
+//! ([`Uncarried::ChapterId`]). Ogg keeps no chapter's end: FFmpeg's
+//! reader ends each where the next by start begins — the first start
+//! after its own, whatever the table's order — and the last at the file's
+//! end. So a start no millisecond counts, an end other than that next
+//! start, a start another chapter shares (FFmpeg's sort orders the two
+//! as it may), and the last chapter's end every time, are reported
+//! ([`Uncarried::ChapterSpan`]).
 //!
 //! # Times
 //!
@@ -352,6 +355,25 @@ impl<W: Write + Seek> OggMuxer<W> {
       1,
       core::num::NonZeroI32::new(1000).expect("1000 is not zero"),
     );
+    let in_millis = |time: Timestamp| {
+      time
+        .checked_rescale_with(millis, Rounding::Nearest)
+        .and_then(|ms| u64::try_from(ms.pts()).ok())
+    };
+    // Every chapter's start as a reader reads it, in order: FFmpeg's
+    // reader ends each chapter where the next by start begins — the first
+    // start after its own, in the starts sorted (`compute_chapters_end`,
+    // `libavformat/demux.c` 2250–2285 in FFmpeg 9.0.1) — not where the
+    // next of the table does.
+    let mut starts: Vec<u64> = Vec::new();
+    reserve(&mut starts, chapters.len())?;
+    // Within the capacity reserved above: no allocation.
+    starts.extend(
+      chapters
+        .iter()
+        .filter_map(|chapter| in_millis(chapter.start())),
+    );
+    starts.sort_unstable();
     let mut marks: Vec<OggChapter<'_>> = Vec::new();
     reserve(&mut marks, chapters.len())?;
     for (index, chapter) in chapters.iter().enumerate() {
@@ -363,10 +385,7 @@ impl<W: Write + Seek> OggMuxer<W> {
       if title.is_some_and(|title| title.contains('\0')) {
         return Err(MuxOpenError::ChapterTitleWithNul { chapter: index });
       }
-      let Some(start_ms) = start
-        .checked_rescale_with(millis, Rounding::Nearest)
-        .and_then(|ms| u64::try_from(ms.pts()).ok())
-      else {
+      let Some(start_ms) = in_millis(start) else {
         return Err(MuxOpenError::ChapterSpan { chapter: index });
       };
       let number = numbers(index);
@@ -389,9 +408,17 @@ impl<W: Write + Seek> OggMuxer<W> {
         .timebase()
         .checked_rescale_exact(start.pts(), millis)
         .is_some();
-      let abuts = chapters
-        .get(index + 1)
-        .is_some_and(|next| next.start() == end);
+      // The end a reader reads: the first start after this one's, where no
+      // other chapter starts with it — FFmpeg's sort puts the two in no
+      // order it promises, and the first of them ends at the file's end —
+      // and none of the last chapter's, which ends at the file's.
+      let after = starts.partition_point(|&at| at <= start_ms);
+      let alone = starts.partition_point(|&at| at < start_ms) + 1 == after;
+      let end_ms = end
+        .timebase()
+        .checked_rescale_exact(end.pts(), millis)
+        .and_then(|ms| u64::try_from(ms).ok());
+      let abuts = alone && end_ms.is_some() && starts.get(after).copied() == end_ms;
       if !exact || !abuts {
         push(&mut lines, Uncarried::ChapterSpan { chapter: index })?;
       }

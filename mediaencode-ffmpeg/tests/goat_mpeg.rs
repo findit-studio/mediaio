@@ -1703,7 +1703,10 @@ fn write_in_millis(
 /// times FFmpeg's MP3 reader does not read back: LAME's MP3 encoded into
 /// Matroska, its first frame at -25 ms — before zero, by the encoder's
 /// delay — which the MP3 reader reads at zero, its delay a skip:
-/// reported ([`Rewrite::Timeline`]).
+/// reported ([`Rewrite::Timeline`]); and FFmpeg's MP2 encoder's first
+/// packet, 481 samples before zero, which `mp2` has no place for:
+/// reported, FFmpeg reading the copy's first frame at zero — the
+/// encoder's raw file, its first frame at zero, the control.
 #[test]
 fn m10_a_millisecond_clock_over_44100_is_written_by_the_samples() {
   let Some(corpus) = Corpus::new() else { return };
@@ -1778,4 +1781,62 @@ fn m10_a_millisecond_clock_over_44100_is_written_by_the_samples() {
     &Wiring::default(),
   );
   assert_eq!(rewrites(&report), [Rewrite::Timeline], "{report:?}");
+
+  // FFmpeg's MP2 encoder puts its first packet 481 samples before zero,
+  // which Matroska keeps (-10 ms): `mp2` has no place for a delay, FFmpeg
+  // reads the copy's first frame at zero, and the time is reported.
+  let mkv = at(&corpus, "m10-mp2.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=550:sample_rate=48000:duration=0.9",
+    "-c:a",
+    "mp2",
+    "-b:a",
+    "192k",
+    text(&mkv),
+  ]);
+  assert_eq!(
+    ffmpeg_reads(&mkv).frames[0].pts.map(ms_of),
+    Some(-10),
+    "the premise: the encoder's first packet before zero"
+  );
+  let copy = at(&corpus, "m10-mp2.mp2");
+  let report = remux(&mkv, "mp2", &copy, &Wiring::default());
+  // And the end trim its last packet states, which `mp2` holds no more
+  // than the delay: its duration, and its side data.
+  assert_eq!(
+    rewrites(&report),
+    [Rewrite::Timeline, Rewrite::Durations],
+    "{report:?}"
+  );
+  assert_eq!(ffmpeg_reads(&copy).frames[0].pts.map(ms_of), Some(0));
+  // The encoder's packets as it hands them, no side data: its raw file's
+  // frames, each 481 samples earlier (`mpegaudioenc.c` 784) — reported,
+  // and read back from zero.
+  let raw = mp2(&corpus);
+  let early = at(&corpus, "m10-early.mp2");
+  let report = remux(
+    &raw,
+    "mp2",
+    &early,
+    &Wiring {
+      times: Some(Box::new(|pts: Option<Timestamp>| {
+        pts.map(|pts| {
+          let base = pts.timebase();
+          let ticks = 481 * i64::from(base.den().get()) / (i64::from(base.num()) * 48_000);
+          Timestamp::new(pts.pts() - ticks, base)
+        })
+      })),
+      ..Wiring::default()
+    },
+  );
+  assert_eq!(rewrites(&report), [Rewrite::Timeline], "{report:?}");
+  assert_eq!(ffmpeg_reads(&early).frames[0].pts.map(ms_of), Some(0));
+  // Control: the raw file's own times — the first frame at zero —
+  // nothing reported.
+  assert_eq!(ffmpeg_reads(&raw).frames[0].pts.map(ms_of), Some(0));
+  let report = remux(&raw, "mp2", &at(&corpus, "m10-raw.mp2"), &Wiring::default());
+  assert_eq!(rewrites(&report), [], "{report:?}");
 }

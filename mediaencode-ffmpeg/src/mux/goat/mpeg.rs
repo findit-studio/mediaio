@@ -50,7 +50,14 @@
 //! the sample lands on. A time that disagrees cannot be written — no
 //! frame states a time, and a gap is no frame — so the first packet not
 //! at its place is reported ([`Rewrite::Timeline`]), as a duration other
-//! than its frame's samples is ([`Rewrite::Durations`]).
+//! than its frame's samples is ([`Rewrite::Durations`]). The count runs
+//! from the stream's origin, zero: a first packet before it — an
+//! encoder's, by its delay, as FFmpeg's MP2 encoder puts its first at
+//! -481 samples (`mpegaudioenc.c` 96, 784 in FFmpeg 9.0.1) — is written
+//! where the container carries it, `mp3`'s LAME tag's delay, which
+//! FFmpeg reads back as the first frame's skip, the frame at zero; `mp2`
+//! carries none, FFmpeg reads its first frame at zero, and the first
+//! packet's time is reported ([`Rewrite::Timeline`]).
 //!
 //! **The trim.** A stream's encoder delay and padding are the LAME tag's,
 //! made of the packets' trims as FFmpeg's writer makes them (`mp3enc.c`
@@ -679,8 +686,17 @@ impl<W: Write + Seek> MpegMuxer<W> {
     if opens {
       self.rate = rate;
       self.run.skip = skip;
-      // An encoder's first packet stands before zero by its delay.
-      self.run.start = if skipped == 0 { start.min(0) } else { 0 };
+      // The count runs from the stream's origin, zero. An encoder's
+      // first packet stands before it by its delay, which `mp3` writes as
+      // the LAME tag's (read back as the first frame's skip, the frame at
+      // zero): its samples before zero are counted there. `mp2` has no
+      // place for a delay — FFmpeg reads its first frame at zero — so
+      // the first packet's time disagrees, and is reported.
+      self.run.start = if skipped == 0 && self.layer == Layer::III {
+        start.min(0)
+      } else {
+        0
+      };
     }
     let run = &mut self.run;
     let lines = &mut self.report.uncarried;

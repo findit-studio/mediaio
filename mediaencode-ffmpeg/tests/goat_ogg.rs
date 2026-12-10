@@ -2164,3 +2164,118 @@ fn o13_a_vp8_frame_off_its_frame_rate_is_refused() {
     }
   }
 }
+
+/// The chapters FFmpeg's demuxer reads of `path`: each title, start and
+/// end, in milliseconds, in its order.
+fn chapters_read(path: &Path) -> Vec<(Option<String>, i64, i64)> {
+  let ms = |Instant(n, d): Instant| i64::try_from(n * 1000 / d).expect("a time");
+  ffmpeg_reads(path)
+    .chapters
+    .iter()
+    .map(|(title, start, end)| (title.clone(), ms(*start), ms(*end)))
+    .collect()
+}
+
+/// **O14 — a chapter's end is judged as FFmpeg reads it: where the next
+/// chapter by start begins, whatever the table's order.** Opus into
+/// `opus`, three chapters out of order — A 0–500, B 1000–1300, C
+/// 500–1000 — each ending where the next by start begins: FFmpeg reads
+/// A and C back with the ends written, and only B, the last, which ends
+/// at the file's end, is reported ([`Uncarried::ChapterSpan`]).
+///
+/// Controls: the reviewer's table — A 0–1000, B 1000–1300, C 500–600 —
+/// whose A abuts B in the table's order but not by start: A, read back
+/// ending at C's start, is reported, and C, and B; C's end wired to 900,
+/// which FFmpeg reads back as 1000 — reported; two chapters of one start,
+/// which FFmpeg's sort orders as it may — both reported.
+#[test]
+fn o14_a_chapters_end_is_the_next_by_start() {
+  let Some(corpus) = Corpus::new() else { return };
+  let source = opus_ogg(&corpus);
+  let chapter = |id: i64, start: i64, end: i64, title: &'static str| {
+    Chapter::<Ffmpeg>::new(id, millis(), ms(start), ms(end))
+      .with_title(Some(Utf8Bytes::from_static(title)))
+  };
+  let spans = |report: &MuxReport| -> Vec<usize> {
+    report
+      .uncarried()
+      .iter()
+      .filter_map(|line| match line {
+        Uncarried::ChapterSpan { chapter } => Some(*chapter),
+        _ => None,
+      })
+      .collect()
+  };
+  let written = |name: &str, table: Vec<Chapter<Ffmpeg>>| {
+    let copy = at(&corpus, name);
+    let report = remux(
+      &source,
+      "opus",
+      &copy,
+      &Wiring {
+        chapters: Some(Box::new(move |chapters| *chapters = table.clone())),
+        ..Wiring::default()
+      },
+    );
+    (spans(&report), chapters_read(&copy))
+  };
+
+  let (reported, read) = written(
+    "o14.opus",
+    vec![
+      chapter(0, 0, 500, "A"),
+      chapter(1, 1000, 1300, "B"),
+      chapter(2, 500, 1000, "C"),
+    ],
+  );
+  assert_eq!(reported, [1], "only the last chapter's end is not kept");
+  let read_of = |title: &str| {
+    read
+      .iter()
+      .find(|(t, ..)| t.as_deref() == Some(title))
+      .map(|&(_, start, end)| (start, end))
+  };
+  assert_eq!(read_of("A"), Some((0, 500)), "{read:?}");
+  assert_eq!(read_of("C"), Some((500, 1000)), "{read:?}");
+  assert_eq!(read_of("B").map(|(start, _)| start), Some(1000), "{read:?}");
+  assert_ne!(
+    read_of("B"),
+    Some((1000, 1300)),
+    "the premise: B's end is not kept"
+  );
+
+  // Control: the reviewer's table, A abutting B in the table's order.
+  let (reported, read) = written(
+    "o14-table-order.opus",
+    vec![
+      chapter(0, 0, 1000, "A"),
+      chapter(1, 1000, 1300, "B"),
+      chapter(2, 500, 600, "C"),
+    ],
+  );
+  assert_eq!(reported, [0, 1, 2], "{read:?}");
+  assert!(read.contains(&(Some("A".into()), 0, 500)), "{read:?}");
+
+  // Control: C's end not the next start.
+  let (reported, read) = written(
+    "o14-short.opus",
+    vec![
+      chapter(0, 0, 500, "A"),
+      chapter(1, 1000, 1300, "B"),
+      chapter(2, 500, 900, "C"),
+    ],
+  );
+  assert_eq!(reported, [1, 2], "{read:?}");
+  assert!(read.contains(&(Some("C".into()), 500, 1000)), "{read:?}");
+
+  // Control: two chapters of one start.
+  let (reported, read) = written(
+    "o14-tied.opus",
+    vec![
+      chapter(0, 0, 500, "A"),
+      chapter(1, 0, 500, "T"),
+      chapter(2, 500, 1000, "C"),
+    ],
+  );
+  assert_eq!(reported, [0, 1, 2], "{read:?}");
+}
