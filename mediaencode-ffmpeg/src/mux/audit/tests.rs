@@ -960,7 +960,10 @@ fn l258_the_audit_expects_no_lhvc_beside_this_muxers_hvcc() {
   ] {
     let handed = || Handed::new(carried, vec![Some(config.clone())], Vec::new());
     let hvcc = boxed(b"hvcC", &vec![0; len]);
-    let alone = described(b"vide", &[video_entry(b"hev1", &[hvcc.clone()])]);
+    let alone = described(
+      b"vide",
+      &[video_entry(b"hev1", std::slice::from_ref(&hvcc))],
+    );
     assert_eq!(
       judged_with(&alone, MovMode::Mp4, handed()),
       None,
