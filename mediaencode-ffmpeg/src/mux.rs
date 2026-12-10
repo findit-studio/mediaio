@@ -3904,12 +3904,6 @@ pub enum Rewrite {
   /// (`h26x_prefix_aud`, `mpegtsenc.c` 1845–1864, 1902–2070): each
   /// packet reads back with them. Reported at open.
   AccessUnitDelimiters,
-  /// A time counted at the nearest tick of a clock the container counts
-  /// the track in, which is not the track's: an Ogg video stream's frame
-  /// rate (see [`goat::ogg`]), as libavformat counts every container's in
-  /// its stream's time base. The frame reads back at that tick. Reported
-  /// at the first packet whose time lands on none.
-  TimesRounded,
   /// An MP3 stream whose first packet skips nothing, written with the
   /// LAME tag's encoder delay of zero, as FFmpeg's writer writes it
   /// (`mp3enc.c` 357–375): its readers take the tag as stating the

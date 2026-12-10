@@ -1614,3 +1614,168 @@ fn m9_a_packet_the_table_does_not_take_is_refused_by_name() {
   let fault = muxer.finish_into_sink().map(drop).expect_err("refused");
   assert_eq!(fault.refusal(), Some(FfmpegMuxRefusal::OutputFailed));
 }
+
+/// A frame's time and duration at the nearest millisecond, and its trim.
+type InMillis = (Option<i64>, Option<i64>, Option<(u32, u32)>);
+
+fn ms_of(instant: Instant) -> i64 {
+  // seconds `n / d`, at the nearest millisecond, half up.
+  let Instant(n, d) = instant;
+  i64::try_from((2 * n * 1000 + d).div_euclid(2 * d)).expect("a time")
+}
+
+/// Writes `source`'s MP3 into `mp3` at `target` with every time and
+/// duration counted in milliseconds — the nearest, as libavformat counts
+/// a time into a stream's time base — the frame `nudge` names moved by
+/// its milliseconds: the report, and each frame's times as written.
+fn write_in_millis(
+  source: &Path,
+  target: &Path,
+  nudge: Option<(usize, i64)>,
+) -> (MuxReport, Vec<InMillis>) {
+  use mediaencode::mediaspine::mediatime::Rounding;
+  let (table, _, audio) = read_source(source);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    File::create(target).expect("create"),
+    ContainerName::new("mp3"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("open");
+  let skip = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+  let mut written = Vec::new();
+  for (nth, packet) in audio.into_iter().enumerate() {
+    let (track, p) = packet.into_parts();
+    let by = nudge.filter(|&(at, _)| at == nth).map_or(0, |(_, by)| by);
+    let in_ms = |time: Option<Timestamp>, by: i64| {
+      time.map(|time| {
+        let ms = time
+          .checked_rescale_with(millis(), Rounding::Nearest)
+          .expect("a millisecond");
+        Timestamp::new(ms.pts() + by, millis())
+      })
+    };
+    let (pts, dts, duration) = (
+      in_ms(p.pts(), by),
+      in_ms(p.dts(), by),
+      in_ms(p.duration(), 0),
+    );
+    let trim = p
+      .extra()
+      .side_data()
+      .iter()
+      .find(|entry| entry.kind() == skip)
+      .map(|entry| {
+        let data = entry.data();
+        (
+          u32::from_le_bytes(data[0..4].try_into().expect("four bytes")),
+          u32::from_le_bytes(data[4..8].try_into().expect("four bytes")),
+        )
+      });
+    written.push((pts.map(|t| t.pts()), duration.map(|t| t.pts()), trim));
+    let flags = p.flags();
+    let (data, extra) = p.into_parts();
+    let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
+      .with_pts(pts)
+      .with_dts(dts)
+      .with_duration(duration)
+      .with_flags(flags);
+    muxer
+      .write_audio(AudioTrackPacket::new(track, p))
+      .unwrap_or_else(|error| panic!("{:?}", error.map_packet(drop)));
+  }
+  let (_, report) = muxer.finish_into_sink().expect("finished");
+  (report, written)
+}
+
+/// **M10 — a millisecond clock over 44.1 kHz MP3 is written by the
+/// samples, and reads back in its own milliseconds.** LAME's MP3, its
+/// every time and duration counted in milliseconds — a tick no sample
+/// lands on, 1152 samples lasting 26.12 ms: each frame's time agrees
+/// with the samples before it at the millisecond, so nothing is reported,
+/// and FFmpeg's demuxer reads every frame's time and duration back in the
+/// same millisecond as written, the trims as stated.
+///
+/// Controls: one frame 3 ms late, 3 ms early, or 1 ms late — a time MPEG
+/// audio cannot state — reported by name ([`Rewrite::Timeline`]); the law's own
+/// judge, a millisecond off, caught. And a source of FFmpeg's own whose
+/// times FFmpeg's MP3 reader does not read back: LAME's MP3 encoded into
+/// Matroska, its first frame at -25 ms — before zero, by the encoder's
+/// delay — which the MP3 reader reads at zero, its delay a skip:
+/// reported ([`Rewrite::Timeline`]).
+#[test]
+fn m10_a_millisecond_clock_over_44100_is_written_by_the_samples() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = at(&corpus, "m10-source.mp3");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=1.21",
+    "-c:a",
+    "libmp3lame",
+    text(&source),
+  ]);
+  let copy = at(&corpus, "m10.mp3");
+  let (report, written) = write_in_millis(&source, &copy, None);
+  assert!(report.is_empty(), "{report:?}");
+  let read: Vec<InMillis> = ffmpeg_reads(&copy)
+    .frames
+    .iter()
+    .map(|frame| (frame.pts.map(ms_of), frame.duration.map(ms_of), frame.trim))
+    .collect();
+  assert_eq!(read, written, "read back in the milliseconds written");
+  assert!(written.len() > 40, "the premise: a stream of frames");
+  assert!(
+    written
+      .iter()
+      .any(|(pts, ..)| pts.is_some_and(|ms| ms * 44_100 % 1000 != 0)),
+    "the premise: a millisecond no sample lands on"
+  );
+  assert!(written[0].2.is_some(), "the premise: the encoder's delay");
+
+  // The judge's control: one frame's time a millisecond off.
+  let mut off = written.clone();
+  off[7].0 = off[7].0.map(|ms| ms + 1);
+  assert_ne!(read, off, "the judge catches a millisecond");
+
+  // Controls: a frame 3 ms late, 3 ms early, and a millisecond late —
+  // the tick the samples do not round to — each reported, by name.
+  for by in [3, -3, 1] {
+    let (report, _) = write_in_millis(
+      &source,
+      &at(&corpus, &format!("m10-{by}.mp3")),
+      Some((12, by)),
+    );
+    assert_eq!(rewrites(&report), [Rewrite::Timeline], "{by}: {report:?}");
+  }
+
+  // Control, of FFmpeg's own: MP3 encoded into Matroska, read from -25 ms.
+  let mkv = at(&corpus, "m10-encoded.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=1.21",
+    "-c:a",
+    "libmp3lame",
+    text(&mkv),
+  ]);
+  let from_mkv = ffmpeg_reads(&mkv);
+  assert_eq!(
+    from_mkv.frames[0].pts.map(ms_of),
+    Some(-25),
+    "the premise: the first frame before zero"
+  );
+  let report = remux(
+    &mkv,
+    "mp3",
+    &at(&corpus, "m10-encoded.mp3"),
+    &Wiring::default(),
+  );
+  assert_eq!(rewrites(&report), [Rewrite::Timeline], "{report:?}");
+}

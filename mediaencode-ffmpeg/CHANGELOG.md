@@ -30,10 +30,15 @@ crate moves only when it changes.
   `OggCommentRule`), `Uncarried::Ogg` and `OggLoss` — and one a later
   revision adds is kept whole as the writer said it (`Unnamed`,
   `GoatWriter`); CI's nightly step denies a variant no arm names
-  (`ci/goat_exhaustive.sh`). An audio time between two of the stream's
-  samples is refused (`FfmpegMuxRefusal::ClockInexact`, new); a video
-  frame's is counted at the nearest tick of its frame rate, and reported
-  (`Rewrite::TimesRounded`, new); a stream a reader numbers otherwise
+  (`ci/goat_exhaustive.sh`). A packet's place is the stream's running
+  count of samples, its time judged against that count at the precision
+  of the track's own clock, by one rule both roads share: a Matroska
+  millisecond over 44.1 kHz audio that agrees is written by the samples,
+  nothing reported, and read back in the same millisecond; one that does
+  not is refused by name (oggoat's `Gap` or `Overlap`, or
+  `FfmpegMuxRefusal::ClockInexact`, new, of a time on no tick of the
+  stream's clock), a video frame's off its frame rate's ticks among them,
+  never rounded; a stream a reader numbers otherwise
   than the table is reported (`Uncarried::StreamOrder`, new). The laws
   read every file back with FFmpeg's demuxer, symphonia and the `ogg`
   crate (`tests/goat_ogg.rs`). File-level tags have no channel in the
@@ -59,8 +64,9 @@ crate moves only when it changes.
   named by the table's tracks and chapters), `FfmpegMuxRefusal::Mpeg`
   and `MpegRule` (with `MpegFrameRule`, `MpegHeaderRule`, `LameRule`),
   `Uncarried::Mpeg` and `MpegLoss` — with the same nightly guard. A
-  packet whose time is not its frames' is written and reported
-  (`Rewrite::Timeline`); a stream whose first packet skips nothing,
+  packet whose time disagrees with the samples before it, by the same
+  rule as Ogg's, is written and reported (`Rewrite::Timeline`), as MPEG
+  audio states no time to refuse it by; a stream whose first packet skips nothing,
   which FFmpeg's readers then trim by the decoder's delay, is reported
   (`Rewrite::DecoderDelayTrimmed`, new). The laws read every file back
   with FFmpeg's demuxer and mpg123 (`tests/goat_mpeg.rs`).

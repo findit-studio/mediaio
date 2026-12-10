@@ -17,8 +17,8 @@
 //! container is the writer's, judged before the writer changes, so a
 //! refusal leaves the writer — and the file — as it was, and the packet
 //! is handed back. What this layer judges itself is the face's
-//! ([`MuxRefusal`]) and what the writers cannot see: a time the stream's
-//! clock does not count exactly ([`FfmpegMuxRefusal::ClockInexact`]), a
+//! ([`MuxRefusal`]) and what the writers cannot see: a time that does not
+//! agree with the stream's clock ([the clock rule](#the-clock-rule)), a
 //! track the container has no place for.
 //!
 //! **The options.** What [`MuxOptions`](super::MuxOptions) holds is
@@ -78,6 +78,51 @@
 //! variant no arm names; CI's control removes one arm and shows the build
 //! failing. Should the writers drop `#[non_exhaustive]`, the matches lose
 //! their wildcard (option A), and stable Rust is the guard.
+//!
+//! # The clock rule
+//!
+//! Neither container counts a packet in the track's clock. An Ogg stream
+//! counts in its own — Opus's 48 kHz, the sample rate of Vorbis and FLAC,
+//! the frame rate of Theora and VP8 — and an MPEG audio stream writes no
+//! time at all: a reader counts each frame's from the samples before it.
+//! So an audio packet's place is the stream's running count of samples,
+//! and its times are only judged against that count, at the precision of
+//! the track's clock, by one rule both roads share ([`agrees`]): a time
+//! agrees with a count of the stream's ticks where that count, at the
+//! nearest tick of the track's clock, is the time. Where a track's tick
+//! is longer than a sample — a Matroska millisecond over 44.1 kHz — the
+//! count rounds to the millisecond the track states; where it is
+//! shorter, the time must land on the sample. A duration is judged the
+//! same way against the samples the packet holds, and a frame of video —
+//! which no count of samples places — against the nearest tick of its
+//! stream's frame rate.
+//!
+//! A time that agrees is written at the count, and nothing is reported:
+//! a reader reads it back in the track's own tick. One that does not is
+//! never moved unsaid. Where the container carries the difference
+//! exactly, and FFmpeg reads the same times back, it is written; else it
+//! is refused by name, or — where the container states no time to refuse
+//! it by — reported by name. Each container decides by what FFmpeg reads
+//! back:
+//!
+//! - **Ogg audio** carries no gap and no overlap: oggoat (at its pinned
+//!   revision) places each Opus, Vorbis and FLAC packet where the one
+//!   before ended (`mapping::follows`), as FFmpeg's reader times a page's
+//!   packets back from its position, one after the other. A time that
+//!   disagrees is refused by name — oggoat's
+//!   [`OggPacketRule::Gap`](super::OggPacketRule::Gap) or
+//!   [`Overlap`](super::OggPacketRule::Overlap), the count it expected and
+//!   the tick offered, where the offered time lands on a tick of the
+//!   stream's clock, else [`FfmpegMuxRefusal::ClockInexact`].
+//! - **Ogg video** carries a gap — a frame's position states its own
+//!   tick of the frame rate — so a frame is written at its time's nearest
+//!   tick where that agrees with it; one between two ticks is refused by
+//!   name ([`FfmpegMuxRefusal::ClockInexact`]), never rounded.
+//! - **MPEG audio** states no time a reader reads: a frame is read where
+//!   the samples before it end, whatever its time. A time that disagrees
+//!   is reported ([`Rewrite::Timeline`](super::Rewrite::Timeline)), and a
+//!   duration other than the frame's samples
+//!   ([`Rewrite::Durations`](super::Rewrite::Durations)).
 //!
 //! # File-level tags
 //!
@@ -271,34 +316,28 @@ pub(super) struct Face {
   pub(super) last: Option<Timestamp>,
 }
 
-/// A packet's times, judged by the face and counted in a stream's clock.
+/// A packet's times, judged by the face, in the track's own clock.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Counted {
+pub(super) struct Offered {
   /// The decode time, as offered: the face's next `last`.
   pub(super) dts: Timestamp,
-  /// When the packet is presented, in the stream's ticks.
-  pub(super) start: i64,
-  /// How long it lasts, in the stream's ticks: `None` where it states no
-  /// duration.
-  pub(super) duration: Option<u64>,
-  /// Whether a time was counted at the nearest tick, landing on none.
-  pub(super) rounded: bool,
+  /// When the packet is presented: its presentation time, else its
+  /// decode time.
+  pub(super) presented: Timestamp,
+  /// How long it lasts: `None` where it states no duration.
+  pub(super) duration: Option<Timestamp>,
 }
 
-/// The face's rules over a packet offered to `track`, then its times
-/// counted in `clock`, the stream's: exactly, or — where `rounds` — at the
-/// nearest tick, as libavformat counts a time in a stream's time base, and
-/// said so; else refused by name, as a time the clock does not count
-/// would be written at another ([`FfmpegMuxRefusal::ClockInexact`]). The
-/// presentation time is the decode time where the packet states none.
+/// The face's rules over a packet offered to `track`: the track is one
+/// the container takes packets for, of the kind offered, and its decode
+/// times go forwards; the presentation time is the decode time where the
+/// packet states none.
 pub(super) fn count(
   faces: &[Option<Face>],
   track: TrackIndex,
   offered: TrackKind,
   (pts, dts, duration): (Option<Timestamp>, Option<Timestamp>, Option<Timestamp>),
-  clock: impl Fn(usize) -> Option<Timebase>,
-  rounds: bool,
-) -> Result<Counted, Refusal> {
+) -> Result<Offered, Refusal> {
   let face = faces
     .get(track.get())
     .ok_or(Refusal::Portable(MuxRefusal::UnknownTrack { track }))?;
@@ -320,50 +359,88 @@ pub(super) fn count(
   let dts = dts.ok_or(Refusal::Portable(MuxRefusal::MissingDts { track }))?;
   check_decode_order(track, face.last, dts).map_err(Refusal::Portable)?;
   check_presentation_order(track, pts, dts).map_err(Refusal::Portable)?;
-  let Some(clock) = clock(track.get()) else {
-    return Err(Refusal::Portable(MuxRefusal::UnknownTrack { track }));
-  };
-  let mut rounded = false;
-  let mut ticks = |timestamp: Timestamp| -> Result<i64, Refusal> {
-    let inexact = Refusal::Container(FfmpegMuxRefusal::ClockInexact {
-      track,
-      timestamp,
-      clock,
-    });
-    let base = timestamp.timebase();
-    if let Some(exact) = base.checked_rescale_exact(timestamp.pts(), clock) {
-      return Ok(exact);
-    }
-    if !rounds {
-      return Err(inexact);
-    }
-    let near = base
-      .checked_rescale_with(timestamp.pts(), clock, Rounding::Nearest)
-      .ok_or(Refusal::Container(FfmpegMuxRefusal::Unrepresentable {
-        track,
-        timestamp,
-      }))?;
-    rounded = true;
-    Ok(near)
-  };
-  let presented = pts.unwrap_or(dts);
-  let start = ticks(presented)?;
-  let duration =
-    match duration {
-      None => None,
-      Some(duration) => {
-        let counted = ticks(duration)?;
-        Some(u64::try_from(counted).map_err(|_| {
-          Refusal::Container(FfmpegMuxRefusal::NegativeDuration { track, duration })
-        })?)
-      }
-    };
-  Ok(Counted {
+  Ok(Offered {
     dts,
-    start,
+    presented: pts.unwrap_or(dts),
     duration,
-    rounded,
   })
+}
+
+/// Whether `at`, a time of the track's clock, agrees with `ticks` of
+/// `clock`, the stream's: `ticks` counted at the nearest tick of the
+/// track's clock is `at`. The one rule both roads judge a time by (see
+/// [the clock rule](self#the-clock-rule)).
+pub(super) fn agrees(ticks: i64, clock: Timebase, at: Timestamp) -> bool {
+  clock.checked_rescale_with(ticks, at.timebase(), Rounding::Nearest) == Some(at.pts())
+}
+
+/// `at`, a time of the track's clock, in ticks of `clock`, the stream's:
+/// `kept` — where the stream itself places it, its running count of
+/// samples — where that agrees with `at`, else the tick nearest `at`;
+/// with whether the ticks agree with `at`. `None` where no tick of `clock`
+/// is near enough to count.
+pub(super) fn on_clock(at: Timestamp, clock: Timebase, kept: Option<i64>) -> Option<(i64, bool)> {
+  if let Some(kept) = kept
+    && agrees(kept, clock, at)
+  {
+    return Some((kept, true));
+  }
+  let near = at
+    .timebase()
+    .checked_rescale_with(at.pts(), clock, Rounding::Nearest)?;
+  Some((near, agrees(near, clock, at)))
+}
+
+/// Where a stream's first packet starts, in ticks of `clock`, where no
+/// count of samples places it yet and its own time lands on no tick: the
+/// start whose end — `held` ticks later, the samples the packet holds,
+/// where its stated duration agrees with them — is its stated end, where
+/// that lands on a tick exactly. A first packet that starts before zero,
+/// as an encoder's does, ends at the stream's zero, which a Matroska
+/// millisecond counts exactly where the start lands between two samples:
+/// from there the count of samples runs as the source's times do. `None`
+/// where the start lands on a tick, or the end on none, or the packet's
+/// duration is not stated, its samples not known, or the two disagree —
+/// its start is then its own time's nearest tick.
+pub(super) fn first_start(
+  presented: Timestamp,
+  duration: Option<Timestamp>,
+  held: Option<i64>,
+  clock: Timebase,
+) -> Option<i64> {
+  let (duration, held) = (duration?, held?);
+  let base = presented.timebase();
+  if duration.timebase() != base
+    || base.checked_rescale_exact(presented.pts(), clock).is_some()
+    || !agrees(held, clock, duration)
+  {
+    return None;
+  }
+  let end = base.checked_rescale_exact(presented.pts().checked_add(duration.pts())?, clock)?;
+  end.checked_sub(held)
+}
+
+/// [`on_clock`], where a time that does not agree is refused by name
+/// ([`FfmpegMuxRefusal::ClockInexact`]), as is one no tick counts
+/// ([`FfmpegMuxRefusal::Unrepresentable`]).
+pub(super) fn ticks_of(
+  track: TrackIndex,
+  at: Timestamp,
+  clock: Timebase,
+  kept: Option<i64>,
+) -> Result<i64, Refusal> {
+  match on_clock(at, clock, kept) {
+    Some((ticks, true)) => Ok(ticks),
+    Some((_, false)) => Err(Refusal::Container(FfmpegMuxRefusal::ClockInexact {
+      track,
+      timestamp: at,
+      clock,
+    })),
+    None => Err(Refusal::Container(FfmpegMuxRefusal::Unrepresentable {
+      track,
+      timestamp: at,
+    })),
+  }
 }
 
 /// The caller's sink, written by a road of the family's own writers: each

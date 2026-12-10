@@ -1102,9 +1102,9 @@ fn o5_video_and_sound_read_back_by_every_reader() {
 /// **O6 — what Ogg cannot hold is refused by name, before anything is
 /// written, the packet handed back.** A subtitle, an MP3 track or VP8
 /// in `opus` at open; `spx` is still not written; Opus from Matroska,
-/// whose milliseconds put its first packet before its pre-skip; Vorbis
-/// from Matroska, whose milliseconds land between its samples; and a
-/// stream of headers alone at its end.
+/// whose milliseconds put its first packet before its pre-skip; and a
+/// stream of headers alone at its end. (A packet whose time disagrees
+/// with the samples before it is O12's.)
 #[test]
 fn o6_what_ogg_cannot_hold_is_refused_by_name() {
   let Some(corpus) = Corpus::new() else { return };
@@ -1182,39 +1182,6 @@ fn o6_what_ogg_cannot_hold_is_refused_by_name() {
       })
     ),
     "{fault:?}"
-  );
-
-  // Vorbis from Matroska at 44.1 kHz: a millisecond lands between samples.
-  let mkv = at(&corpus, "source-vorbis.mkv");
-  ffmpeg(&["-i", text(&vorbis_ogg(&corpus)), "-c", "copy", text(&mkv)]);
-  let (table, _, timed) = read_source(&mkv);
-  let (mut muxer, _) = FfmpegOwnedMuxer::open(
-    File::create(at(&corpus, "o6-mkv.oga")).expect("create"),
-    ContainerName::new("oga"),
-    table,
-    &[],
-    PacketLimits::default(),
-  )
-  .expect("the table is one Ogg holds");
-  let mut refusal = None;
-  for packet in timed {
-    let DemuxedPacket::Audio(p) = packet else {
-      continue;
-    };
-    if let Err(error) = muxer.write_audio(p) {
-      refusal = Some(error.map_packet(drop));
-      break;
-    }
-  }
-  assert!(
-    matches!(
-      refusal,
-      Some(MuxError::Backend {
-        refusal: FfmpegMuxRefusal::ClockInexact { .. },
-        ..
-      })
-    ),
-    "{refusal:?}"
   );
 }
 
@@ -1364,7 +1331,7 @@ fn o8_what_ogg_does_not_keep_is_reported() {
 /// the first among them — into a sink with room for it allocates no
 /// byte: the writer's buffers and the report's room were had at open, and
 /// a page's bytes are written from the packet itself. A refusal allocates
-/// nothing either (Vorbis from Matroska, [`FfmpegMuxRefusal::ClockInexact`]).
+/// nothing either (a Vorbis packet 3 ms late, [`OggPacketRule::Gap`]).
 ///
 /// Control: the same writes into a sink that grows — the count sees the
 /// sink's growth inside the write.
@@ -1408,8 +1375,7 @@ fn o9_a_packet_allocates_nothing() {
   );
 
   // A refusal: nothing allocated, the packet handed back.
-  let mkv = at(&corpus, "o9-vorbis.mkv");
-  ffmpeg(&["-i", text(&vorbis_ogg(&corpus)), "-c", "copy", text(&mkv)]);
+  let mkv = vorbis_ms_mkv(&corpus, "o9-vorbis.mkv");
   let (table, _, timed) = read_source(&mkv);
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
     Cursor::new(Vec::with_capacity(1 << 20)),
@@ -1419,26 +1385,53 @@ fn o9_a_packet_allocates_nothing() {
     PacketLimits::default(),
   )
   .expect("open");
-  for packet in timed {
+  for (nth, packet) in timed.into_iter().enumerate() {
     let DemuxedPacket::Audio(p) = packet else {
       continue;
     };
+    let p = if nth == 10 { nudged(p, 3) } else { p };
     let before = allocated();
     let result = muxer.write_audio(p);
     let spent = allocated() - before;
     if let Err(error) = result {
-      assert!(matches!(
-        error,
-        MuxError::Backend {
-          refusal: FfmpegMuxRefusal::ClockInexact { .. },
-          ..
-        }
-      ));
+      assert!(
+        matches!(
+          error,
+          MuxError::Backend {
+            refusal: FfmpegMuxRefusal::Ogg {
+              rule: OggRule::Packet(OggPacketRule::Gap { .. }),
+              ..
+            },
+            ..
+          }
+        ),
+        "{:?}",
+        error.map_packet(drop)
+      );
       assert_eq!(spent, 0, "a refusal allocated");
       return;
     }
   }
-  panic!("the premise: a millisecond lands between two samples");
+  panic!("the premise: a packet 3 ms late is a gap");
+}
+
+/// `p`, its times `by` milliseconds later: a packet of a Matroska source.
+fn nudged(
+  p: AudioTrackPacket<Ffmpeg, FfmpegBytes>,
+  by: i64,
+) -> AudioTrackPacket<Ffmpeg, FfmpegBytes> {
+  let (track, p) = p.into_parts();
+  let later = |time: Option<Timestamp>| time.map(|t| Timestamp::new(t.pts() + by, t.timebase()));
+  let (pts, dts, duration, flags) = (later(p.pts()), later(p.dts()), p.duration(), p.flags());
+  let (data, extra) = p.into_parts();
+  AudioTrackPacket::new(
+    track,
+    DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
+      .with_pts(pts)
+      .with_dts(dts)
+      .with_duration(duration)
+      .with_flags(flags),
+  )
 }
 
 /// A 16×16 PNG, to attach.
@@ -1840,4 +1833,211 @@ fn o11_a_packet_the_table_does_not_take_is_refused_by_name() {
       .expect("written");
   }
   muxer.finish().expect("finished");
+}
+
+/// 44.1 kHz stereo of `codec`, encoded straight into Matroska at `name`:
+/// FFmpeg counts each packet's time in samples, and Matroska keeps it at
+/// the nearest millisecond — the encoder's first Vorbis packet at -23 ms,
+/// 1024 samples before zero.
+fn encoded_ms_mkv(corpus: &Corpus, codec: &str, name: &str) -> PathBuf {
+  let mkv = at(corpus, name);
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=1.21",
+    "-c:a",
+    codec,
+    "-strict",
+    "-2",
+    "-ac",
+    "2",
+    text(&mkv),
+  ]);
+  mkv
+}
+
+fn vorbis_ms_mkv(corpus: &Corpus, name: &str) -> PathBuf {
+  encoded_ms_mkv(corpus, "vorbis", name)
+}
+
+/// Each timed stream's packets as FFmpeg's demuxer reads them, each time
+/// and duration at the nearest millisecond, and its bytes' length.
+/// A packet's bytes' length, and its time and duration at the nearest
+/// millisecond.
+type InMillis = (usize, Option<i64>, Option<i64>);
+
+fn in_millis(read: &FfmpegRead) -> Vec<Vec<InMillis>> {
+  let ms = |instant: Instant| {
+    // seconds `n / d`, at the nearest millisecond, half up.
+    let Instant(n, d) = instant;
+    i64::try_from((2 * n * 1000 + d).div_euclid(2 * d)).expect("a time")
+  };
+  read
+    .streams
+    .iter()
+    .filter(|stream| stream.kind != TrackKind::Attachment && !stream.packets.is_empty())
+    .map(|stream| {
+      stream
+        .packets
+        .iter()
+        .map(|read| (read.bytes.len(), read.pts.map(ms), read.duration.map(ms)))
+        .collect()
+    })
+    .collect()
+}
+
+/// Writes `source`'s audio into `container` at `target`, the packet
+/// `nudge` names moved by its milliseconds: the report, or the refusal.
+fn write_nudged(
+  source: &Path,
+  container: &str,
+  target: &Path,
+  nudge: Option<(usize, i64)>,
+) -> Result<MuxReport, MuxError<mediaencode_ffmpeg::MuxFault, FfmpegMuxRefusal, ()>> {
+  let (table, _, timed) = read_source(source);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    File::create(target).expect("create"),
+    ContainerName::new(container),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("the table is one the container holds");
+  for (nth, packet) in timed.into_iter().enumerate() {
+    let DemuxedPacket::Audio(p) = packet else {
+      panic!("an audio source");
+    };
+    let p = match nudge {
+      Some((at, by)) if at == nth => nudged(p, by),
+      _ => p,
+    };
+    muxer
+      .write_audio(p)
+      .map_err(|error| error.map_packet(drop))?;
+  }
+  let (_, report) = muxer.finish_into_sink().map_err(MuxError::Fault)?;
+  Ok(report)
+}
+
+/// **O12 — a millisecond clock over 44.1 kHz audio is written by the
+/// samples, and reads back in its own milliseconds.** Vorbis and FLAC at
+/// 44.1 kHz from Matroska, which counts milliseconds — a tick no sample
+/// lands on: each packet is placed by the running count of samples, and
+/// its time agrees with that count at the millisecond, so it is written,
+/// nothing is reported of its times, and FFmpeg's demuxer reads every
+/// packet's time and duration back in the same millisecond as the
+/// source's.
+///
+/// Controls: one packet 3 ms late, or 1 ms — a gap Ogg audio does not
+/// carry — is refused by name, oggoat's [`OggPacketRule::Gap`] with the
+/// count it expected; 3 ms early, [`OggPacketRule::Overlap`]. And the law's own
+/// judge: the copy read against a source one packet of which is a
+/// millisecond off fails it.
+#[test]
+fn o12_a_millisecond_clock_over_44100_is_written_by_the_samples() {
+  let Some(corpus) = Corpus::new() else { return };
+  for name in ["vorbis", "flac"] {
+    let mkv = encoded_ms_mkv(&corpus, name, &format!("o12-{name}.mkv"));
+    let copy = at(&corpus, &format!("o12-{name}.oga"));
+    let report = write_nudged(&mkv, "oga", &copy, None)
+      .unwrap_or_else(|error| panic!("{name}: written whole: {error:?}"));
+    assert!(
+      !report.uncarried().iter().any(|line| matches!(
+        line,
+        Uncarried::Rewritten { .. }
+          | Uncarried::Ogg {
+            loss: OggLoss::FrameDurations,
+            ..
+          }
+      )),
+      "{name}: {report:?}"
+    );
+    let source = in_millis(&ffmpeg_reads(&mkv));
+    let read = in_millis(&ffmpeg_reads(&copy));
+    assert_eq!(
+      read, source,
+      "{name}: read back in the source's milliseconds"
+    );
+    assert!(
+      source[0].len() > 20,
+      "{name}: the premise, a stream of packets"
+    );
+
+    // The premise: the source's milliseconds are no sample's.
+    let packets = &ffmpeg_reads(&mkv).streams[0].packets;
+    assert!(
+      packets
+        .iter()
+        .any(|read| read.pts.is_some_and(|Instant(n, d)| (n * 44_100) % d != 0)),
+      "{name}: a millisecond no sample lands on"
+    );
+
+    // The judge's control: one packet's time a millisecond off.
+    let mut off = source.clone();
+    off[0][7].1 = off[0][7].1.map(|ms| ms + 1);
+    assert_ne!(read, off, "{name}: the judge catches a millisecond");
+
+    // Controls: a packet 3 ms late, 3 ms early, and a millisecond late —
+    // the tick the samples do not round to.
+    for (by, gap) in [(3, true), (-3, false), (1, true)] {
+      let target = at(&corpus, &format!("o12-{name}-{by}.oga"));
+      let refused = write_nudged(&mkv, "oga", &target, Some((12, by)))
+        .expect_err("a time the samples do not count is refused");
+      let rule = match refused {
+        MuxError::Backend {
+          refusal:
+            FfmpegMuxRefusal::Ogg {
+              track: Some(track),
+              rule: OggRule::Packet(rule),
+            },
+          ..
+        } if track.get() == 0 => rule,
+        other => panic!("{name} {by}: {other:?}"),
+      };
+      match (gap, rule) {
+        (true, OggPacketRule::Gap { expected, offered })
+        | (false, OggPacketRule::Overlap { expected, offered }) => {
+          // The count expected is the samples before the packet, whose
+          // millisecond is the packet's own; the time offered is 3 ms
+          // off it.
+          let at_ms = |samples: i64| (2 * samples * 1000 + 44_100).div_euclid(2 * 44_100);
+          assert_eq!(at_ms(expected), source[0][12].1.expect("a time"), "{name}");
+          assert_eq!(at_ms(offered) - at_ms(expected), by, "{name}");
+        }
+        (_, rule) => panic!("{name} {by}: {rule:?}"),
+      }
+    }
+  }
+
+  // Control, of the source's own: Vorbis copied into Matroska from Ogg
+  // by FFmpeg's command line, which counts a copied audio packet's time
+  // into milliseconds otherwise than at the nearest — the fourth packet,
+  // 69.66 ms of samples from the first, at 69 — so FFmpeg's reader of
+  // the Ogg written would read it a millisecond later than the source
+  // states. Refused by name at the first such packet: the count of
+  // samples expected, and the tick the time lands nearest.
+  let copied = at(&corpus, "o12-copied.mkv");
+  ffmpeg(&[
+    "-i",
+    text(&vorbis_ogg(&corpus)),
+    "-c",
+    "copy",
+    text(&copied),
+  ]);
+  let refused = write_nudged(&copied, "oga", &at(&corpus, "o12-copied.oga"), None)
+    .expect_err("a time the samples do not count is refused");
+  assert!(
+    matches!(
+      refused,
+      MuxError::Backend {
+        refusal: FfmpegMuxRefusal::Ogg {
+          rule: OggRule::Packet(OggPacketRule::Overlap { .. }),
+          ..
+        },
+        ..
+      }
+    ),
+    "{refused:?}"
+  );
 }

@@ -24,15 +24,22 @@
 //!
 //! Every packet's times are counted in its stream's clock — Opus's 48 kHz,
 //! the sample rate of Vorbis and FLAC, the frame rate of Theora and VP8 —
-//! which is not the track's. An audio packet's must land on it exactly: an
-//! Ogg audio stream's positions state its samples, and a time between two
-//! of them is refused ([`FfmpegMuxRefusal::ClockInexact`]). A video frame's
-//! is counted at the nearest tick, as libavformat counts every container's
-//! in its stream's time base, and reported once a track where that moves
-//! one ([`Rewrite::TimesRounded`]). A packet's duration is its own, and an
-//! end trim — skip-samples side data's — is the duration it states, as
-//! FFmpeg's encoders and readers state it: the side data itself is not
-//! written, and is not lost. Any other kind of packet side data is not
+//! which is not the track's, by the rule both roads share ([the clock
+//! rule](super#the-clock-rule)). An audio packet is placed where the one
+//! before it ended, the stream's running count of samples, and its time
+//! and duration are judged against that count and the samples it holds
+//! at the precision of the track's clock: one that agrees is written at
+//! the count, and nothing is reported; one that does not is refused by
+//! name — oggoat's [`OggPacketRule::Gap`](super::OggPacketRule::Gap) or
+//! [`Overlap`](super::OggPacketRule::Overlap), as an Ogg audio stream
+//! carries neither, or [`FfmpegMuxRefusal::ClockInexact`] where the time
+//! lands on no tick of the stream's clock. A frame of video is written at
+//! the tick of its frame rate its time agrees with; one between two ticks
+//! is refused ([`FfmpegMuxRefusal::ClockInexact`]), never rounded. A
+//! duration shorter than the samples a packet holds is an end trim — the
+//! duration skip-samples side data states, as FFmpeg's encoders and
+//! readers state it: the side data itself is not written, and is not
+//! lost. Any other kind of packet side data is not
 //! written, reported once a track and kind ([`Uncarried::SideData`]).
 
 use std::io::{Seek, Write};
@@ -56,18 +63,19 @@ use mediaio_ffmpeg::{
 };
 use oggoat::{
   comment::{Chapter as OggChapter, Comment},
-  mapping::{Packet, flac, opus, theora, vorbis, vp8},
+  mapping::{Packet, Placed, flac, opus, theora, vorbis, vp8},
   mux::{Codec, Muxer as OggWriter, Options, Track},
   page::Serial,
 };
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Counted, Face, GoatSink, count, cover_mime,
+  Face, GoatSink, Offered, count, cover_mime, first_start,
   ogg_rules::{OggLoss, OggOpenRule, OggRule},
+  on_clock, ticks_of,
 };
 use crate::mux::{
-  ContainerName, FfmpegMuxRefusal, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal, Rewrite,
+  ContainerName, FfmpegMuxRefusal, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
   SideDataFate, Uncarried, media_type_agrees, stream_extradata,
 };
 
@@ -123,12 +131,62 @@ struct Stream {
   writer: usize,
   /// The stream's clock.
   clock: Timebase,
-  /// Whether a time between two ticks is counted at the nearest: video's.
-  rounds: bool,
-  /// Whether a rounded time was reported.
-  rounded: bool,
+  /// An audio stream's timeline, as the writer's own stands: what places
+  /// a packet, and counts its samples, before the writer is asked.
+  /// `None` of video.
+  timeline: Option<Timeline>,
+  /// Where the last packet ended, in the stream's ticks: the running
+  /// count of an audio stream's samples. `None` before the first packet,
+  /// and of video.
+  end: Option<i64>,
   /// The packet side-data kinds reported.
   sides: u64,
+}
+
+/// An audio stream's timeline: oggoat's own rule, which the writer runs
+/// over each packet, run here first — it is pure, and copied — to count
+/// where the stream places a packet and the samples it holds.
+#[derive(Debug, Clone, Copy)]
+enum Timeline {
+  Opus(opus::Timeline),
+  Vorbis(vorbis::Timeline),
+  Flac(flac::Timeline),
+}
+
+impl Timeline {
+  /// The timeline of `codec`'s stream; `None` of video, which no count of
+  /// samples places.
+  #[cfg_attr(goat_exhaustive, deny(non_exhaustive_omitted_patterns))]
+  fn of(codec: &Codec<'_>) -> Option<Self> {
+    match codec {
+      Codec::Opus(head) => Some(Self::Opus(head.timeline())),
+      Codec::Vorbis(headers) => Some(Self::Vorbis(headers.timeline())),
+      Codec::Flac(info) => Some(Self::Flac(info.timeline())),
+      Codec::Theora(_) | Codec::Vp8(_) => None,
+      // A codec a later revision adds: judged as a frame is, against the
+      // nearest tick, and the writer's own rule judges the rest.
+      _ => None,
+    }
+  }
+
+  /// Where `packet` lies, and the timeline after it; `None` where the
+  /// writer would refuse it.
+  fn place(&self, packet: &Packet<'_>) -> Option<(Self, Placed)> {
+    match self {
+      Self::Opus(timeline) => timeline
+        .place(packet)
+        .ok()
+        .map(|(next, placed)| (Self::Opus(next), placed)),
+      Self::Vorbis(timeline) => timeline
+        .place(packet)
+        .ok()
+        .map(|(next, placed)| (Self::Vorbis(next), placed)),
+      Self::Flac(timeline) => timeline
+        .place(packet)
+        .ok()
+        .map(|(next, placed)| (Self::Flac(next), placed)),
+    }
+  }
 }
 
 /// An Ogg muxer: oggoat's writer, and the caller's sink.
@@ -149,8 +207,8 @@ pub(in crate::mux) struct OggMuxer<W> {
 }
 
 /// The most report lines one packet adds: the writer's — invisible frame
-/// times, frame durations, pages late — and a rounded time.
-const PACKET_LINES: usize = 4;
+/// times, frame durations, pages late.
+const PACKET_LINES: usize = 3;
 
 /// A codec's track, its headers borrowed from the description.
 struct Judged<'a> {
@@ -416,8 +474,8 @@ impl<W: Write + Seek> OggMuxer<W> {
       streams[entry.track.get()] = Some(Stream {
         writer: nth,
         clock,
-        rounds: entry.kind == TrackKind::Video,
-        rounded: false,
+        timeline: Timeline::of(&entry.codec),
+        end: None,
         sides: 0,
       });
       writer_tracks.push(entry.track);
@@ -550,14 +608,7 @@ impl<W: Write + Seek> OggMuxer<W> {
     offered: TrackKind,
     packet: P,
   ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, P>> {
-    let refusal = match count(
-      &self.faces,
-      track,
-      offered,
-      (None, None, None),
-      |_| None,
-      false,
-    ) {
+    let refusal = match count(&self.faces, track, offered, (None, None, None)) {
       Err(refusal) => refusal,
       // Never: no track of the table is of the kind.
       Ok(_) => Refusal::Portable(mediaencode::MuxRefusal::UnknownTrack { track }),
@@ -578,32 +629,50 @@ impl<W: Write + Seek> OggMuxer<W> {
         FfmpegMuxRefusal::OutputFailed,
       )));
     }
-    let streams = &self.streams;
-    let rounds = streams
-      .get(track.get())
-      .copied()
-      .flatten()
-      .is_some_and(|stream| stream.rounds);
-    let counted = count(
-      &self.faces,
-      track,
-      offered,
-      times,
-      |index| {
-        streams
-          .get(index)
-          .copied()
-          .flatten()
-          .map(|stream| stream.clock)
-      },
-      rounds,
-    )
-    .map_err(Failed::Refused)?;
-    let Some(stream) = self.streams[track.get()] else {
+    let Offered {
+      dts,
+      presented,
+      duration,
+    } = count(&self.faces, track, offered, times).map_err(Failed::Refused)?;
+    let Some(stream) = self.streams.get(track.get()).copied().flatten() else {
       // A track with a face has a stream.
       return Err(Failed::Refused(Refusal::Portable(
         mediaencode::MuxRefusal::UnknownTrack { track },
       )));
+    };
+    // The clock rule (see `goat`): an audio packet starts where the last
+    // ended, the time judged against that count; a frame at the tick its
+    // time lands on.
+    // The samples the packet holds, as the writer counts them, which a
+    // duration is judged against: placed at the count, or — the first
+    // packet — at its own time.
+    let held = |start: i64| {
+      stream.timeline.and_then(|timeline| {
+        timeline
+          .place(&Packet::without_duration(data, start))
+          .and_then(|(_, placed)| placed.end.checked_sub(placed.start))
+      })
+    };
+    let kept = match stream.end {
+      Some(end) => Some(end),
+      None => on_clock(presented, stream.clock, None)
+        .and_then(|(near, _)| first_start(presented, duration, held(near), stream.clock)),
+    };
+    let start = ticks_of(track, presented, stream.clock, kept).map_err(Failed::Refused)?;
+    // Counted where the stream places the packet, whatever its time: a
+    // packet's samples are its own.
+    let held = held(stream.end.unwrap_or(start));
+    let duration = match duration {
+      None => None,
+      Some(stated) => {
+        let ticks = ticks_of(track, stated, stream.clock, held).map_err(Failed::Refused)?;
+        Some(u64::try_from(ticks).map_err(|_| {
+          Failed::Refused(Refusal::Container(FfmpegMuxRefusal::NegativeDuration {
+            track,
+            duration: stated,
+          }))
+        })?)
+      }
     };
     // The side data not written, each kind once a track.
     let skip = AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
@@ -619,12 +688,6 @@ impl<W: Write + Seek> OggMuxer<W> {
       .uncarried
       .try_reserve(new_lines)
       .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
-    let Counted {
-      dts,
-      start,
-      duration,
-      rounded,
-    } = counted;
     // A frame of no duration states none: a duration of zero would state
     // that it is cut to nothing.
     let ogg_packet = match duration {
@@ -632,6 +695,10 @@ impl<W: Write + Seek> OggMuxer<W> {
       Some(duration) => Packet::new(data, start, duration),
       None => Packet::without_duration(data, start),
     };
+    // The timeline after the packet, as the writer's will stand.
+    let placed = stream
+      .timeline
+      .and_then(|timeline| timeline.place(&ogg_packet));
     let Self {
       sink,
       writer,
@@ -659,14 +726,16 @@ impl<W: Write + Seek> OggMuxer<W> {
     let state = self.streams[track.get()]
       .as_mut()
       .expect("a track with a face has a stream");
-    // Within the capacity reserved above: no allocation.
-    if rounded && !state.rounded {
-      state.rounded = true;
-      self.report.uncarried.push(Uncarried::Rewritten {
-        track,
-        rewrite: Rewrite::TimesRounded,
-      });
+    if state.timeline.is_some() {
+      // Never `None` where the writer took the packet: its rule is the
+      // same. Were it, the count is no longer known, and each later time
+      // is judged alone — the writer's rule still holds it to the last.
+      (state.timeline, state.end) = match placed {
+        Some((timeline, placed)) => (Some(timeline), Some(placed.end)),
+        None => (None, None),
+      };
     }
+    // Within the capacity reserved above: no allocation.
     if sides != 0 {
       state.sides |= sides;
       for entry in side_data {

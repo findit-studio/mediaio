@@ -42,12 +42,15 @@
 //! The stream writes no time: a reader counts every frame's time from the
 //! frames before it — 1152 samples a frame of layer II, and of layer III
 //! of MPEG-1, 576 of MPEG-2 and 2.5 — so each packet's presentation time
-//! is judged against the samples written before it, and the first packet
-//! not at its place is reported ([`Rewrite::Timeline`]), as a duration
-//! other than its frame's samples is ([`Rewrite::Durations`]). A time is
-//! at its place where it is the nearest its own clock counts the samples
-//! in, or a tick off where that clock is coarser than a sample — a
-//! Matroska millisecond.
+//! is judged against the samples written before it, by the rule both
+//! roads share ([the clock rule](super#the-clock-rule)): a time is at its
+//! place where the samples before it, at the nearest tick of the track's
+//! clock, are the time — a Matroska millisecond's of 44.1 kHz, the
+//! millisecond they round to; a clock finer than a sample's, the tick
+//! the sample lands on. A time that disagrees cannot be written — no
+//! frame states a time, and a gap is no frame — so the first packet not
+//! at its place is reported ([`Rewrite::Timeline`]), as a duration other
+//! than its frame's samples is ([`Rewrite::Durations`]).
 //!
 //! **The trim.** A stream's encoder delay and padding are the LAME tag's,
 //! made of the packets' trims as FFmpeg's writer makes them (`mp3enc.c`
@@ -91,8 +94,9 @@ use mpegoat::{
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Face, GoatSink, count, cover_mime,
+  Face, GoatSink, Offered, agrees, count, cover_mime, first_start,
   mpeg_rules::{LameRule, MpegFrameRule, MpegLoss, MpegOpenRule, MpegRule, Places},
+  on_clock,
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MP2, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
@@ -511,14 +515,7 @@ impl<W: Write + Seek> MpegMuxer<W> {
     offered: TrackKind,
     packet: P,
   ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, P>> {
-    let refusal = match count(
-      &self.faces,
-      track,
-      offered,
-      (None, None, None),
-      |_| None,
-      false,
-    ) {
+    let refusal = match count(&self.faces, track, offered, (None, None, None)) {
       Err(refusal) => refusal,
       // Never: no track of the table is of the kind.
       Ok(_) => Refusal::Portable(mediaencode::MuxRefusal::UnknownTrack { track }),
@@ -547,11 +544,36 @@ impl<W: Write + Seek> MpegMuxer<W> {
       Some(header) if opens => header.sample_rate(),
       _ => self.rate,
     };
-    let clock = sample_clock(rate);
-    let counted = count(&self.faces, track, TrackKind::Audio, times, |_| clock, true)
-      .map_err(Failed::Refused)?;
-    let (pts, _, duration) = times;
-    let presented = pts.unwrap_or(counted.dts);
+    let Offered {
+      dts,
+      presented,
+      duration,
+    } = count(&self.faces, track, TrackKind::Audio, times).map_err(Failed::Refused)?;
+    let Some(clock) = sample_clock(rate) else {
+      // A first frame of no rate the writer reads: it refuses the frame.
+      return Err(Failed::Refused(Refusal::Portable(
+        mediaencode::MuxRefusal::UnknownTrack { track },
+      )));
+    };
+    let unrepresentable = |timestamp| {
+      Failed::Refused(Refusal::Container(FfmpegMuxRefusal::Unrepresentable {
+        track,
+        timestamp,
+      }))
+    };
+    // The packet's times in the stream's samples (see the clock rule,
+    // `goat`): the presentation time at the nearest — the stream writes
+    // none, and only the first packet's, where it stands before zero, is
+    // read, as the skip — the first packet's where its end agrees with
+    // its time's; and the duration at the frame's samples where it agrees
+    // with them.
+    let samples = header.map_or(0, FrameHeader::samples);
+    let kept = if opens {
+      first_start(presented, duration, Some(i64::from(samples)), clock)
+    } else {
+      None
+    };
+    let (start, _) = on_clock(presented, clock, kept).ok_or_else(|| unrepresentable(presented))?;
     let refused =
       |rule| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::Mpeg { track, rule }));
 
@@ -562,9 +584,20 @@ impl<W: Write + Seek> MpegMuxer<W> {
       .iter()
       .find(|entry| entry.kind() == skip_kind)
       .and_then(|entry| skip_samples(entry.data()));
-    let samples = header.map_or(0, FrameHeader::samples);
+    let counted = match duration {
+      None => None,
+      Some(stated) => {
+        let (ticks, _) = on_clock(stated, clock, Some(i64::from(samples)))
+          .ok_or_else(|| unrepresentable(stated))?;
+        Some(u64::try_from(ticks).map_err(|_| {
+          Failed::Refused(Refusal::Container(FfmpegMuxRefusal::NegativeDuration {
+            track,
+            duration: stated,
+          }))
+        })?)
+      }
+    };
     let short = counted
-      .duration
       .filter(|&duration| duration < u64::from(samples))
       .map(|duration| samples - duration as u32);
     let (discard, trim) = match (stated, short) {
@@ -581,8 +614,8 @@ impl<W: Write + Seek> MpegMuxer<W> {
     let skip = if opens {
       if skipped > 0 {
         Some(skipped)
-      } else if counted.start < 0 {
-        Some(u32::try_from(-counted.start).unwrap_or(u32::MAX))
+      } else if start < 0 {
+        Some(u32::try_from(-start).unwrap_or(u32::MAX))
       } else {
         None
       }
@@ -641,24 +674,20 @@ impl<W: Write + Seek> MpegMuxer<W> {
       self.run.gapless = true;
     }
     if let Some(face) = &mut self.faces[track.get()] {
-      face.last = Some(counted.dts);
+      face.last = Some(dts);
     }
     if opens {
       self.rate = rate;
       self.run.skip = skip;
       // An encoder's first packet stands before zero by its delay.
-      self.run.start = if skipped == 0 {
-        counted.start.min(0)
-      } else {
-        0
-      };
+      self.run.start = if skipped == 0 { start.min(0) } else { 0 };
     }
     let run = &mut self.run;
     let lines = &mut self.report.uncarried;
     // Within the capacity reserved above: no allocation.
     let mut rewritten = |rewrite| lines.push(Uncarried::Rewritten { track, rewrite });
     let expected = run.start.saturating_add(run.samples);
-    if !run.timeline && !at_place(expected, rate, presented) {
+    if !run.timeline && !agrees(expected, clock, presented) {
       run.timeline = true;
       rewritten(Rewrite::Timeline);
     }
@@ -667,10 +696,10 @@ impl<W: Write + Seek> MpegMuxer<W> {
     run.trim = trim;
     let trimmed = self.layer == Layer::III;
     let durations_kept = duration.is_none_or(|duration| {
-      at_place(i64::from(samples), rate, duration)
+      agrees(i64::from(samples), clock, duration)
         || (trimmed
           && discard.is_some_and(|discard| {
-            at_place(i64::from(samples) - i64::from(discard), rate, duration)
+            agrees(i64::from(samples) - i64::from(discard), clock, duration)
           }))
     });
     if !run.durations && (!durations_kept || lost == Some(Trim::Duration)) {
@@ -802,24 +831,6 @@ fn skip_samples(data: &[u8]) -> Option<(u32, u32)> {
 fn sample_clock(rate: u32) -> Option<Timebase> {
   let ticks = core::num::NonZeroI32::new(i32::try_from(rate).ok()?)?;
   Some(Timebase::new(1, ticks))
-}
-
-/// Whether `at`, a time of its own clock, is where `samples` of a stream
-/// of `rate` lie: the nearest its clock counts them in, or a tick off
-/// where its tick is longer than a sample.
-fn at_place(samples: i64, rate: u32, at: Timestamp) -> bool {
-  let Some(clock) = sample_clock(rate) else {
-    return false;
-  };
-  let base = at.timebase();
-  let Some(nearest) = clock.checked_rescale_with(samples, base, Rounding::Nearest) else {
-    return false;
-  };
-  // A tick of `base` is `num / den` seconds; longer than a sample where
-  // `num × rate > den`.
-  let coarse = i64::from(base.num()) * i64::from(rate) > i64::from(base.den().get());
-  let slack = i64::from(coarse);
-  (at.pts() - nearest).abs() <= slack
 }
 
 /// Room for `more` entries, asked for fallibly at open.
