@@ -18,8 +18,8 @@ use std::{
 use mediadecode::{
   Timebase, Timestamp,
   demuxer::{
-    AudioTrackPacket, DemuxAudioPacket, DemuxVideoPacket, DemuxedPacket, Demuxer, TrackDisposition,
-    TrackIndex, TrackKind, VideoTrackPacket,
+    AudioTrackPacket, DataTrackPacket, DemuxAudioPacket, DemuxVideoPacket, DemuxedPacket, Demuxer,
+    SubtitleTrackPacket, TrackDisposition, TrackIndex, TrackKind, VideoTrackPacket,
   },
 };
 use mediadecode_ffmpeg::{CodecId, Ffmpeg, FfmpegOwnedDemuxer};
@@ -1638,10 +1638,54 @@ fn o10_the_tables_refusals_and_losses_are_named_at_open() {
   );
 }
 
+/// The first subtitle packet and the first data packet FFmpeg reads: a
+/// SubRip cue from Matroska, a timecode from MOV.
+fn subtitle_and_data(
+  corpus: &Corpus,
+) -> (
+  SubtitleTrackPacket<Ffmpeg, FfmpegBytes>,
+  DataTrackPacket<Ffmpeg, FfmpegBytes>,
+) {
+  let srt = at(corpus, "cue.srt");
+  std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:00,500\nA cue\n").expect("the cue");
+  let cue = at(corpus, "cue.mkv");
+  ffmpeg(&["-i", text(&srt), "-c", "copy", text(&cue)]);
+  let timecode = at(corpus, "timecode.mov");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=64x48:rate=25:duration=0.2",
+    "-c:v",
+    "mpeg4",
+    "-timecode",
+    "00:00:00:00",
+    text(&timecode),
+  ]);
+  let first = |path: &Path| {
+    let mut demuxer = FfmpegOwnedDemuxer::open(path).expect("open");
+    let mut found = Vec::new();
+    while let Some(packet) = demuxer.next_packet().expect("a packet or the end") {
+      if matches!(packet, DemuxedPacket::Subtitle(_) | DemuxedPacket::Data(_)) {
+        found.push(packet);
+      }
+    }
+    found.into_iter().next().expect("a packet of the kind")
+  };
+  let DemuxedPacket::Subtitle(subtitle) = first(&cue) else {
+    panic!("a subtitle packet");
+  };
+  let DemuxedPacket::Data(data) = first(&timecode) else {
+    panic!("a data packet");
+  };
+  (subtitle, data)
+}
+
 /// **O11 — a packet the table does not take is refused by name and
 /// handed back.** A packet on the cover's track, on a track past the
-/// table, of no decode time, and a video packet into a stream of sound:
-/// each refused by the face's own rule and handed back whole.
+/// table, of no decode time, and a video, a subtitle and a data packet
+/// into a stream of sound: each refused by the face's own rule and handed
+/// back whole, the report the open's.
 ///
 /// Control: the same packets on the audio track, timed, are written.
 #[test]
@@ -1665,7 +1709,7 @@ fn o11_a_packet_the_table_does_not_take_is_refused_by_name() {
     text(&source),
   ]);
   let (table, _, timed) = read_source(&source);
-  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+  let (mut muxer, opened) = FfmpegOwnedMuxer::open(
     Cursor::new(Vec::new()),
     ContainerName::new("oga"),
     table,
@@ -1747,6 +1791,47 @@ fn o11_a_packet_the_table_does_not_take_is_refused_by_name() {
     ),
     "{refused:?}"
   );
+  // A cue and a timecode: no track of sound takes either.
+  let (cue, timecode) = subtitle_and_data(&corpus);
+  let (_, p) = cue.into_parts();
+  let refused = muxer
+    .write_subtitle(SubtitleTrackPacket::new(TrackIndex::new(0), p))
+    .map_err(|error| error.map_packet(drop));
+  assert!(
+    matches!(
+      refused,
+      Err(MuxError::Refused {
+        refusal: MuxRefusal::KindMismatch {
+          expected: TrackKind::Audio,
+          offered: TrackKind::Subtitle,
+          ..
+        },
+        ..
+      })
+    ),
+    "{refused:?}"
+  );
+  let (_, p) = timecode.into_parts();
+  let refused = muxer
+    .write_data(DataTrackPacket::new(TrackIndex::new(0), p))
+    .map_err(|error| error.map_packet(drop));
+  assert!(
+    matches!(
+      refused,
+      Err(MuxError::Refused {
+        refusal: MuxRefusal::KindMismatch {
+          expected: TrackKind::Audio,
+          offered: TrackKind::Data,
+          ..
+        },
+        ..
+      })
+    ),
+    "{refused:?}"
+  );
+  // Nothing refused is reported: the report is the open's.
+  assert_eq!(muxer.report(), &opened);
+  assert_eq!(muxer.container().as_str(), "oga");
   // Control: the packets on their own track, timed, are written.
   for packet in audio {
     muxer
