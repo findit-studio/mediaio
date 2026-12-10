@@ -111,7 +111,8 @@ fn array(unit: &[u8]) -> Option<usize> {
 ///   level the highest of the highest tier; the frame-only and multilayer
 ///   flags those every one sets; the general constraint information, the
 ///   sub-layers' levels and the sub-profiles the last one's
-///   (`vvcc_update_ptl`, 84–141);
+///   (`vvcc_update_ptl`, 84–176) — but a VPS's that writes no profile and
+///   tier, below;
 /// - **the sub-layers**: the most any VPS or SPS declares; **the chroma
 ///   format and the bit depth**: the last SPS's; **the picture's size**:
 ///   the largest any SPS declares;
@@ -167,6 +168,21 @@ fn array(unit: &[u8]) -> Option<usize> {
 /// Neither is reached by a stream whose parameter sets write no general
 /// constraint information and no sub-layer level, which is what VVenC
 /// writes by default.
+///
+/// # The standard's reading, where it is not FFmpeg's
+///
+/// Where FFmpeg's writer reads a parameter set otherwise than H.266 writes
+/// it, the record holds what the stream says ([the module](super)'s
+/// table): a VPS of one layer or one sub-layer, whose
+/// `vps_default_ptl_dpb_hrd_max_tid_flag` is inferred 1; and a VPS's
+/// profile, tier and level that writes no profile and tier
+/// (`vps_pt_present_flag` 0), whose profile, tier and general constraint
+/// information are the one before it's (7.4.3.3), and its sub-profiles,
+/// written with them alone (7.3.3.1): the record keeps that one's,
+/// folded just before it, where FFmpeg's writer folds the structure as of
+/// no constraint information — a byte of zeros — and of sub-profiles of 0
+/// (`vvc.c` 133–140, 168–174). Only a VPS of more than one profile, tier
+/// and level reaches the last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vvcc<'a> {
   config: &'a [u8],
@@ -356,15 +372,23 @@ impl<'a> Vvcc<'a> {
   }
 
   /// `profile_tier_level(profile, max_tid)` (H.266, 7.3.3.1), folded into
-  /// the record's as `vvcc_update_ptl` folds it (`vvc.c` 84–176).
+  /// the record's as `vvcc_update_ptl` folds it (`vvc.c` 84–176) — but a
+  /// VPS's whose profile and tier are not written (`vps_pt_present_flag`
+  /// 0), whose profile, tier and general constraint information are the
+  /// one before it's (7.4.3.3), its sub-profiles too, written with them
+  /// alone: the record holds that one's, folded just before it, and keeps
+  /// them, where FFmpeg folds the structure as of no constraint
+  /// information and of sub-profiles of 0 (`vvc.c` 133–140, 168–174) — a
+  /// row of [the module](super)'s table.
   fn profile_tier_level(
     &mut self,
     bits: &mut Bits<'_>,
     profile_present: bool,
     max_tid: u32,
   ) -> Result<(), Stop> {
-    // general_profile_idc and general_tier_flag: none, and so 0, where the
-    // profile and tier are not written.
+    // general_profile_idc and general_tier_flag: the one before it's where
+    // the profile and tier are not written, which the record has folded,
+    // and so 0 here, which leaves its highest as it is.
     let (profile, tier) = if profile_present {
       (bits.bits(7)? as u8, bits.bits(1)? as u8)
     } else {
@@ -411,11 +435,14 @@ impl<'a> Vvcc<'a> {
     self.frame_only &= frame_only;
     self.multilayer &= multilayer;
     // The last one's constraint information, to its last byte's end: a
-    // byte of zeros where it writes none.
-    (self.constraint_bytes, self.constraints) = match constraints {
-      Some(field) => (field.at.div_ceil(8), field.bytes),
-      None => (1, [0; CONSTRAINT_BYTES_MOST]),
-    };
+    // byte of zeros where it writes none; the one before it's, held, where
+    // its profile and tier are not written.
+    if profile_present {
+      (self.constraint_bytes, self.constraints) = match constraints {
+        Some(field) => (field.at.div_ceil(8), field.bytes),
+        None => (1, [0; CONSTRAINT_BYTES_MOST]),
+      };
+    }
     // The last one's sub-layer levels, of the sub-layers the record has
     // counted so far; those above them written by none.
     let counted = usize::from(self.sub_layers).saturating_sub(1);
@@ -423,12 +450,12 @@ impl<'a> Vvcc<'a> {
     self.sub_layer_levels[..counted].copy_from_slice(&levels[..counted]);
 
     // ptl_num_sub_profiles and general_sub_profile_idc: the most any wrote,
-    // and the last one's values — zeros past those it wrote.
-    let count = if profile_present {
-      bits.bits(8)? as u8
-    } else {
-      0
-    };
+    // and the last one's values — zeros past those it wrote; the one
+    // before it's, held, where its profile and tier are not written.
+    if !profile_present {
+      return Ok(());
+    }
+    let count = bits.bits(8)? as u8;
     self.sub_profile_count = self.sub_profile_count.max(count);
     for (index, sub_profile) in self.sub_profiles[..usize::from(self.sub_profile_count)]
       .iter_mut()

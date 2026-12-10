@@ -2111,6 +2111,78 @@ fn vvcc_general_constraint_information_is_read_past_in_place() {
   }
 }
 
+/// A VVC VPS of two layers, each its own output layer set, of two
+/// sub-layers, and of two profiles, tiers and levels of the lowest
+/// sub-layer alone (H.266, 7.3.2.3): the first [`vvc_ptl`]'s of `gci` and
+/// `sub_profiles`; the second the same where `stated`, else of its level
+/// and two flags alone (`vps_pt_present_flag` 0).
+fn vvc_vps_of_two(gci: Option<Gci>, sub_profiles: &[u32], stated: bool) -> Vec<u8> {
+  // Its id, its layers and sub-layers less one;
+  // `vps_default_ptl_dpb_hrd_max_tid_flag` 0, the layers all independent;
+  // their ids; each an output layer set; two profiles, tiers and levels,
+  // each of `vps_ptl_max_tid` 0, the second's `vps_pt_present_flag` before.
+  let syntax = Syntax::default()
+    .u(1, 4)
+    .u(1, 6)
+    .u(1, 3)
+    .u(0, 1)
+    .u(1, 1)
+    .u(0, 6)
+    .u(1, 6)
+    .u(1, 1)
+    .u(1, 8)
+    .u(0, 3)
+    .u(u64::from(stated), 1)
+    .u(0, 3)
+    .aligned();
+  let syntax = vvc_ptl(syntax, gci, &[], sub_profiles);
+  let syntax = if stated {
+    vvc_ptl(syntax, gci, &[], sub_profiles)
+  } else {
+    // Level 3.1, frame only, not multilayer; no sub-layer's level.
+    syntax.u(51, 8).u(1, 1).u(0, 1).aligned()
+  };
+  unit(&vvc_header(14), syntax.u(0, 8))
+}
+
+/// **A VPS's profile, tier and level that writes no profile and tier is
+/// the one before it's** (H.266, 7.4.3.3: of `vps_pt_present_flag` 0, its
+/// profile, tier and general constraint information are inferred to be
+/// the one before it's; its sub-profiles are written with them alone,
+/// 7.3.3.1; review 2, 15). A VPS of two, the second of no profile and tier,
+/// makes the record of the VPS whose second states the first's — of no
+/// constraint information and of none, each of `GCIS`, of no sub-profile
+/// and of two — but for the VPS its array holds: its fields before the
+/// arrays one, where FFmpeg's writer folds the second as of no constraint
+/// information and of sub-profiles of 0 (`vvc.c` 133–140, 168–174).
+///
+/// PLANT: the structure folded as FFmpeg folds it — the record's constraint
+/// information none, its sub-profiles 0.
+#[test]
+fn vvcc_a_vps_profile_tier_level_of_no_profile_is_the_one_before_its() {
+  let sps = VvcSps::PLAIN.unit();
+  let gcis = core::iter::once(None).chain(GCIS.iter().copied().map(Some));
+  for gci in gcis {
+    for sub_profiles in [&[][..], &[7, 0x8000_0001]] {
+      // The record's fields before its arrays: of an array a unit, each
+      // its type's byte, its count's two and its length's two.
+      let fields = |stated| {
+        let vps = vvc_vps_of_two(gci, sub_profiles, stated);
+        let units: [&[u8]; 3] = [&vps, &sps, VVC_PPS];
+        let mut record = vvcc_of(&units).expect("a record");
+        let arrays: usize = 1 + units.iter().map(|unit| 5 + unit.len()).sum::<usize>();
+        record.truncate(record.len() - arrays);
+        record
+      };
+      assert_eq!(
+        fields(false),
+        fields(true),
+        "{gci:?}, sub-profiles {sub_profiles:?}"
+      );
+    }
+  }
+}
+
 /// **The largest frame of a `vvcC`** — general constraint information of
 /// 255 additional bits, 43 bytes of it; six sub-layers' levels; 255
 /// sub-profiles; an array of each of the six kinds — is 1 101 bytes, and

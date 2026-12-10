@@ -762,7 +762,9 @@
 //! pure layer holds the standard and FFmpeg's writer does not
 //! (`mediaspine::nal::record`) — HEVC's HRD parameters of a fixed picture
 //! rate and its `min_spatial_segmentation_idc` of 4096, VVC's VPS of one
-//! layer or one sub-layer, VVC's sub-layers' level flags, written as
+//! layer or one sub-layer, VVC's VPS's profile, tier and level of no
+//! profile and tier, whose constraint information and sub-profiles are
+//! the one before it's, VVC's sub-layers' level flags, written as
 //! FFmpeg's own readers read them (L255), and VVC's general constraint
 //! information, written as 14496-15 lays it out and read past in place by
 //! FFmpeg's readers (L256) — the record is not the conversion's, and the
