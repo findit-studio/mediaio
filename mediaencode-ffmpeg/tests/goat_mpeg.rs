@@ -95,6 +95,11 @@ fn tools(encoder: &str) -> bool {
     .unwrap_or(false);
   let mpg123 = Command::new("mpg123").arg("--version").output().is_ok();
   if !(has && mpg123) {
+    // CI installs both: there a missing reader is a failure, not a skip.
+    assert!(
+      std::env::var_os("CI").is_none(),
+      "ffmpeg's {encoder} encoder or mpg123 is missing"
+    );
     eprintln!("skipped: ffmpeg's {encoder} encoder or mpg123 is missing");
   }
   has && mpg123
