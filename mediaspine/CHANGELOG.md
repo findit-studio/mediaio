@@ -53,14 +53,18 @@ Its versions are its own: they do not move with the rest of the family's.
   same configuration (FFmpeg 9.0.2), held to it on x264's, x265's,
   VideoToolbox's and VVenC's output. Where that writer reads a field
   otherwise than the standard writes it, or writes one otherwise than
-  14496-15 lays it out, the record holds the standard — seven cases,
+  14496-15 lays it out, the record holds the standard — eight cases,
   tabled in the module, and there the record is not FFmpeg's byte for
   byte: HEVC's HRD parameters of a fixed picture rate, an HEVC SPS of 32
   long-term reference pictures, an HEVC `min_spatial_segmentation_idc` of
-  4096, a VVC VPS of one layer or one sub-layer, a VVC VPS's profile,
-  tier and level that writes no profile and tier, whose general
-  constraint information and sub-profiles are the one before it's, which
-  FFmpeg's writer folds as none and as zeros; VVC's sub-layer level
+  4096, a VVC VPS of one layer or one sub-layer, a VVC SPS of subpictures
+  — whose positions FFmpeg's writer counts in 31 bits each, of
+  `AV_CEIL_RSHIFT` of an `unsigned`, reading the bit depth out of place,
+  where H.266 codes them in Ceil(Log2) of the picture's columns and rows
+  and FFmpeg's own CBS reads them so — a VVC VPS's profile, tier and level
+  that writes no profile and tier, whose general constraint information
+  and sub-profiles are the one before it's, which FFmpeg's writer folds
+  as none and as zeros; VVC's sub-layer level
   flags, written from the high bit down as 14496-15's `VvcPTLRecord`
   writes them and FFmpeg's readers read them, where FFmpeg's writer sets
   them at the low bits — so that, but where the flags' count comes out

@@ -762,28 +762,34 @@
 //! pure layer holds the standard and FFmpeg's writer does not
 //! (`mediaspine::nal::record`) — HEVC's HRD parameters of a fixed picture
 //! rate and its `min_spatial_segmentation_idc` of 4096, VVC's VPS of one
-//! layer or one sub-layer, VVC's VPS's profile, tier and level of no
-//! profile and tier, whose constraint information and sub-profiles are
-//! the one before it's, VVC's sub-layers' level flags, written as
-//! FFmpeg's own readers read them (L255), and VVC's general constraint
-//! information, written as 14496-15 lays it out and read past in place by
-//! FFmpeg's readers (L256) — the record is not the conversion's, and the
-//! file holds it as this muxer made it: `hvcC`'s writer reads its fields
-//! back as they are, and `vvcC`'s writes it as it is. HEVC's is as long as
-//! the conversion's; VVC's of a one-layer VPS is of another length where
-//! the conversion reads its profile, tier and level otherwise, and so is
+//! layer or one sub-layer, VVC's SPS of subpictures, whose bit depth
+//! FFmpeg's writer reads out of place (L257), VVC's VPS's profile, tier
+//! and level of no profile and tier, whose constraint information and
+//! sub-profiles are the one before it's, VVC's sub-layers' level
+//! flags, written as FFmpeg's own readers read them (L255), and VVC's
+//! general constraint information, written as 14496-15 lays it out and
+//! read past in place by FFmpeg's readers (L256) — the record is not the
+//! conversion's, and the file holds it as this muxer made it: `hvcC`'s
+//! writer reads its fields back as they are, and `vvcC`'s writes it as it
+//! is. HEVC's is as long as the conversion's, and so is VVC's of
+//! subpictures; VVC's of a one-layer VPS is of another length where the
+//! conversion reads its profile, tier and level otherwise, and so is
 //! VVC's of general constraint information — `num_bytes_constraint_info`
 //! bytes of it, where the conversion's are nine — and the write audit
-//! expects the record's own. An SPS of
-//! 32 long-term reference pictures, which the standard allows and the pure
-//! layer takes, is taken in MP4, FLV and Matroska alike (L115j): `hvcC`'s
-//! writer refuses it only as it parses Annex B (`hevc.c` 749–751), which
-//! it is not handed. Where the open's hook leaves libavformat its
-//! conversion, MP4 and FLV refuse it as before. A configuration of fewer
-//! than 6 bytes, which `hvcC`'s and `vvcC`'s writers refuse unread, is
-//! never made a record of, though it holds no unit the pure layer
-//! refuses: left to the writer, and refused in every container, at open
-//! and as a packet's new extradata (L115a).
+//! expects the record's own. What FFmpeg's misreading alone refuses, or
+//! corrupts, is taken: an SPS of 32 long-term reference pictures, which
+//! the standard allows and the pure layer takes, in MP4, FLV and Matroska
+//! alike (L115j) — `hvcC`'s writer refuses it only as it parses Annex B
+//! (`hevc.c` 749–751), which it is not handed; and an SPS of subpictures
+//! FFmpeg reads a bit depth past `vvcC`'s 3 bits of, which its writer
+//! cuts to them (`vvc.c` 711) and this muxer refuses (L193), in all three
+//! too, Matroska judging a track of these records of the record its
+//! writer is handed, as MP4 and FLV do (L257). Where the open's hook leaves
+//! libavformat its conversion, they are refused as before. A configuration
+//! of fewer than 6 bytes, which `hvcC`'s and `vvcC`'s writers refuse
+//! unread, is never made a record of, though it holds no unit the pure
+//! layer refuses: left to the writer, and refused in every container, at
+//! open and as a packet's new extradata (L115a).
 //!
 //! **R20's rulings** (the coordinator's, under the class rules ruled
 //! before). **r1, the write-failure poison:** a write that failed — the
@@ -1313,7 +1319,7 @@
 //! | | | more than 16 VPSs; no SPS or more than 16; no PPS or more than 64 (683–688) | a | refused — L116c–e |
 //! | | | a VPS or SPS of eight sub-layers, which the standard caps at seven: arrays indexed past their end, the 3-bit count wrapped (146–150, 208–216, 706) | b | not refused |
 //! | | | where a VPS is parsed or an SPS states its profile, tier and level — the record then writing them and the fields beside: the last SPS's bit depth less 8 past 7, sixteen bits, written in 3 bits; the SPSs' largest picture past 65 535, `uint16_t`s written in 16 bits, which H.266's level 15.5 allows (333–416; 711, 767–771; R21, census R20-5) | a | refused — L193 |
-//! | | | an SPS of subpictures: their positions counted of `AV_CEIL_RSHIFT` of an `unsigned` width, whose negation shifts as unsigned (383–388), so that the bits FFmpeg skips are not the ones H.266 codes, and the fields after them read where FFmpeg reads them | — | mirrored as FFmpeg reads it ([`records`]) — the unit law |
+//! | | | an SPS of subpictures: their positions counted of `AV_CEIL_RSHIFT` of an `unsigned` width, whose negation shifts as unsigned (383–388), so that the bits FFmpeg skips are not the ones H.266 codes, and the fields after them read where FFmpeg reads them | — | where libavformat converts, mirrored as FFmpeg reads it ([`records`]) — a bit depth past 3 bits refused, in Matroska too; of a record this muxer makes, read as H.266 codes it, and taken in every container — L257 |
 //! | | | an SPS of a subpicture id length past 16, which the standard caps, or that runs out before the fields the record writes | b | not refused |
 //! | `ff_isom_write_evcc` (`evc.c` 298–385) | MP4's `evcC` (1676–1691) | fewer than 8 bytes | a | refused — L117a |
 //! | | | an `evcC`, of version 1 | — | written as it is |
@@ -18247,8 +18253,9 @@ fn webm_stereo_mode_refused(ticket: &CodecTicket) -> bool {
 /// data's parsers' (`matroskaenc.c` 1160–1180): what they answer success
 /// of and write otherwise — an HEVC record whose array runs past it, an
 /// HEVC or VVC unit past its 16-bit length, a VVC count wrapped — is
-/// refused here. MP4's track whose records are this muxer's (`own`) is
-/// judged of the record its writer is handed ([`handed_writes`]). A
+/// refused here. A track whose records are this muxer's (`own`), MP4's and
+/// Matroska's, is judged of the record its writer is handed
+/// ([`handed_writes`]). A
 /// missing configuration is [`configuration_missing`]'s; FLV's are
 /// [`audited_refusal`]'s.
 fn configuration_invalid(
@@ -18258,24 +18265,33 @@ fn configuration_invalid(
   extradata: &[u8],
 ) -> bool {
   if family == Family::Matroska {
-    // Judged of the Annex B whoever makes the record. What Matroska
-    // refuses is what the writer corrupts on that road — a unit past its
-    // 16-bit length, a count wrapped, a bit depth past its 3 bits, a
-    // picture past `vvcC`'s 16 — each of which the pure layer refuses by
-    // name ([`RecordError`]), so that no record this muxer makes is refused
-    // here; and a unit of a layer above the base leaves the track to
-    // libavformat.
-    let wrote = if codec == CodecId::HEVC {
-      records::hvcc(extradata, false)
-    } else if codec == CodecId::VVC {
-      records::vvcc(extradata)
-    } else {
-      Wrote::Whole
+    // Judged of what the writer is handed, as MP4's ([`handed_writes`]):
+    // of a track whose records are this muxer's, the record, which
+    // `hvcC`'s writer walks and `vvcC`'s copies, reading no SPS of it; else
+    // the Annex B, whose conversion Matroska refuses where the writer
+    // corrupts it — a unit past its 16-bit length, a count wrapped, a bit
+    // depth past its 3 bits, a picture past `vvcC`'s 16 — FFmpeg's misread
+    // of a VVC SPS of subpictures among them, which the record reads as
+    // H.266 codes it (review 2, 13). So that a configuration is refused in
+    // Matroska where it is in MP4 and FLV, and taken where they take it.
+    // What the writer fails of is its header's to answer; HEVC's answer is
+    // the walk's alone, the layers it drops judged below.
+    let hevc = codec == CodecId::HEVC;
+    let wrote = match OwnRecords::made_len(own, extradata) {
+      Some(len) if hevc => Writer::Hvcc {
+        complete: false,
+        lhvc: false,
+      }
+      .writes_made(extradata, len),
+      Some(len) if codec == CodecId::VVC => Writer::Vvcc.writes_made(extradata, len),
+      _ if hevc => records::hvcc(extradata, false),
+      _ if codec == CodecId::VVC => records::vvcc(extradata),
+      _ => return false,
     };
     // HEVC: a layer's units the record skips, which Matroska writes no
     // `lhvC` of (R11, ruling 1).
     return wrote == Wrote::Corrupt
-      || (codec == CodecId::HEVC && wrote.whole() && records::hvcc_drops_layers(extradata));
+      || (hevc && wrote.whole() && records::hvcc_drops_layers(extradata));
   }
   if family != Family::Mp4 {
     return false;

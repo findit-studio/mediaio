@@ -174,7 +174,9 @@ fn array(unit: &[u8]) -> Option<usize> {
 /// Where FFmpeg's writer reads a parameter set otherwise than H.266 writes
 /// it, the record holds what the stream says ([the module](super)'s
 /// table): a VPS of one layer or one sub-layer, whose
-/// `vps_default_ptl_dpb_hrd_max_tid_flag` is inferred 1; and a VPS's
+/// `vps_default_ptl_dpb_hrd_max_tid_flag` is inferred 1; an SPS of more
+/// than one subpicture, whose positions FFmpeg counts in 31 bits each and
+/// so reads its bit depth out of place (`vvc.c` 381–388); and a VPS's
 /// profile, tier and level that writes no profile and tier
 /// (`vps_pt_present_flag` 0), whose profile, tier and general constraint
 /// information are the one before it's (7.4.3.3), and its sub-profiles,
@@ -509,7 +511,11 @@ impl<'a> Vvcc<'a> {
   /// An SPS's subpicture information (H.266, 7.3.2.4, from
   /// `sps_num_subpics_minus1` to `sps_subpic_id`), read and dropped: of a
   /// picture of `width` by `height` samples in coding tree blocks of
-  /// `2^block_bits`.
+  /// `2^block_bits`, each position in Ceil(Log2) of the picture's blocks
+  /// along its axis, as H.266 codes it and FFmpeg's CBS reads it — where
+  /// FFmpeg's writer counts 31 bits (`vvc.c` 381–388), and so reads the
+  /// bit depth after them out of place: one of the rows of
+  /// [the module](super)'s table.
   fn subpictures(
     bits: &mut Bits<'_>,
     width: u32,

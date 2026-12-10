@@ -46,15 +46,21 @@ crate moves only when it changes.
   record alone decodes (L255); and VVC's general constraint information,
   written whole as 14496-15 lays it out, the record of another length
   than the conversion's nine bytes of it, and read past in place by
-  FFmpeg's decoder and `vvc_mp4toannexb` (L256); and a VVC VPS's
-  profile, tier and level that writes no profile and tier, whose general
-  constraint information and sub-profiles H.266 infers to be the one
-  before it's, kept as that one's where FFmpeg's writer folds them as
-  none and as zeros. A configuration of fewer than 6 bytes, which
-  `hvcC`'s and `vvcC`'s writers refuse unread, is no record's: left to
-  the writer and refused, at open and as a packet's new extradata, in
-  every container, though it holds no unit the pure layer refuses
-  (L115a). A configuration no record is made of is
+  FFmpeg's decoder and `vvc_mp4toannexb` (L256); and a VVC SPS of
+  subpictures, whose positions FFmpeg's writer counts in 31 bits each
+  (`AV_CEIL_RSHIFT` of an `unsigned`, `vvc.c` 381–384) and so reads its
+  bit depth out of place, read where H.266 codes it as FFmpeg's own CBS
+  reads it — the record of the conversion's length, its bit depth the
+  stream's — and taken in Matroska as in MP4 and FLV, Matroska judging a
+  track of this muxer's records of the record its writer is handed
+  (L257); and a VVC VPS's profile, tier and level that writes no profile
+  and tier, whose general constraint information and sub-profiles H.266
+  infers to be the one before it's, kept as that one's where FFmpeg's
+  writer folds them as none and as zeros. A configuration of fewer than 6
+  bytes, which `hvcC`'s and `vvcC`'s writers refuse unread, is no
+  record's: left to the writer and refused, at open and as a packet's new
+  extradata, in every container, though it holds no unit the pure layer
+  refuses (L115a). A configuration no record is made of is
   refused by name, at open (`MuxOpenError::ConfigurationInvalid`) and as
   a packet's new extradata (`PayloadRule::NewExtradata`) — a parameter
   set that ends before the fields its record is made of among them, which

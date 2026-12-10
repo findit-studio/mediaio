@@ -27112,3 +27112,191 @@ fn l256_a_vvc_streams_general_constraint_information_is_read_past_in_place() {
     eprintln!("skip: no vvc_mp4toannexb in this libavcodec, the records not converted");
   }
 }
+
+/// A VVC SPS of a 1920 by 1080 picture in coding tree blocks of 128 — 15
+/// columns of them by 9 rows — stating its profile, tier and level, cut
+/// into two subpictures side by side, each its own, of 7 columns and of 8
+/// (`sps_num_subpics_minus1` 1; H.266, 7.3.2.4): each position coded in
+/// Ceil(Log2(15)) and Ceil(Log2(9)) bits, 4 and 4, 16 in all; ids of one
+/// bit, not mapped; a bit depth `depth` less 8. FFmpeg's writer counts 31
+/// bits a position (`vvc.c` 381–384), 124 in all, and reads past the bit
+/// depth into the bits after it, which the SPS goes on with and no record
+/// reads: ones, then an id length of one bit, no mapping, and `misread`,
+/// which it takes for the bit depth less 8.
+#[cfg(feature = "test-support")]
+fn vvc_sps_subpictures(depth: u32, misread: u32) -> Vec<u8> {
+  let ue_bits = |value: u32| 2 * (32 - (value + 1).leading_zeros()) - 1;
+  let mut syntax = Syntax::default()
+    .u(0, 4)
+    .u(0, 4)
+    .u(0, 3)
+    .u(1, 2)
+    .u(2, 2)
+    .u(1, 1)
+    // Its profile, tier and level: Main 10, of no constraint information,
+    // the alignment's zeros, no sub-profile.
+    .u(1, 7)
+    .u(0, 1)
+    .u(83, 8)
+    .u(1, 1)
+    .u(0, 1)
+    .u(0, 1)
+    .u(0, 5)
+    .u(0, 8)
+    // No gradual decoding refresh, no reference picture resampling; the
+    // picture; no conformance window.
+    .u(0, 1)
+    .u(0, 1)
+    .ue(1920)
+    .ue(1080)
+    .u(0, 1)
+    // Subpictures: two, independent, not of one size; the first's width
+    // and height less one, the second's column and row.
+    .u(1, 1)
+    .ue(1)
+    .u(1, 1)
+    .u(0, 1)
+    .u(6, 4)
+    .u(8, 4)
+    .u(7, 4)
+    .u(0, 4)
+    // Ids of one bit, not mapped; the bit depth.
+    .ue(0)
+    .u(0, 1)
+    .ue(depth);
+  for _ in 16 + 1 + 1 + ue_bits(depth)..124 {
+    syntax = syntax.u(1, 1);
+  }
+  let syntax = syntax.ue(0).u(0, 1).ue(misread).u(0, 8);
+  escaped(&[0x00, (15 << 3) | 1], &syntax.rbsp())
+}
+
+/// **L257 — a VVC SPS of subpictures is read as H.266 codes it, and taken
+/// in every container** (review 2, 13). FFmpeg's writer counts a
+/// subpicture's position in `av_ceil_log2` of `AV_CEIL_RSHIFT` of an
+/// `unsigned` width and height, whose negation shifts as unsigned — 31
+/// bits where H.266 codes Ceil(Log2) of the picture's columns and rows
+/// (`vvc.c` 332–333, 381–388) — and reads the bit depth out of place: the
+/// record reads it in place, as FFmpeg's own CBS does, of a `uint16_t`
+/// (`cbs_h266.h` 322; `cbs_h266_syntax_template.c` 1129–1132, 1137–1279),
+/// the seventh row of `mediaspine::nal::record`'s table. Two SPSs of two
+/// subpictures and a bit depth of 10 ([`vvc_sps_subpictures`]) — the CBS
+/// reads 10 of each — one of which FFmpeg's writer reads a depth of 16,
+/// which `vvcC`'s 3 bits hold not, and one a depth of 8:
+///
+/// - each taken at open and as new extradata in MP4, FLV and Matroska, by
+///   this muxer's records — Matroska judged of the record its writer is
+///   handed, as MP4 and FLV are, and not of FFmpeg's misreading;
+/// - its record read back, under each sample entry and in each container,
+///   the pure layer's, its bit depth 10;
+/// - where libavformat converts (the open's hook): the first refused by
+///   name in each, of the writer's mirror, which reads the depth as FFmpeg
+///   reads it; the second written, its record's bit depth 8 — the record
+///   FFmpeg writes, the pure layer's but for the depth.
+///
+/// PLANT: Matroska judged of the Annex B whoever makes the record (7c91ae8):
+/// the first refused in Matroska alone. The record's SPS read as FFmpeg
+/// reads its subpictures: the depths read back are FFmpeg's.
+#[cfg(feature = "test-support")]
+#[test]
+fn l257_a_vvc_sps_of_subpictures_is_read_as_h266_codes_it_in_every_container() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+  let config = |misread: u32| start_coded(&[&vvc_sps_subpictures(2, misread), &vvc_unit(16)]);
+  let cases = [
+    ("misread 16", config(8), false),
+    ("misread 8", config(0), false),
+  ];
+  vvcc_law(
+    "l257",
+    &[
+      (ContainerName::MP4, "mp4"),
+      (ContainerName::new("flv"), "flv"),
+      (ContainerName::MATROSKA, "mkv"),
+    ],
+    (&vvc_sets(0, 1, 1), true),
+    &cases,
+  );
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames) = recoded_fixture(&corpus, &start_coded(&[&vvc_unit(8)]));
+  let depth = |record: &[u8]| record[3] >> 5;
+  for (index, (name, config, _)) in cases.iter().enumerate() {
+    for (road, container, tag, complete) in roads(VVC) {
+      let what = format!("l257 {name}, {road}");
+      let table = || vec![restated(&row, VVC, config, tag, None)];
+      let write = |muxer: &mut FfmpegOwnedMuxer<File>, by: &str| {
+        for frame in &frames {
+          muxer
+            .write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone()))
+            .map_err(|error| error.map_packet(drop))
+            .unwrap_or_else(|error| panic!("{what}, {by}: a frame: {error:?}"));
+        }
+      };
+      let own = output(&corpus, &format!("l257-{index}-own.{road}"));
+      let mut muxer = muxer_into(&own, container.clone(), table());
+      assert_eq!(
+        muxer.records_made(),
+        [Some(true)],
+        "{what}: the premise: the track's records this muxer's"
+      );
+      write(&mut muxer, "own");
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      let record = table_of(&own, TrackKind::Video)
+        .remove(0)
+        .side_data()
+        .extradata()
+        .to_vec();
+      assert_eq!(
+        record,
+        pure_record(VVC, config, complete),
+        "{what}: the record read back, the pure layer's"
+      );
+      assert_eq!(depth(&record), 2, "{what}: the bit depth H.266 codes");
+
+      let converted = output(&corpus, &format!("l257-{index}-ffmpeg.{road}"));
+      let opened = FfmpegOwnedMuxer::open_hooked(
+        File::create(&converted).expect("create"),
+        container,
+        table(),
+        &[],
+        MuxOptions::new(),
+        mediaencode_ffmpeg::mux::OpenHooks::default().with_ffmpeg_conversion(),
+      );
+      if index == 0 {
+        assert!(
+          matches!(opened, Err(MuxOpenError::ConfigurationInvalid { .. })),
+          "{what}, converted: {:?}",
+          opened.map(drop)
+        );
+        continue;
+      }
+      let (mut muxer, _) = opened.unwrap_or_else(|error| panic!("{what}, converted: {error:?}"));
+      assert_eq!(
+        muxer.records_made(),
+        [None],
+        "{what}: the premise: the track's records libavformat's"
+      );
+      write(&mut muxer, "converted");
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}, converted: {fault:?}"));
+      let made = table_of(&converted, TrackKind::Video)
+        .remove(0)
+        .side_data()
+        .extradata()
+        .to_vec();
+      assert_eq!(
+        depth(&made),
+        0,
+        "{what}: the bit depth FFmpeg's writer reads"
+      );
+      let but_depth = |record: &[u8]| [&record[..3], &record[4..]].concat();
+      assert_eq!(
+        but_depth(&made),
+        but_depth(&record),
+        "{what}: FFmpeg's record, the pure layer's but for the depth"
+      );
+    }
+  }
+}
