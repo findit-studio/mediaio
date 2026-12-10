@@ -191,6 +191,27 @@ fn an_unknown_container_and_one_without_a_byte_stream_are_refused_by_name() {
   ));
 }
 
+/// **A container's name is looked up from the stack**: a name of the
+/// most bytes looked up, and one past it, are refused unknown — no muxer
+/// is named so long — and a known name in any case resolves, the longest
+/// among them.
+#[test]
+fn a_container_name_past_the_stack_buffer_is_refused_unknown() {
+  ffmpeg_next::init().expect("ffmpeg init");
+  for len in [CONTAINER_NAME_BYTES_MAX, CONTAINER_NAME_BYTES_MAX + 1] {
+    let long = "m".repeat(len);
+    assert!(
+      matches!(resolve(&long), Err(OutputError::UnknownContainer { ref name }) if *name == *long),
+      "{len}"
+    );
+  }
+  assert_eq!(resolve("OGG").expect("a muxer"), "ogg");
+  assert_eq!(
+    resolve("webm_dash_manifest").expect("the longest muxer name"),
+    "webm_dash_manifest"
+  );
+}
+
 /// **What a stream declares reaches it**: the language and the
 /// disposition, and for an attachment stream its kind, its file as
 /// padded extradata, and its filename and MIME type.

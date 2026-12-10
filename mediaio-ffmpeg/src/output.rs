@@ -1160,7 +1160,7 @@ impl<W> Output<W> {
 ///
 /// Refused by name as [`Output::open`] refuses it: a name libavformat does
 /// not know, a name holding a NUL, and a muxer that writes no byte stream
-/// of its own. Nothing is allocated but the name's copy.
+/// of its own. Nothing is allocated: the name is copied onto the stack.
 pub fn resolve(container: &str) -> Result<&'static str, OutputError> {
   let oformat = guess(container)?;
   // SAFETY: `oformat` is the non-null static muxer `guess` found; its
@@ -1169,20 +1169,36 @@ pub fn resolve(container: &str) -> Result<&'static str, OutputError> {
   Ok(unsafe { crate::ffi::table_text((*oformat.as_ptr()).name, 256) }.unwrap_or(""))
 }
 
+/// The longest container name looked up. `av_guess_format` matches a
+/// short name whole against each muxer's (`av_match_name`), and no
+/// muxer's is near it — `webm_dash_manifest`'s 18 bytes the longest of
+/// FFmpeg 8 — so a longer one names none, and is refused as unknown.
+const CONTAINER_NAME_BYTES_MAX: usize = 63;
+
 /// The static muxer libavformat names `container`, of a byte stream:
-/// `av_guess_format` by the short name alone.
+/// `av_guess_format` by the short name alone, the name copied onto the
+/// stack, NUL-terminated — nothing allocated.
 fn guess(container: &str) -> Result<NonNull<AVOutputFormat>, OutputError> {
-  let name = CString::new(container).map_err(|_| OutputError::Nul {
-    text: OutputText::ContainerName,
-  })?;
-  // SAFETY: `name` is a NUL-terminated string live for the call; the
-  // other two arguments may be null. libavformat answers a static
-  // muxer or null.
-  let oformat = unsafe { av_guess_format(name.as_ptr(), ptr::null(), ptr::null()) };
-  let Some(oformat) = NonNull::new(oformat.cast_mut()) else {
-    return Err(OutputError::UnknownContainer {
-      name: Utf8Bytes::from(container),
+  if container.as_bytes().contains(&0) {
+    return Err(OutputError::Nul {
+      text: OutputText::ContainerName,
     });
+  }
+  let unknown = || OutputError::UnknownContainer {
+    name: Utf8Bytes::from(container),
+  };
+  let mut name = [0u8; CONTAINER_NAME_BYTES_MAX + 1];
+  name
+    .get_mut(..container.len())
+    .filter(|_| container.len() <= CONTAINER_NAME_BYTES_MAX)
+    .ok_or_else(unknown)?
+    .copy_from_slice(container.as_bytes());
+  // SAFETY: `name` holds the name and at least one NUL after it, live
+  // for the call; the other two arguments may be null. libavformat
+  // answers a static muxer or null.
+  let oformat = unsafe { av_guess_format(name.as_ptr().cast(), ptr::null(), ptr::null()) };
+  let Some(oformat) = NonNull::new(oformat.cast_mut()) else {
+    return Err(unknown());
   };
   // SAFETY: `oformat` is a non-null static muxer; `flags` is a plain
   // integer field of it.
