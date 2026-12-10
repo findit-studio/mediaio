@@ -18,17 +18,20 @@ use std::{
 };
 
 use mediadecode::{
-  Timestamp,
-  demuxer::{AudioTrackPacket, DemuxAudioPacket, DemuxedPacket, Demuxer, TrackIndex, TrackKind},
+  Timebase, Timestamp,
+  demuxer::{
+    AudioTrackPacket, DemuxAudioPacket, DemuxedPacket, Demuxer, TrackDisposition, TrackIndex,
+    TrackKind, VideoTrackPacket,
+  },
 };
 use mediadecode_ffmpeg::{CodecId, Ffmpeg, FfmpegOwnedDemuxer};
 use mediaencode::{
-  MuxError, Muxer,
+  MuxError, MuxRefusal, Muxer,
   mediaspine::{demuxer::Chapter, track::TrackDescription},
 };
 use mediaencode_ffmpeg::{
   ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MpegFrameRule, MpegLoss, MpegOpenRule,
-  MpegRule, MuxOpenError, MuxReport, Rewrite, Uncarried,
+  MpegRule, MuxOpenError, MuxReport, OutputError, Rewrite, Uncarried,
 };
 use mediaio_ffmpeg::{CodecTicket, FfmpegBytes, PacketLimits};
 use smol_bytes::Utf8Bytes;
@@ -1126,4 +1129,403 @@ fn m7_a_packet_allocates_nothing() {
     result.map_err(|error| error.map_packet(drop))
   );
   assert_eq!(spent, 0, "a refusal allocated");
+}
+
+/// MP3 by LAME in Matroska, two chapters of their own ids, and two PNG
+/// files attached by name: a table of what MP3's tag holds and what it
+/// does not.
+fn mp3_mkv(corpus: &Corpus) -> PathBuf {
+  let cover = at(corpus, "mkv-cover.png");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=green:size=16x16:duration=0.04:rate=25",
+    "-frames:v",
+    "1",
+    text(&cover),
+  ]);
+  let meta = at(corpus, "mkv-chapters.txt");
+  std::fs::write(
+    &meta,
+    ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=Opening\n\
+     [CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=1000\ntitle=Rest\n",
+  )
+  .expect("the chapters");
+  let out = at(corpus, "source-mp3.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=44100:duration=1",
+    "-i",
+    text(&meta),
+    "-attach",
+    text(&cover),
+    "-attach",
+    text(&cover),
+    "-metadata:s:t",
+    "mimetype=image/png",
+    "-map",
+    "0:a",
+    "-map_chapters",
+    "1",
+    "-c:a",
+    "libmp3lame",
+    text(&out),
+  ]);
+  out
+}
+
+/// The video track of a one-second MPEG-4 Part 2 stream, by FFmpeg's own
+/// encoder, and its packets.
+fn video(
+  corpus: &Corpus,
+) -> (
+  TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket>,
+  Vec<VideoTrackPacket<Ffmpeg, FfmpegBytes>>,
+) {
+  let out = at(corpus, "source-mpeg4.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=64x48:rate=25:duration=1",
+    "-c:v",
+    "mpeg4",
+    text(&out),
+  ]);
+  let mut demuxer = FfmpegOwnedDemuxer::open(&out).expect("open");
+  let row = &demuxer.tracks()[0];
+  let description = TrackDescription::from_track_info(&**row, None, row.extra().ticket().clone())
+    .expect("a description");
+  let mut packets = Vec::new();
+  while let Some(packet) = demuxer.next_packet().expect("a packet or the end") {
+    if let DemuxedPacket::Video(packet) = packet {
+      packets.push(packet);
+    }
+  }
+  (description, packets)
+}
+
+fn millis() -> Timebase {
+  Timebase::new(1, core::num::NonZeroI32::new(1000).expect("not zero"))
+}
+
+fn ms(value: i64) -> Timestamp {
+  Timestamp::new(value, millis())
+}
+
+/// **M8 — what the table cannot hold is refused at open, and what it
+/// loses is reported, by name.** Refused: a language with a NUL, a
+/// chapter that ends before it starts or starts before zero, a chapter
+/// title with a NUL, a video track. Reported: the cover's file name, its
+/// flags and the attached-picture flag it gains, a second attachment, the
+/// audio track's flags, a chapter whose id is not its place, a chapter between
+/// two milliseconds, and every chapter of `mp2`, which holds none.
+///
+/// Control: the same table, its chapters and attachments unchanged and
+/// none wired wrong, opens with none of the refusals.
+#[test]
+fn m8_the_tables_refusals_and_losses_are_named_at_open() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !(tools("libmp3lame") && tools("mp2")) {
+    return;
+  }
+  let source = mp3_mkv(&corpus);
+  let open = |container: &str, table: Table, chapters: &[Chapter<Ffmpeg>]| {
+    FfmpegOwnedMuxer::open(
+      Cursor::new(Vec::new()),
+      ContainerName::new(container),
+      table,
+      chapters,
+      PacketLimits::default(),
+    )
+    .map(|(_, report)| report)
+  };
+
+  // Control: the table as read opens, reporting what it loses.
+  let (table, chapters, _) = read_source(&source);
+  assert_eq!(table.len(), 3, "the premise: audio and two files");
+  let report = open("mp3", table, &chapters).expect("the table opens");
+  let lines = report.uncarried();
+  assert!(
+    lines.contains(&Uncarried::Filename {
+      track: TrackIndex::new(1),
+      filename: Utf8Bytes::from_static("mkv-cover.png"),
+    }),
+    "{report:?}"
+  );
+  assert!(
+    !lines
+      .iter()
+      .any(|line| matches!(line, Uncarried::DispositionAdded { .. })),
+    "an image Matroska attaches reads as an attached picture: {report:?}"
+  );
+  assert!(
+    lines.contains(&Uncarried::Attachment {
+      track: TrackIndex::new(2)
+    }),
+    "{report:?}"
+  );
+
+  // The audio track's flags, and a cover's own in place of its
+  // picture's: the flag it gains is reported too.
+  let (mut table, _, _) = read_source(&source);
+  let cover = table.remove(1).with_disposition(TrackDisposition::DEFAULT);
+  table.insert(1, cover);
+  let audio = table.remove(0).with_disposition(TrackDisposition::DEFAULT);
+  table.insert(0, audio);
+  let report = open("mp3", table, &[]).expect("the table opens");
+  for line in [
+    Uncarried::Disposition {
+      track: TrackIndex::new(0),
+      flags: TrackDisposition::DEFAULT,
+    },
+    Uncarried::Disposition {
+      track: TrackIndex::new(1),
+      flags: TrackDisposition::DEFAULT,
+    },
+    Uncarried::DispositionAdded {
+      track: TrackIndex::new(1),
+      flags: TrackDisposition::ATTACHED_PIC,
+    },
+  ] {
+    assert!(report.uncarried().contains(&line), "{line:?}: {report:?}");
+  }
+
+  // A chapter whose id is not its place, and one between two
+  // milliseconds.
+  let samples = Timebase::new(1, core::num::NonZeroI32::new(44_100).expect("not zero"));
+  let chapters = [
+    Chapter::<Ffmpeg>::new(7, millis(), ms(0), ms(500)),
+    Chapter::<Ffmpeg>::new(
+      1,
+      samples,
+      Timestamp::new(22_051, samples),
+      Timestamp::new(44_100, samples),
+    ),
+  ];
+  let report = open("mp3", read_source(&source).0, &chapters).expect("the table opens");
+  for line in [
+    Uncarried::ChapterId { chapter: 0, id: 7 },
+    Uncarried::ChapterSpan { chapter: 1 },
+  ] {
+    assert!(report.uncarried().contains(&line), "{line:?}: {report:?}");
+  }
+  assert!(
+    !report
+      .uncarried()
+      .contains(&Uncarried::ChapterSpan { chapter: 0 }),
+    "control: a chapter on the millisecond is kept as it is: {report:?}"
+  );
+
+  // `mp2` holds no chapter.
+  let (table, _, _) = read_source(&mp2(&corpus));
+  let report = open("mp2", table, &chapters).expect("the table opens");
+  for chapter in 0..2 {
+    assert!(
+      report.uncarried().contains(&Uncarried::Chapter { chapter }),
+      "{report:?}"
+    );
+  }
+
+  // Refused.
+  let mut table = read_source(&source).0;
+  table[0].set_language(Some(Utf8Bytes::from_static("e\0ng")));
+  let refused = open("mp3", table, &[]);
+  assert!(
+    matches!(
+      refused,
+      Err(MuxOpenError::TextWithNul { track, .. }) if track.get() == 0
+    ),
+    "{refused:?}"
+  );
+  for (chapter, name) in [
+    (
+      Chapter::<Ffmpeg>::new(0, millis(), ms(1000), ms(500)),
+      "backwards",
+    ),
+    (
+      Chapter::<Ffmpeg>::new(0, millis(), ms(-1), ms(500)),
+      "before zero",
+    ),
+  ] {
+    let refused = open("mp3", read_source(&source).0, &[chapter]);
+    assert!(
+      matches!(refused, Err(MuxOpenError::ChapterSpan { chapter: 0 })),
+      "{name}: {refused:?}"
+    );
+  }
+  let titled = Chapter::<Ffmpeg>::new(0, millis(), ms(0), ms(500))
+    .with_title(Some(Utf8Bytes::from_static("a\0b")));
+  let refused = open("mp3", read_source(&source).0, &[titled]);
+  assert!(
+    matches!(
+      refused,
+      Err(MuxOpenError::ChapterTitleWithNul { chapter: 0 })
+    ),
+    "{refused:?}"
+  );
+  let mut table = read_source(&source).0;
+  table.push(video(&corpus).0);
+  let refused = open("mp3", table, &[]);
+  assert!(
+    matches!(
+      refused,
+      Err(MuxOpenError::CodecNotCarried { track, codec })
+        if track.get() == 3 && codec == CodecId::MPEG4
+    ),
+    "{refused:?}"
+  );
+}
+
+/// **M9 — a packet the table does not take is refused by name, handed
+/// back, and a sink that failed takes no more.** A packet on the cover's
+/// track, on a track past the table, of no decode time, and a video
+/// packet: each refused by the face's own rule and handed back whole. A
+/// sink that fails a write: the fault names it, every later write and the
+/// finish are refused, nothing reaching the sink.
+///
+/// Control: the same packets on the audio track, timed, are written.
+#[test]
+fn m9_a_packet_the_table_does_not_take_is_refused_by_name() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let lame = lame_mp3(&corpus);
+  let (table, chapters, audio) = read_source(&lame);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    Cursor::new(Vec::new()),
+    ContainerName::new("mp3"),
+    table,
+    &chapters,
+    PacketLimits::default(),
+  )
+  .expect("open");
+  assert!(format!("{muxer:?}").contains("MpegMuxer"), "{muxer:?}");
+  let first = audio[0].clone();
+  let on = |track: usize, dts: bool| {
+    let (_, p) = first.clone().into_parts();
+    let p = if dts { p } else { p.with_dts(None) };
+    AudioTrackPacket::new(TrackIndex::new(track), p)
+  };
+  let refusal =
+    |result: Result<(), MuxError<_, _, AudioTrackPacket<Ffmpeg, FfmpegBytes>>>| match result {
+      Err(MuxError::Refused { refusal, packet }) => {
+        assert_eq!(
+          packet.packet().data().as_ref(),
+          first.packet().data().as_ref(),
+          "handed back"
+        );
+        refusal
+      }
+      other => panic!("{:?}", other.map_err(|error| error.map_packet(drop))),
+    };
+  assert!(matches!(
+    refusal(muxer.write_audio(on(1, true))),
+    MuxRefusal::KindMismatch {
+      expected: TrackKind::Attachment,
+      offered: TrackKind::Audio,
+      ..
+    }
+  ));
+  assert!(matches!(
+    refusal(muxer.write_audio(on(9, true))),
+    MuxRefusal::UnknownTrack { track } if track.get() == 9
+  ));
+  assert!(matches!(
+    refusal(muxer.write_audio(on(0, false))),
+    MuxRefusal::MissingDts { track } if track.get() == 0
+  ));
+  let (_, packets) = video(&corpus);
+  let (_, p) = packets[0].clone().into_parts();
+  let refused = muxer
+    .write_video(VideoTrackPacket::new(TrackIndex::new(0), p))
+    .map_err(|error| error.map_packet(drop));
+  assert!(
+    matches!(
+      refused,
+      Err(MuxError::Refused {
+        refusal: MuxRefusal::KindMismatch {
+          expected: TrackKind::Audio,
+          offered: TrackKind::Video,
+          ..
+        },
+        ..
+      })
+    ),
+    "{refused:?}"
+  );
+  // Control: the packets on their own track, timed, are written.
+  for packet in audio.iter().cloned() {
+    muxer
+      .write_audio(packet)
+      .map_err(|error| error.map_packet(drop))
+      .expect("written");
+  }
+  muxer.finish().expect("finished");
+
+  /// A sink that takes `room` bytes, then fails.
+  struct Full {
+    bytes: Cursor<Vec<u8>>,
+    room: usize,
+  }
+  impl Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+      if self.bytes.get_ref().len() + bytes.len() > self.room {
+        return Err(io::Error::new(io::ErrorKind::StorageFull, "full"));
+      }
+      self.bytes.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+  impl Seek for Full {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+      self.bytes.seek(to)
+    }
+  }
+  let (table, _, audio) = read_source(&lame);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    Full {
+      bytes: Cursor::new(Vec::new()),
+      room: 4096,
+    },
+    ContainerName::new("mp3"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("the head fits");
+  let mut packets = audio.into_iter();
+  let fault = loop {
+    let packet = packets.next().expect("the sink fills before the end");
+    match muxer.write_audio(packet) {
+      Ok(()) => {}
+      Err(MuxError::Fault(fault)) => break fault,
+      Err(other) => panic!("{:?}", other.map_packet(drop)),
+    }
+  };
+  assert!(
+    matches!(fault.error(), Some(OutputError::Sink(error)) if error.kind() == io::ErrorKind::StorageFull),
+    "{fault:?}"
+  );
+  let after = muxer
+    .write_audio(packets.next().expect("a packet after"))
+    .map_err(|error| error.map_packet(drop));
+  assert!(
+    matches!(
+      after,
+      Err(MuxError::Backend {
+        refusal: FfmpegMuxRefusal::OutputFailed,
+        ..
+      })
+    ),
+    "{after:?}"
+  );
+  let fault = muxer.finish_into_sink().map(drop).expect_err("refused");
+  assert_eq!(fault.refusal(), Some(FfmpegMuxRefusal::OutputFailed));
 }

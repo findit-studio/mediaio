@@ -583,3 +583,6 @@ fn guarded<W, T>(sink: &mut W, call: impl FnOnce(&mut W) -> T) -> Result<T, Outp
     OutputError::SinkPanic { message }
   })
 }
+
+#[cfg(test)]
+mod tests;

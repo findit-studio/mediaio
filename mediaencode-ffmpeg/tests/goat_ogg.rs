@@ -16,15 +16,15 @@ use std::{
 };
 
 use mediadecode::{
-  Timestamp,
+  Timebase, Timestamp,
   demuxer::{
-    AudioTrackPacket, DemuxAudioPacket, DemuxVideoPacket, DemuxedPacket, Demuxer, TrackIndex,
-    TrackKind, VideoTrackPacket,
+    AudioTrackPacket, DemuxAudioPacket, DemuxVideoPacket, DemuxedPacket, Demuxer, TrackDisposition,
+    TrackIndex, TrackKind, VideoTrackPacket,
   },
 };
 use mediadecode_ffmpeg::{CodecId, Ffmpeg, FfmpegOwnedDemuxer};
 use mediaencode::{
-  MuxError, Muxer,
+  MuxError, MuxRefusal, Muxer,
   mediaspine::{demuxer::Chapter, track::TrackDescription},
 };
 use mediaencode_ffmpeg::{
@@ -1439,4 +1439,320 @@ fn o9_a_packet_allocates_nothing() {
     }
   }
   panic!("the premise: a millisecond lands between two samples");
+}
+
+/// A 16×16 PNG, to attach.
+fn green_png(corpus: &Corpus) -> PathBuf {
+  let cover = at(corpus, "mkv-cover.png");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=green:size=16x16:duration=0.04:rate=25",
+    "-frames:v",
+    "1",
+    text(&cover),
+  ]);
+  cover
+}
+
+/// Vorbis in Matroska with two PNG files attached by name, and
+/// the same sound beside a SubRip track: tables of what Ogg holds and
+/// what it does not.
+fn vorbis_mkv(corpus: &Corpus) -> (PathBuf, PathBuf) {
+  let cover = green_png(corpus);
+  let vorbis = vorbis_ogg(corpus);
+  let out = at(corpus, "source-vorbis-files.mkv");
+  ffmpeg(&[
+    "-i",
+    text(&vorbis),
+    "-attach",
+    text(&cover),
+    "-attach",
+    text(&cover),
+    "-metadata:s:t",
+    "mimetype=image/png",
+    "-c",
+    "copy",
+    text(&out),
+  ]);
+  let srt = at(corpus, "cues.srt");
+  std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:00,500\nA cue\n").expect("the cues");
+  let subtitled = at(corpus, "source-vorbis-subtitled.mkv");
+  ffmpeg(&[
+    "-i",
+    text(&vorbis),
+    "-i",
+    text(&srt),
+    "-c",
+    "copy",
+    text(&subtitled),
+  ]);
+  (out, subtitled)
+}
+
+fn millis() -> Timebase {
+  Timebase::new(1, core::num::NonZeroI32::new(1000).expect("not zero"))
+}
+
+fn ms(value: i64) -> Timestamp {
+  Timestamp::new(value, millis())
+}
+
+/// **O10 — what the table cannot hold is refused at open, and what it
+/// loses is reported, by name.** Refused: a language with a NUL, a
+/// chapter that ends before it starts or starts before zero, a chapter
+/// title with a NUL, a subtitle track. Reported: the cover's file name,
+/// its flags and the attached-picture flag it gains, a second attachment,
+/// the audio track's flags, an empty language, and the ids of chapters a
+/// comment cannot number by them.
+///
+/// Control: the table as read opens with none of the refusals, and
+/// chapters numbered by their ids report none.
+#[test]
+fn o10_the_tables_refusals_and_losses_are_named_at_open() {
+  let Some(corpus) = Corpus::new() else { return };
+  let (source, subtitled) = vorbis_mkv(&corpus);
+  let open = |table: Table, chapters: &[Chapter<Ffmpeg>]| {
+    FfmpegOwnedMuxer::open(
+      Cursor::new(Vec::new()),
+      ContainerName::new("oga"),
+      table,
+      chapters,
+      PacketLimits::default(),
+    )
+    .map(|(_, report)| report)
+  };
+
+  // Control: the table as read opens, reporting what it loses.
+  let (table, _, _) = read_source(&source);
+  assert_eq!(table.len(), 3, "the premise: audio and two files");
+  let report = open(table, &[]).expect("the table opens");
+  for line in [
+    Uncarried::Filename {
+      track: TrackIndex::new(1),
+      filename: Utf8Bytes::from_static("mkv-cover.png"),
+    },
+    Uncarried::Attachment {
+      track: TrackIndex::new(2),
+    },
+  ] {
+    assert!(report.uncarried().contains(&line), "{line:?}: {report:?}");
+  }
+
+  // The audio track's flags and empty language, and a cover's own flags
+  // in place of its picture's.
+  let (mut table, _, _) = read_source(&source);
+  let cover = table.remove(1).with_disposition(TrackDisposition::DEFAULT);
+  table.insert(1, cover);
+  let audio = table.remove(0).with_disposition(TrackDisposition::DEFAULT);
+  table.insert(0, audio);
+  table[0].set_language(Some(Utf8Bytes::from_static("")));
+  let report = open(table, &[]).expect("the table opens");
+  for line in [
+    Uncarried::Language {
+      track: TrackIndex::new(0),
+      tag: Utf8Bytes::from_static(""),
+    },
+    Uncarried::Disposition {
+      track: TrackIndex::new(0),
+      flags: TrackDisposition::DEFAULT,
+    },
+    Uncarried::Disposition {
+      track: TrackIndex::new(1),
+      flags: TrackDisposition::DEFAULT,
+    },
+    Uncarried::DispositionAdded {
+      track: TrackIndex::new(1),
+      flags: TrackDisposition::ATTACHED_PIC,
+    },
+  ] {
+    assert!(report.uncarried().contains(&line), "{line:?}: {report:?}");
+  }
+
+  // Chapters whose ids fall, numbered by their places; control: ids that
+  // rise are kept.
+  let chapter = |id, start, end| Chapter::<Ffmpeg>::new(id, millis(), ms(start), ms(end));
+  let report = open(
+    read_source(&source).0,
+    &[chapter(7, 0, 500), chapter(3, 500, 1000)],
+  )
+  .expect("the table opens");
+  for line in [
+    Uncarried::ChapterId { chapter: 0, id: 7 },
+    Uncarried::ChapterId { chapter: 1, id: 3 },
+  ] {
+    assert!(report.uncarried().contains(&line), "{line:?}: {report:?}");
+  }
+  let report = open(
+    read_source(&source).0,
+    &[chapter(3, 0, 500), chapter(7, 500, 1000)],
+  )
+  .expect("the table opens");
+  assert!(
+    !report
+      .uncarried()
+      .iter()
+      .any(|line| matches!(line, Uncarried::ChapterId { .. })),
+    "control: {report:?}"
+  );
+
+  // Refused.
+  let mut table = read_source(&source).0;
+  table[0].set_language(Some(Utf8Bytes::from_static("e\0ng")));
+  let refused = open(table, &[]);
+  assert!(
+    matches!(
+      refused,
+      Err(MuxOpenError::TextWithNul { track, .. }) if track.get() == 0
+    ),
+    "{refused:?}"
+  );
+  for (wrong, name) in [
+    (chapter(0, 1000, 500), "backwards"),
+    (chapter(0, -1, 500), "before zero"),
+  ] {
+    let refused = open(read_source(&source).0, &[wrong]);
+    assert!(
+      matches!(refused, Err(MuxOpenError::ChapterSpan { chapter: 0 })),
+      "{name}: {refused:?}"
+    );
+  }
+  let titled = chapter(0, 0, 500).with_title(Some(Utf8Bytes::from_static("a\0b")));
+  let refused = open(read_source(&source).0, &[titled]);
+  assert!(
+    matches!(
+      refused,
+      Err(MuxOpenError::ChapterTitleWithNul { chapter: 0 })
+    ),
+    "{refused:?}"
+  );
+  let (table, _, _) = read_source(&subtitled);
+  let refused = open(table, &[]);
+  assert!(
+    matches!(
+      refused,
+      Err(MuxOpenError::CodecNotCarried { track, .. }) if track.get() == 1
+    ),
+    "{refused:?}"
+  );
+}
+
+/// **O11 — a packet the table does not take is refused by name and
+/// handed back.** A packet on the cover's track, on a track past the
+/// table, of no decode time, and a video packet into a stream of sound:
+/// each refused by the face's own rule and handed back whole.
+///
+/// Control: the same packets on the audio track, timed, are written.
+#[test]
+fn o11_a_packet_the_table_does_not_take_is_refused_by_name() {
+  let Some(corpus) = Corpus::new() else { return };
+  // FLAC at 48 kHz in frames of 100 ms: every time on the millisecond.
+  let source = at(&corpus, "source-flac-files.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=48000:duration=0.5",
+    "-attach",
+    text(&green_png(&corpus)),
+    "-metadata:s:t",
+    "mimetype=image/png",
+    "-c:a",
+    "flac",
+    "-frame_size",
+    "4800",
+    text(&source),
+  ]);
+  let (table, _, timed) = read_source(&source);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    Cursor::new(Vec::new()),
+    ContainerName::new("oga"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("open");
+  assert!(format!("{muxer:?}").contains("OggMuxer"), "{muxer:?}");
+  let audio: Vec<_> = timed
+    .into_iter()
+    .filter_map(|packet| match packet {
+      DemuxedPacket::Audio(packet) => Some(packet),
+      _ => None,
+    })
+    .collect();
+  let first = audio[0].clone();
+  let on = |track: usize, dts: bool| {
+    let (_, p) = first.clone().into_parts();
+    let p = if dts { p } else { p.with_dts(None) };
+    AudioTrackPacket::new(TrackIndex::new(track), p)
+  };
+  let refusal =
+    |result: Result<(), MuxError<_, _, AudioTrackPacket<Ffmpeg, FfmpegBytes>>>| match result {
+      Err(MuxError::Refused { refusal, packet }) => {
+        assert_eq!(
+          packet.packet().data().as_ref(),
+          first.packet().data().as_ref(),
+          "handed back"
+        );
+        refusal
+      }
+      other => panic!("{:?}", other.map_err(|error| error.map_packet(drop))),
+    };
+  assert!(matches!(
+    refusal(muxer.write_audio(on(1, true))),
+    MuxRefusal::KindMismatch {
+      expected: TrackKind::Attachment,
+      offered: TrackKind::Audio,
+      ..
+    }
+  ));
+  assert!(matches!(
+    refusal(muxer.write_audio(on(9, true))),
+    MuxRefusal::UnknownTrack { track } if track.get() == 9
+  ));
+  assert!(matches!(
+    refusal(muxer.write_audio(on(0, false))),
+    MuxRefusal::MissingDts { track } if track.get() == 0
+  ));
+  let video = at(&corpus, "source-mpeg4.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=64x48:rate=25:duration=0.2",
+    "-c:v",
+    "mpeg4",
+    text(&video),
+  ]);
+  let (_, _, timed) = read_source(&video);
+  let Some(DemuxedPacket::Video(frame)) = timed.into_iter().next() else {
+    panic!("a video packet");
+  };
+  let (_, p) = frame.into_parts();
+  let refused = muxer
+    .write_video(VideoTrackPacket::new(TrackIndex::new(0), p))
+    .map_err(|error| error.map_packet(drop));
+  assert!(
+    matches!(
+      refused,
+      Err(MuxError::Refused {
+        refusal: MuxRefusal::KindMismatch {
+          expected: TrackKind::Audio,
+          offered: TrackKind::Video,
+          ..
+        },
+        ..
+      })
+    ),
+    "{refused:?}"
+  );
+  // Control: the packets on their own track, timed, are written.
+  for packet in audio {
+    muxer
+      .write_audio(packet)
+      .map_err(|error| error.map_packet(drop))
+      .expect("written");
+  }
+  muxer.finish().expect("finished");
 }
