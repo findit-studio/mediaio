@@ -13,7 +13,10 @@ categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 
 [features]
 default = ["std"]
-std     = ["mediaencode/std", "mediaio-ffmpeg/std"]
+# The writers' `std`: oggoat asks the processor at run time for the
+# carry-less multiply its page checksum folds with, and both name their
+# errors as `std::error::Error`.
+std     = ["mediaencode/std", "mediaio-ffmpeg/std", "oggoat/std", "mpegoat/std"]
 
 # Lets this crate open GPL encoders (`libx264`, `libx265`, ...) by name.
 # Without it they are refused by name before libavcodec is asked for
@@ -32,6 +35,8 @@ mediaencode    = { workspace = true }
 mediaio-ffmpeg = { workspace = true }
 ffmpeg-next    = { workspace = true }
 smol-bytes     = { workspace = true }
+oggoat         = { workspace = true }
+mpegoat        = { workspace = true }
 thiserror      = { workspace = true }
 
 [dev-dependencies]

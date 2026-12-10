@@ -31,6 +31,14 @@ mediaio-timeline = { version = "0.5", path = "mediaio-timeline" }
 mediaspine  = { version = "0.2", path = "mediaspine", default-features = false }
 mediaframe  = { version = "0.13", default-features = false, features = ["frame"] }
 
+# The family's own container writers, which the FFmpeg muxer routes Ogg
+# (findit-studio/mediaio#97) and MPEG audio (#98) to. PINNED BY GIT WHILE
+# THEIR FIRST RELEASES ARE IN REVIEW — findit-studio/oggoat#3 and
+# findit-studio/mpegoat#2 — and swapped for the released versions once they
+# are published: these two lines alone change.
+oggoat      = { git = "https://github.com/findit-studio/oggoat", rev = "c6a5560dde51a8f868ed8c0f775b9bde25af560b", default-features = false, features = ["alloc"] }
+mpegoat     = { git = "https://github.com/findit-studio/mpegoat", rev = "a9264dc96487b5ad15aad9028a66653757cbf63b", default-features = false }
+
 # External deps used by more than one member, pinned at the workspace level.
 mediatime   = { version = "0.5", default-features = false }
 bitflags    = { version = "2", default-features = false }
