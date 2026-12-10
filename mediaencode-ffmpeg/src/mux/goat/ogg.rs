@@ -10,6 +10,12 @@
 //! | an attachment of a still image — JPEG, PNG, BMP — the first one | a FLAC picture block, front cover, in the `METADATA_BLOCK_PICTURE` field of the comment of the stream a reader reads first, which FFmpeg's reader reads back as an attached picture after the timed streams | its filename ([`Uncarried::Filename`]); its disposition beyond the attached picture's |
 //! | any other attachment | not written | [`Uncarried::Attachment`] |
 //!
+//! The picture block's type is always 3, front cover, which FFmpeg reads
+//! back as the comment `Cover (front)`: mediaio's table states no
+//! picture type, so none is lost. Its MIME type is the codec's
+//! (`image/jpeg`, `image/png`, `image/bmp`), not the attachment's
+//! `mimetype` tag.
+//!
 //! The chapters are written as `CHAPTERnnn` and `CHAPTERnnnNAME` into the
 //! comment of the stream a reader reads first, each start in
 //! milliseconds, numbered by their ids where every id is one a comment

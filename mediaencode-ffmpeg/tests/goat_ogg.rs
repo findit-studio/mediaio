@@ -1039,6 +1039,15 @@ fn o4_vp8_with_chapters_language_and_cover_reads_back() {
   assert_eq!(after.chapters.len(), 2, "the premise: two chapters");
   assert_eq!(after.pictures.len(), 1, "the premise: a cover");
   assert_eq!(after.streams[0].language.as_deref(), Some("fra"));
+  // The cover's type and codec, as libavformat hands them over: the
+  // front cover, of PNG.
+  assert_eq!(
+    picture_kinds(&copy),
+    [("Cover (front)".into(), "PNG".into())]
+  );
+  // Control: the source's attachment, of no type — the judge tells it
+  // from the copy's.
+  assert_ne!(picture_kinds(&source), picture_kinds(&copy));
 
   // Control: a chapter's title wired otherwise.
   let retitled = at(&corpus, "o4-title.ogv");
@@ -2450,4 +2459,126 @@ fn o16_the_writers_track_is_reported_by_the_tables() {
       "{turned}: {refused:?}"
     );
   }
+}
+
+/// Each attached picture of `path`, as libavformat hands it to the
+/// application: its type, by the name FFmpeg gives it (the stream's
+/// `comment`), and its codec.
+fn picture_kinds(path: &Path) -> Vec<(String, String)> {
+  let input = ffmpeg_next::format::input(path).expect("libavformat opens it");
+  input
+    .streams()
+    .filter(|stream| {
+      stream
+        .disposition()
+        .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
+    })
+    .map(|stream| {
+      (
+        stream
+          .metadata()
+          .get("comment")
+          .unwrap_or_default()
+          .to_owned(),
+        format!("{:?}", stream.parameters().id()),
+      )
+    })
+    .collect()
+}
+
+/// Each picture symphonia reads of an Ogg file's comment
+/// (`METADATA_BLOCK_PICTURE`), through its API: its MIME type, its usage
+/// and its bytes.
+fn symphonia_pictures(bytes: &[u8]) -> Vec<(String, Option<String>, Vec<u8>)> {
+  use symphonia::core::{
+    formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
+  };
+  let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+  let mut probed = symphonia::default::get_probe()
+    .format(
+      Hint::new().with_extension("ogg"),
+      stream,
+      &FormatOptions::default(),
+      &MetadataOptions::default(),
+    )
+    .expect("symphonia opens it");
+  probed
+    .format
+    .metadata()
+    .current()
+    .map(|revision| {
+      revision
+        .visuals()
+        .iter()
+        .map(|visual| {
+          (
+            visual.media_type.clone(),
+            visual.usage.map(|usage| format!("{usage:?}")),
+            visual.data.to_vec(),
+          )
+        })
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// **O17 — the cover reads back as the front cover, its MIME type its
+/// codec's.** Vorbis with a PNG attached, and with a JPEG: into `oga`,
+/// symphonia reads the picture's MIME type, its usage — the front cover
+/// — and its bytes through its API, and libavformat names its type
+/// ("Cover (front)") and its codec.
+///
+/// Control: each judge tells the PNG's copy from the JPEG's.
+#[test]
+fn o17_the_cover_reads_back_as_the_front_cover() {
+  let Some(corpus) = Corpus::new() else { return };
+  let mut reads = Vec::new();
+  for (ext, mime, codec) in [("png", "image/png", "PNG"), ("jpg", "image/jpeg", "MJPEG")] {
+    let picture = at(&corpus, &format!("o17.{ext}"));
+    ffmpeg(&[
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=green:size=16x16:duration=0.04:rate=25",
+      "-frames:v",
+      "1",
+      text(&picture),
+    ]);
+    let mkv = at(&corpus, &format!("o17-{ext}.mkv"));
+    ffmpeg(&[
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=330:sample_rate=44100:duration=1.21",
+      "-attach",
+      text(&picture),
+      "-metadata:s:t",
+      &format!("mimetype={mime}"),
+      "-c:a",
+      "vorbis",
+      "-strict",
+      "-2",
+      "-ac",
+      "2",
+      text(&mkv),
+    ]);
+    let copy = at(&corpus, &format!("o17-{ext}.oga"));
+    remux(&mkv, "oga", &copy, &Wiring::default());
+    let bytes = std::fs::read(&picture).expect("the picture");
+    let symphonia = symphonia_pictures(&std::fs::read(&copy).expect("the copy"));
+    assert_eq!(
+      symphonia,
+      [(mime.to_owned(), Some("FrontCover".to_owned()), bytes)],
+      "{ext}"
+    );
+    let libavformat = picture_kinds(&copy);
+    assert_eq!(
+      libavformat,
+      [("Cover (front)".to_owned(), codec.to_owned())],
+      "{ext}"
+    );
+    reads.push((symphonia, libavformat));
+  }
+  assert_ne!(reads[0].0, reads[1].0, "symphonia tells them apart");
+  assert_ne!(reads[0].1, reads[1].1, "libavformat tells them apart");
 }

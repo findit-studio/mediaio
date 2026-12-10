@@ -1,8 +1,10 @@
 //! The MPEG audio road (findit-studio/mediaio#98): what the FFmpeg muxer
-//! writes through mpegoat, read back by two readers — FFmpeg's own
-//! demuxer (the one this workspace links, 9.0.1 in CI; `ffprobe` for the
-//! file's tags) and mpg123's decoder — each read held to the source's
-//! frames, timestamps, trims, sample counts, chapters, tags and pictures.
+//! writes through mpegoat, read back by two readers through their APIs —
+//! FFmpeg's libavformat (the one this workspace links, 9.0.1 in CI: its
+//! packets, chapters, and the metadata it hands the application) and
+//! libmpg123 (what it decodes, the length it counts, the ID3v2 frames and
+//! pictures it hands over) — each read held to the source's frames,
+//! timestamps, trims, sample counts, chapters, tags and pictures.
 //! Each law has a control: the same remux wired wrong in one way, which
 //! the law must catch.
 
@@ -85,7 +87,7 @@ fn allocated() -> u64 {
 // Fixtures: what FFmpeg's encoders and writers make, at run time.
 // ---------------------------------------------------------------------
 
-/// Whether the `ffmpeg` CLI has the encoder `name`, and `mpg123` runs.
+/// Whether the `ffmpeg` CLI has the encoder `name`, and libmpg123 loads.
 fn tools(encoder: &str) -> bool {
   let has = Command::new("ffmpeg")
     .args(["-hide_banner", "-encoders"])
@@ -96,7 +98,7 @@ fn tools(encoder: &str) -> bool {
         .any(|line| line.split_whitespace().nth(1) == Some(encoder))
     })
     .unwrap_or(false);
-  let mpg123 = Command::new("mpg123").arg("--version").output().is_ok();
+  let mpg123 = mpg123::library().is_some();
   if !(has && mpg123) {
     // CI installs both: there a missing reader is a failure, not a skip.
     assert!(
@@ -350,7 +352,7 @@ struct Read {
 
 /// What FFmpeg reads of a file: the audio stream's codec and frames, the
 /// chapters — each its title, start and end — every attached picture's
-/// bytes, and the file's `language` tag, as `ffprobe` reads it.
+/// bytes, and the file's `language` tag, as libavformat hands it over.
 #[derive(Debug, Clone, PartialEq)]
 struct FfmpegRead {
   codec: CodecId,
@@ -410,35 +412,253 @@ fn ffmpeg_reads(path: &Path) -> FfmpegRead {
       other => panic!("a packet an MPEG audio file does not hold: {other:?}"),
     }
   }
-  let probe = Command::new("ffprobe")
-    .args([
-      "-v",
-      "error",
-      "-show_entries",
-      "format_tags=language",
-      "-of",
-      "default=nw=1:nk=1",
-      text(path),
-    ])
-    .output()
-    .expect("run ffprobe");
+  // The file's `language`, as libavformat hands it to the application.
+  let language = ffmpeg_next::format::input(path)
+    .expect("libavformat opens it")
+    .metadata()
+    .get("language")
+    .unwrap_or_default()
+    .to_owned();
   FfmpegRead {
     codec,
     frames,
     chapters,
     pictures,
-    language: String::from_utf8_lossy(&probe.stdout).trim().to_owned(),
+    language,
   }
 }
 
-/// The samples mpg123 decodes of `path`, gapless, as 16-bit PCM.
-fn mpg123_decodes(path: &Path) -> Vec<u8> {
-  let out = Command::new("mpg123")
-    .args(["-q", "-s", text(path)])
-    .output()
-    .expect("run mpg123");
-  assert!(out.status.success(), "mpg123 {}", text(path));
-  out.stdout
+/// libmpg123, through its API, loaded at run time.
+mod mpg123 {
+  use core::ffi::{c_char, c_double, c_int, c_long, c_uchar};
+  use std::{ffi::CString, path::Path, process::Command, sync::OnceLock};
+
+  use libloading::Library;
+
+  /// `mpg123_string`.
+  #[repr(C)]
+  struct Text {
+    p: *mut c_char,
+    size: usize,
+    fill: usize,
+  }
+
+  /// `mpg123_text`.
+  #[repr(C)]
+  struct Field {
+    lang: [c_char; 3],
+    id: [c_char; 4],
+    description: Text,
+    text: Text,
+  }
+
+  /// `mpg123_picture`.
+  #[repr(C)]
+  struct Picture {
+    kind: c_char,
+    description: Text,
+    mime_type: Text,
+    size: usize,
+    data: *mut c_uchar,
+  }
+
+  /// `mpg123_id3v2`.
+  #[repr(C)]
+  struct Id3v2 {
+    version: c_uchar,
+    title: *mut Text,
+    artist: *mut Text,
+    album: *mut Text,
+    year: *mut Text,
+    genre: *mut Text,
+    comment: *mut Text,
+    comment_list: *mut Field,
+    comments: usize,
+    text: *mut Field,
+    texts: usize,
+    extra: *mut Field,
+    extras: usize,
+    picture: *mut Picture,
+    pictures: usize,
+  }
+
+  const MPG123_OK: c_int = 0;
+  const MPG123_DONE: c_int = -12;
+  const MPG123_NEW_FORMAT: c_int = -11;
+  const MPG123_ADD_FLAGS: c_int = 2;
+  const MPG123_QUIET: c_long = 0x20;
+  const MPG123_PICTURE: c_long = 0x10000;
+
+  /// What libmpg123 reads of a file through its API.
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct Read {
+    /// The samples a channel it counts the stream to (`mpg123_length64`,
+    /// after `mpg123_scan`), gapless.
+    pub length: i64,
+    /// What it decodes (`mpg123_read`), gapless, in its output format.
+    pub pcm: Vec<u8>,
+    /// Each ID3v2 text frame it hands over (`mpg123_id3`): its id and
+    /// text.
+    pub texts: Vec<(String, String)>,
+    /// Each picture it hands over: its type, its MIME type and its bytes.
+    pub pictures: Vec<(u8, String, Vec<u8>)>,
+  }
+
+  /// The library, where it loads: by the directory `pkg-config` names,
+  /// else by the loader's own search.
+  pub fn library() -> Option<&'static Library> {
+    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+    LIBRARY
+      .get_or_init(|| {
+        let file = if cfg!(target_os = "macos") {
+          "libmpg123.dylib"
+        } else {
+          "libmpg123.so.0"
+        };
+        let dir = Command::new("pkg-config")
+          .args(["--variable=libdir", "libmpg123"])
+          .output()
+          .ok()
+          .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+          .filter(|dir| !dir.is_empty());
+        let mut candidates: Vec<String> =
+          dir.map(|dir| format!("{dir}/{file}")).into_iter().collect();
+        candidates.extend(
+          ["/opt/homebrew/lib", "/usr/local/lib"]
+            .iter()
+            .map(|dir| format!("{dir}/{file}")),
+        );
+        candidates.push(file.to_owned());
+        // SAFETY: libmpg123's initializers run nothing beyond its own.
+        candidates
+          .iter()
+          .find_map(|candidate| unsafe { Library::new(candidate) }.ok())
+      })
+      .as_ref()
+  }
+
+  fn text(text: &Text) -> String {
+    if text.p.is_null() || text.fill == 0 {
+      return String::new();
+    }
+    // SAFETY: libmpg123's string, `fill` bytes, the NULs ending it among
+    // them.
+    let bytes = unsafe { std::slice::from_raw_parts(text.p.cast::<u8>(), text.fill) };
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+  }
+
+  /// What libmpg123 reads of `path`.
+  pub fn reads(path: &Path) -> Read {
+    let lib = library().expect("libmpg123 loads");
+    type Handle = *mut core::ffi::c_void;
+    // SAFETY: each symbol is libmpg123's, of the signature its header
+    // (1.32 or later, `mpg123.h`) declares.
+    unsafe {
+      let init: libloading::Symbol<'_, unsafe extern "C" fn() -> c_int> =
+        lib.get(b"mpg123_init\0").expect("mpg123_init");
+      let new: libloading::Symbol<'_, unsafe extern "C" fn(*const c_char, *mut c_int) -> Handle> =
+        lib.get(b"mpg123_new\0").expect("mpg123_new");
+      let param2: libloading::Symbol<
+        '_,
+        unsafe extern "C" fn(Handle, c_int, c_long, c_double) -> c_int,
+      > = lib.get(b"mpg123_param2\0").expect("mpg123_param2");
+      let open: libloading::Symbol<'_, unsafe extern "C" fn(Handle, *const c_char) -> c_int> =
+        lib.get(b"mpg123_open64\0").expect("mpg123_open64");
+      let scan: libloading::Symbol<'_, unsafe extern "C" fn(Handle) -> c_int> =
+        lib.get(b"mpg123_scan\0").expect("mpg123_scan");
+      let length: libloading::Symbol<'_, unsafe extern "C" fn(Handle) -> i64> =
+        lib.get(b"mpg123_length64\0").expect("mpg123_length64");
+      let read: libloading::Symbol<
+        '_,
+        unsafe extern "C" fn(Handle, *mut c_uchar, usize, *mut usize) -> c_int,
+      > = lib.get(b"mpg123_read\0").expect("mpg123_read");
+      let id3: libloading::Symbol<
+        '_,
+        unsafe extern "C" fn(Handle, *mut *mut core::ffi::c_void, *mut *mut Id3v2) -> c_int,
+      > = lib.get(b"mpg123_id3\0").expect("mpg123_id3");
+      let close: libloading::Symbol<'_, unsafe extern "C" fn(Handle) -> c_int> =
+        lib.get(b"mpg123_close\0").expect("mpg123_close");
+      let delete: libloading::Symbol<'_, unsafe extern "C" fn(Handle)> =
+        lib.get(b"mpg123_delete\0").expect("mpg123_delete");
+
+      init();
+      let mut error = 0;
+      let handle = new(core::ptr::null(), &mut error);
+      assert!(!handle.is_null(), "mpg123_new: {error}");
+      assert_eq!(
+        param2(handle, MPG123_ADD_FLAGS, MPG123_PICTURE | MPG123_QUIET, 0.0),
+        MPG123_OK
+      );
+      let name = CString::new(path.to_str().expect("a UTF-8 path")).expect("no NUL");
+      assert_eq!(open(handle, name.as_ptr()), MPG123_OK, "mpg123_open64");
+      assert_eq!(scan(handle), MPG123_OK, "mpg123_scan");
+      let samples = length(handle);
+      let mut pcm = Vec::new();
+      let mut buffer = vec![0u8; 1 << 16];
+      loop {
+        let mut done = 0usize;
+        let status = read(handle, buffer.as_mut_ptr(), buffer.len(), &mut done);
+        pcm.extend_from_slice(&buffer[..done]);
+        match status {
+          MPG123_OK | MPG123_NEW_FORMAT => {}
+          MPG123_DONE => break,
+          other => panic!("mpg123_read: {other}"),
+        }
+      }
+      let mut v1 = core::ptr::null_mut();
+      let mut v2: *mut Id3v2 = core::ptr::null_mut();
+      assert_eq!(id3(handle, &mut v1, &mut v2), MPG123_OK, "mpg123_id3");
+      let (mut texts, mut pictures) = (Vec::new(), Vec::new());
+      if let Some(tag) = v2.as_ref() {
+        for field in (0..tag.texts).map(|i| &*tag.text.add(i)) {
+          let id: Vec<u8> = field.id.iter().map(|&c| c as u8).collect();
+          texts.push((String::from_utf8_lossy(&id).into_owned(), text(&field.text)));
+        }
+        for picture in (0..tag.pictures).map(|i| &*tag.picture.add(i)) {
+          let bytes = if picture.data.is_null() {
+            Vec::new()
+          } else {
+            std::slice::from_raw_parts(picture.data, picture.size).to_vec()
+          };
+          pictures.push((picture.kind as u8, text(&picture.mime_type), bytes));
+        }
+      }
+      close(handle);
+      delete(handle);
+      Read {
+        length: samples,
+        pcm,
+        texts,
+        pictures,
+      }
+    }
+  }
+}
+
+/// Each attached picture of `path`, as libavformat hands it to the
+/// application: its type, by the name FFmpeg gives it (the stream's
+/// `comment`), and its codec.
+fn picture_kinds(path: &Path) -> Vec<(String, String)> {
+  let input = ffmpeg_next::format::input(path).expect("libavformat opens it");
+  input
+    .streams()
+    .filter(|stream| {
+      stream
+        .disposition()
+        .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
+    })
+    .map(|stream| {
+      (
+        stream
+          .metadata()
+          .get("comment")
+          .unwrap_or_default()
+          .to_owned(),
+        format!("{:?}", stream.parameters().id()),
+      )
+    })
+    .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -491,9 +711,17 @@ fn ffmpeg_reads_as_source(source: &FfmpegRead, copy: &FfmpegRead) -> Result<(), 
   Ok(())
 }
 
-/// mpg123 decodes the copy to the source's samples, every one.
+/// libmpg123 decodes the copy to the source's samples, every one, and
+/// counts its length as the source's.
 fn mpg123_decodes_as_source(source: &Path, copy: &Path) -> Result<(), String> {
-  let (a, b) = (mpg123_decodes(source), mpg123_decodes(copy));
+  let (source, copy) = (mpg123::reads(source), mpg123::reads(copy));
+  if source.length != copy.length {
+    return Err(format!(
+      "a length of {} samples counted, of {}",
+      copy.length, source.length
+    ));
+  }
+  let (a, b) = (source.pcm, copy.pcm);
   if a.len() != b.len() {
     return Err(format!(
       "{} bytes of samples decoded, of {}",
@@ -557,8 +785,11 @@ impl Seek for Pipe {
 /// its time, its duration and its trim — the LAME tag's delay and padding
 /// made from the source's skip-samples side data — the chapters with
 /// their titles and spans, the cover, and the track's language as the
-/// file's `TLAN`; mpg123 decodes every sample the source decodes to.
-/// Nothing reported.
+/// file's `TLAN`, as libavformat hands it over; libmpg123 decodes every
+/// sample the source decodes to, counts its length, and reads the
+/// `TLAN` and the cover — the front cover, its type, MIME type and bytes
+/// — through its API, as libavformat names the cover's type. Nothing
+/// reported.
 ///
 /// Controls: a frame's byte flipped — both readers catch it; a chapter's
 /// title wired as another — FFmpeg catches it; the first packet's skip
@@ -589,6 +820,33 @@ fn m1_mp3_reads_back_by_ffmpeg_and_mpg123() {
   ffmpeg_reads_as_source(&before, &after).expect("FFmpeg reads the source");
   assert_eq!(after.language, "eng");
   mpg123_decodes_as_source(&source, &copy).expect("mpg123 decodes the source");
+  // The tag through libmpg123's API: the language, and the cover — the
+  // front cover, of PNG, the source's bytes.
+  let read = mpg123::reads(&copy);
+  assert!(
+    read.texts.contains(&("TLAN".into(), "eng".into())),
+    "{:?}",
+    read.texts
+  );
+  let front = |read: &mpg123::Read| -> Vec<(u8, String, Vec<u8>)> { read.pictures.clone() };
+  assert_eq!(
+    front(&read),
+    [(3, "image/png".into(), before.pictures[0].clone())],
+    "libmpg123 reads the front cover"
+  );
+  // And through libavformat's: the picture's type, as it names it.
+  assert_eq!(
+    picture_kinds(&copy),
+    [("Cover (front)".into(), "PNG".into())]
+  );
+  // Control: the source, FFmpeg's own MP3, whose cover is of type 0 —
+  // each judge tells it from the copy's.
+  assert_eq!(picture_kinds(&source), [("Other".into(), "PNG".into())]);
+  assert_ne!(
+    front(&mpg123::reads(&source)),
+    front(&read),
+    "libmpg123 tells the types apart"
+  );
 
   // Control: a frame's byte flipped.
   let flipped = at(&corpus, "m1-flipped.mp3");

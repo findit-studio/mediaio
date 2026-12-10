@@ -18,6 +18,13 @@
 //! | any other attachment | reported ([`Uncarried::Attachment`]) | reported |
 //! | a video, subtitle or data track, or audio of another codec | refused ([`MuxOpenError::CodecNotCarried`]) | refused |
 //!
+//! The `APIC` frame's picture type is always 3, front cover, which FFmpeg
+//! reads back as the comment `Cover (front)`: mediaio's table states no
+//! picture type, so none is lost. FFmpeg's own writer writes 0, `Other`,
+//! where the stream's `comment` names no type (`id3v2enc.c` 379–385,
+//! FFmpeg 8.0). Its MIME type is the codec's, not the attachment's
+//! `mimetype` tag.
+//!
 //! FFmpeg's reader numbers the audio stream first and the cover's after
 //! it, whatever the table's order: a track the table numbers otherwise is
 //! reported ([`Uncarried::StreamOrder`]).
