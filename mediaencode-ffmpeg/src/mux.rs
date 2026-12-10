@@ -14114,7 +14114,7 @@ where
     }
     // The write audit's mirror of the sample tables, but constant-size
     // audio's, which its end makes whole (note §2.7).
-    if !state.rules.mp4_constant.is_some_and(|size| size > 0) {
+    if state.rules.mp4_constant.is_none_or(|size| size == 0) {
       for (dts, bytes) in plan.learned.mov_samples.into_iter().flatten() {
         state.samples.sample(dts, bytes);
       }
@@ -14659,7 +14659,9 @@ fn check_packet_rules<'p>(
   let mut ts_framing = None;
   match rules.ts {
     Some(TsRules::StartCodes { .. }) => {
-      if !ts_annexb_filter(step, state) && (payload.bytes.len() < 5 || !annex_b(payload.bytes)) {
+      let framed =
+        ts_annexb_filter(step, state) || (payload.bytes.len() >= 5 && annex_b(payload.bytes));
+      if !framed {
         return refused(PayloadRule::StartCode);
       }
     }
