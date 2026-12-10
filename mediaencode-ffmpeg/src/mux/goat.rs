@@ -40,7 +40,19 @@
 //! — a failure refuses the packet by name
 //! ([`FfmpegMuxRefusal::OutOfMemory`]), handed back, nothing written. No
 //! byte of a packet is copied: a page's bytes are written from the packet
-//! itself.
+//! itself. The finish asks for the room of its own lines the same way,
+//! where the writes left less ([`FfmpegMuxRefusal::OutOfMemory`] at
+//! [`MuxStage::Trailer`]); the container's name is resolved from the
+//! stack. Laws O20 and M16 fail each allocation an open, a write and a
+//! finish ask for in turn, in a child process, and hold each to its name,
+//! no abort. What they cannot reach: an allocation of the caller's sink
+//! (a `Cursor<Vec<u8>>` growing aborts in `std`), and of the unwind that
+//! catches a sink's panic; a report line past the room reserved for it —
+//! the writers' lines at a packet and at the end, within the counts their
+//! reports keep (`PACKET_LINES`, two a track and `END_LINES` at the end),
+//! are pushed into that room — which a writer reporting more would grow
+//! infallibly; and nothing of libavformat's, which these roads call only
+//! to resolve the name, allocating nothing.
 //!
 //! **The sink.** Each run of bytes a writer answers is written whole into
 //! the caller's sink ([`GoatSink`]), under a guard as libavformat's sink

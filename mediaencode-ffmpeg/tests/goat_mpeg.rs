@@ -41,30 +41,70 @@ use support::Corpus;
 
 /// The bytes this thread allocates, counted for the law of what a write
 /// allocates (M7): the system's allocator, each allocation's size added
-/// to the allocating thread's own count.
+/// to the allocating thread's own count. And the allocations the muxer
+/// asks for while a law arms the count (M16), the one it names failed:
+/// answered null, as an allocator out of memory answers.
 struct Counting;
 
 std::thread_local! {
   static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+  static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+  static FAIL_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this allocation is the one to fail: counted while armed.
+fn injected() -> bool {
+  ARMED
+    .try_with(|armed| {
+      if !armed.get() {
+        return false;
+      }
+      let seen = SEEN.with(|seen| {
+        seen.set(seen.get() + 1);
+        seen.get()
+      });
+      let failed = FAIL_AT.with(std::cell::Cell::get) == seen;
+      if failed && std::env::var_os("GOAT_OOM_TRACE").is_some() {
+        // Where it failed, for a run that aborts: disarmed, so what the
+        // trace allocates is not counted.
+        armed.set(false);
+        eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        armed.set(true);
+      }
+      failed
+    })
+    .unwrap_or(false)
 }
 
 // SAFETY: every call is the system allocator's, with the caller's own
-// arguments; the count touches no allocation, a thread-local of a
-// constant initializer, `try_with` answering nothing once it is gone.
+// arguments, or answers null — an allocation failed, which every caller
+// of `GlobalAlloc` must take; the counts touch no allocation,
+// thread-locals of constant initializers, `try_with` answering nothing
+// once they are gone.
 unsafe impl std::alloc::GlobalAlloc for Counting {
   unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+    if injected() {
+      return std::ptr::null_mut();
+    }
     let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size() as u64));
     // SAFETY: the caller's layout.
     unsafe { std::alloc::System.alloc(layout) }
   }
 
   unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+    if injected() {
+      return std::ptr::null_mut();
+    }
     let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size() as u64));
     // SAFETY: as `alloc`.
     unsafe { std::alloc::System.alloc_zeroed(layout) }
   }
 
   unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+    if injected() {
+      return std::ptr::null_mut();
+    }
     let _ = ALLOCATED.try_with(|n| n.set(n.get() + new_size as u64));
     // SAFETY: the caller's block, layout and size.
     unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
@@ -81,6 +121,14 @@ static ALLOCATOR: Counting = Counting;
 
 fn allocated() -> u64 {
   ALLOCATED.with(std::cell::Cell::get)
+}
+
+/// `call`, each allocation it asks for counted, the `FAIL_AT`th failed.
+fn armed<T>(call: impl FnOnce() -> T) -> T {
+  ARMED.set(true);
+  let out = call();
+  ARMED.set(false);
+  out
 }
 
 // ---------------------------------------------------------------------
@@ -2582,5 +2630,266 @@ fn m15_a_table_mpeg_cannot_open_is_refused_by_name() {
       "{rate}: {refused:?}"
     );
     assert_eq!(bytes, 0, "nothing written");
+  }
+}
+
+/// What a child of M16 did, the `fail_at`th allocation the muxer asked
+/// for failed: the call that answered it by name — `open`, `write` or
+/// `finish` — or `none`; and the allocations counted by the end of the
+/// open, of the writes and of the finish. A packet refused is written
+/// again, as it was handed back; a whole stream is read back by FFmpeg's
+/// demuxer as the source's.
+// The refusal hands the packet back: an error as large as the packet.
+#[allow(clippy::result_large_err)]
+fn oom_child(
+  source: &Path,
+  container: &str,
+  target: &Path,
+  fail_at: u64,
+  sides: usize,
+) -> (&'static str, [u64; 3]) {
+  let (table, chapters, audio) = read_source(source);
+  let audio: Vec<_> = audio
+    .into_iter()
+    .enumerate()
+    .map(|(nth, packet)| match SIDE_KINDS.get(nth) {
+      Some(&kind) if nth < sides => side_data_added(packet, kind),
+      _ => packet,
+    })
+    .collect();
+  FAIL_AT.set(fail_at);
+  SEEN.set(0);
+  let file = File::create(target).expect("create");
+  let opened = armed(|| {
+    FfmpegOwnedMuxer::open(
+      file,
+      ContainerName::new(container),
+      table,
+      &chapters,
+      PacketLimits::default(),
+    )
+  });
+  let mut muxer = match opened {
+    Ok((muxer, _)) => muxer,
+    Err(error) => {
+      assert!(
+        matches!(
+          error,
+          MuxOpenError::Mpeg {
+            rule: MpegOpenRule::OutOfMemory { .. },
+            ..
+          }
+        ),
+        "open: {error:?}"
+      );
+      let seen = SEEN.get();
+      return ("open", [seen; 3]);
+    }
+  };
+  let opened = SEEN.get();
+  let mut phase = "none";
+  for packet in audio {
+    let mut packet = packet;
+    loop {
+      match armed(|| muxer.write_audio(packet)) {
+        Ok(()) => break,
+        Err(MuxError::Backend {
+          refusal: FfmpegMuxRefusal::OutOfMemory { .. },
+          packet: back,
+        }) => {
+          phase = "write";
+          packet = back;
+        }
+        Err(other) => panic!("write: {:?}", other.map_packet(drop)),
+      }
+    }
+  }
+  let wrote = SEEN.get();
+  if let Err(fault) = armed(|| muxer.finish_into_sink()) {
+    assert!(
+      matches!(fault.refusal(), Some(FfmpegMuxRefusal::OutOfMemory { .. })),
+      "finish: {fault:?}"
+    );
+    return ("finish", [opened, wrote, SEEN.get()]);
+  }
+  ffmpeg_reads_as_source(&ffmpeg_reads(source), &ffmpeg_reads(target))
+    .expect("FFmpeg reads the source");
+  (phase, [opened, wrote, SEEN.get()])
+}
+
+/// Kinds of packet side data no MPEG audio stream holds, each reported
+/// once: past the report's room a packet's lines ask for more. New
+/// extradata, a parameter change and skip-samples left out — each a
+/// rule of its own.
+const SIDE_KINDS: [i32; 24] = [
+  3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+];
+
+/// `packet` with one more entry of side data, of `kind`.
+fn side_data_added(
+  packet: AudioTrackPacket<Ffmpeg, FfmpegBytes>,
+  kind: i32,
+) -> AudioTrackPacket<Ffmpeg, FfmpegBytes> {
+  let entry = mediaio_ffmpeg::extras::SideDataEntry::new(
+    kind,
+    FfmpegBytes::try_copy_from_slice(&[0; 8]).expect("a copy"),
+  );
+  let (track, p) = packet.into_parts();
+  let (pts, dts, duration, flags) = (p.pts(), p.dts(), p.duration(), p.flags());
+  let (data, mut extra) = p.into_parts();
+  let mut sides = extra.side_data().to_vec();
+  sides.push(entry);
+  extra.set_side_data(sides);
+  AudioTrackPacket::new(
+    track,
+    DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
+      .with_pts(pts)
+      .with_dts(dts)
+      .with_duration(duration)
+      .with_flags(flags),
+  )
+}
+
+/// Every allocation the muxer asks for of `source` remuxed into
+/// `container`, failed in turn, each in a child process of this test's
+/// binary: each call that answers, and the counts of the run of no
+/// failure.
+fn oom_sweep(
+  test: &str,
+  source: &Path,
+  container: &str,
+  target: &Path,
+  sides: usize,
+) -> (Vec<(u64, String)>, [u64; 3]) {
+  let child = |fail_at: u64| {
+    let mut child = Command::new(std::env::current_exe().expect("this binary"));
+    child
+      .args([test, "--exact", "--nocapture", "--test-threads=1"])
+      .env("GOAT_OOM_AT", fail_at.to_string())
+      .env("GOAT_OOM_SOURCE", source)
+      .env("GOAT_OOM_CONTAINER", container)
+      .env("GOAT_OOM_TARGET", target)
+      .env("GOAT_OOM_SIDES", sides.to_string());
+    child
+  };
+  let mut answered = Vec::new();
+  for fail_at in 1.. {
+    let out = child(fail_at).output().expect("the child runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+      // Again, where the allocation failed traced.
+      let traced = child(fail_at)
+        .env("GOAT_OOM_TRACE", "1")
+        .output()
+        .expect("the child runs");
+      panic!(
+        "allocation {fail_at}: {}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&traced.stderr)
+      );
+    }
+    let line = stdout
+      .lines()
+      .find_map(|line| line.split_once("GOAT_OOM ").map(|(_, answer)| answer))
+      .expect("the child's answer");
+    let mut fields = line.split(' ');
+    let phase = fields.next().expect("the phase");
+    let counts: Vec<u64> = fields.map(|n| n.parse().expect("a count")).collect();
+    let counts: [u64; 3] = counts.try_into().expect("three counts");
+    if counts[2] < fail_at {
+      assert_eq!(phase, "none", "allocation {fail_at}: none failed");
+      return (answered, counts);
+    }
+    assert_ne!(
+      phase, "none",
+      "allocation {fail_at} failed and no call answered it"
+    );
+    answered.push((fail_at, phase.to_owned()));
+  }
+  unreachable!("the sweep ends where no allocation failed")
+}
+
+/// The child's half of M16: its run, answered on stdout.
+fn oom_child_of_env() -> bool {
+  let Some(fail_at) = std::env::var_os("GOAT_OOM_AT") else {
+    return false;
+  };
+  let var = |name| std::env::var_os(name).expect(name);
+  let (phase, [opened, wrote, finished]) = oom_child(
+    Path::new(&var("GOAT_OOM_SOURCE")),
+    var("GOAT_OOM_CONTAINER").to_str().expect("a name"),
+    Path::new(&var("GOAT_OOM_TARGET")),
+    fail_at
+      .to_str()
+      .and_then(|n| n.parse().ok())
+      .expect("a count"),
+    var("GOAT_OOM_SIDES")
+      .to_str()
+      .and_then(|n| n.parse().ok())
+      .expect("a count"),
+  );
+  println!("GOAT_OOM {phase} {opened} {wrote} {finished}");
+  true
+}
+
+/// **M16 — an allocation that fails is answered by name, never an
+/// abort.** Each allocation the muxer asks for, failed in turn — the
+/// system allocator answering null — each run in a child process of this
+/// test's binary: LAME's MP3 with chapters and a PNG cover into `mp3`;
+/// FFmpeg's MP2 into `mp2`; and that MP3, its first packets each with a
+/// kind of side data no MPEG stream holds, so that the report's lines
+/// outgrow the room the open reserved — as many kinds as reach the
+/// write's reservation, and as many as leave the finish's short. No run
+/// aborts or panics: the open answers each failure of its own by name
+/// ([`MpegOpenRule::OutOfMemory`]), as a write and the finish do
+/// ([`FfmpegMuxRefusal::OutOfMemory`]) — a packet handed back and written
+/// again, and the stream read back whole by FFmpeg's demuxer, so the
+/// refusal wrote nothing; a finish refused is no file answered good. Of
+/// a table of no report to grow, a write and the finish allocate nothing.
+///
+/// Controls: the run of no failure — the allocation past the last — is
+/// answered by no call and reads back whole; the side data's runs' writes,
+/// and finish, allocate, and one of their failures is each one's.
+#[test]
+fn m16_a_failed_allocation_is_answered_by_name() {
+  if oom_child_of_env() {
+    return;
+  }
+  let Some(corpus) = Corpus::new() else { return };
+  if !(tools("libmp3lame") && tools("mp2")) {
+    return;
+  }
+  let test = "m16_a_failed_allocation_is_answered_by_name";
+  let lame = lame_mp3(&corpus);
+  for (name, source, container) in [("mp3", &lame, "mp3"), ("mp2", &mp2(&corpus), "mp2")] {
+    let target = at(&corpus, &format!("m16.{container}"));
+    let (answered, counts) = oom_sweep(test, source, container, &target, 0);
+    eprintln!("{name}: {counts:?} {answered:?}");
+    assert!(counts[0] > 0, "{name}: the open allocates");
+    assert_eq!(counts[1], counts[0], "{name}: the writes allocate nothing");
+    assert_eq!(counts[2], counts[1], "{name}: the finish allocates nothing");
+    assert!(answered.iter().all(|(_, phase)| phase == "open"), "{name}");
+    assert_eq!(answered.len() as u64, counts[0], "{name}: each answered");
+  }
+
+  // A write's and the finish's own: the first count of kinds whose
+  // writes allocate, and the first whose finish does.
+  for (phase, grown) in [
+    ("write", (|c: [u64; 3]| c[1] > c[0]) as fn([u64; 3]) -> bool),
+    ("finish", |c: [u64; 3]| c[2] > c[1]),
+  ] {
+    let (answered, counts) = (1..=SIDE_KINDS.len())
+      .find_map(|kinds| {
+        let target = at(&corpus, &format!("m16-{phase}-{kinds}.mp3"));
+        let (answered, counts) = oom_sweep(test, &lame, "mp3", &target, kinds);
+        grown(counts).then_some((answered, counts))
+      })
+      .unwrap_or_else(|| panic!("a count of side data whose {phase} allocates"));
+    eprintln!("{phase}: {counts:?} {answered:?}");
+    assert!(
+      answered.iter().any(|(_, answered)| answered == phase),
+      "the {phase} answers a failure"
+    );
+    assert_eq!(answered.len() as u64, counts[2], "each answered");
   }
 }

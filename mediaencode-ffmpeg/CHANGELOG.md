@@ -39,10 +39,17 @@ crate moves only when it changes.
   `FfmpegMuxRefusal::ClockInexact`, new, of a time on no tick of the
   stream's clock), a video frame's off its frame rate's ticks among them,
   never rounded; a stream a reader numbers otherwise
-  than the table is reported (`Uncarried::StreamOrder`, new). The laws
-  read every file back with FFmpeg's demuxer, symphonia and the `ogg`
-  crate (`tests/goat_ogg.rs`). File-level tags have no channel in the
-  muxer yet, for any container (the census's A15).
+  than the table is reported (`Uncarried::StreamOrder`, new); a chapter's
+  end is judged against the next chapter by start, as FFmpeg's reader
+  ends it, whatever the table's order; a track's coded side data —
+  replay gain among it — is reported by kind, not written
+  (`Uncarried::CodedSideData`). The laws read every file back with
+  FFmpeg's demuxer and decoder, symphonia and the `ogg` crate
+  (`tests/goat_ogg.rs`) — Theora over a fixture libtheora 1.2.0 wrote,
+  committed with the program that made it — and fail each allocation an
+  open, a write and a finish ask for in turn, each answered by name,
+  none an abort. File-level tags have no channel in the muxer yet, for
+  any container (the census's A15).
 
 - **MPEG audio, through the family's own writer** (findit-studio/mediaio#98).
   `mp3` and `mp2` are no longer withheld: `CarrierMuxer` routes them to
@@ -68,8 +75,16 @@ crate moves only when it changes.
   rule as Ogg's, is written and reported (`Rewrite::Timeline`), as MPEG
   audio states no time to refuse it by; a stream whose first packet skips nothing,
   which FFmpeg's readers then trim by the decoder's delay, is reported
-  (`Rewrite::DecoderDelayTrimmed`, new). The laws read every file back
-  with FFmpeg's demuxer and mpg123 (`tests/goat_mpeg.rs`).
+  (`Rewrite::DecoderDelayTrimmed`, new); the count runs from the
+  stream's origin, so an encoder's first packet before it — MP2's, by
+  its 481 samples of delay — is reported too. A stream of no frame is
+  refused at `finish` (`MpegRule::NothingWritten`), as Ogg's is; the
+  cover FFmpeg's reader numbers after the audio, a table that numbers it
+  first is reported (`Uncarried::StreamOrder`); a track's coded side
+  data is reported by kind, not written. The laws read every file back
+  through libavformat's API and libmpg123's, loaded at run time — the
+  samples, the length, the ID3v2 frames and pictures — and fail each
+  allocation in turn as Ogg's do (`tests/goat_mpeg.rs`).
   `MuxOpenError::ContainerWithheld` and `Withheld`, added in this release
   for Ogg, MP3 and MP2, are gone with the last of them.
 
