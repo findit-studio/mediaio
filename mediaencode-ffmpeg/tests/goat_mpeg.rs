@@ -2081,3 +2081,144 @@ fn m13_replay_gain_is_reported_not_written() {
     assert_eq!(lines(&report), expected, "{gained}: {report:?}");
   }
 }
+
+/// One packet's duration and side data, edited before its write.
+type Edit<'a> =
+  &'a dyn Fn(usize, &mut Option<Timestamp>, &mut Vec<mediaio_ffmpeg::extras::SideDataEntry>);
+
+/// Writes `source` into `mp3` at `target`, each packet edited by `edit`:
+/// the report.
+fn write_edited(source: &Path, target: &Path, edit: Edit<'_>) -> MuxReport {
+  let (table, _, audio) = read_source(source);
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    File::create(target).expect("create"),
+    ContainerName::new("mp3"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("open");
+  for (nth, packet) in audio.into_iter().enumerate() {
+    let (track, p) = packet.into_parts();
+    let (pts, dts, mut duration, flags) = (p.pts(), p.dts(), p.duration(), p.flags());
+    let (data, mut extra) = p.into_parts();
+    let mut sides = extra.side_data().to_vec();
+    edit(nth, &mut duration, &mut sides);
+    extra.set_side_data(sides);
+    let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
+      .with_pts(pts)
+      .with_dts(dts)
+      .with_duration(duration)
+      .with_flags(flags);
+    muxer
+      .write_audio(AudioTrackPacket::new(track, p))
+      .unwrap_or_else(|error| panic!("{:?}", error.map_packet(drop)));
+  }
+  muxer.finish_into_sink().expect("finished").1
+}
+
+/// **M14 — what MPEG audio does not keep of a packet is reported by
+/// name, once.** LAME's MP3 into `mp3`, one packet at a time edited:
+///
+/// - a duration 3 ms longer than its frame's samples — the frame is read
+///   back lasting its samples: [`Rewrite::Durations`];
+/// - a skip on a packet after the first, and a discard on one before the
+///   last — neither held, the LAME tag's delay and padding the first's
+///   and the last's: skip-samples side data, [`Uncarried::SideData`];
+/// - another kind of side data, on two packets — not written: its kind,
+///   once.
+///
+/// Control: the stream unedited — none of those lines; and each edit's
+/// own, which reports its own line and no other's.
+#[test]
+fn m14_what_a_packet_states_and_mpeg_does_not_keep_is_reported() {
+  use mediaio_ffmpeg::extras::SideDataEntry;
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = lame_mp3(&corpus);
+  let skip = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+  let other = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_STRINGS_METADATA as i32;
+  let entry = |kind: i32, bytes: &[u8]| {
+    SideDataEntry::new(
+      kind,
+      FfmpegBytes::try_copy_from_slice(bytes).expect("a copy"),
+    )
+  };
+  let trim = |skip_samples: u32, discard: u32| {
+    let mut bytes = [0u8; 10];
+    bytes[0..4].copy_from_slice(&skip_samples.to_le_bytes());
+    bytes[4..8].copy_from_slice(&discard.to_le_bytes());
+    bytes
+  };
+  // Each line of the report a packet's edit may add.
+  let added = |report: &MuxReport| -> Vec<String> {
+    report
+      .uncarried()
+      .iter()
+      .filter_map(|line| match line {
+        Uncarried::Rewritten { rewrite, .. } => Some(format!("{rewrite:?}")),
+        Uncarried::SideData { kind, fate, .. } => Some(format!("side data {kind} {fate:?}")),
+        _ => None,
+      })
+      .collect()
+  };
+
+  let plain = write_edited(&source, &at(&corpus, "m14.mp3"), &|_, _, _| {});
+  assert_eq!(added(&plain), Vec::<String>::new(), "{plain:?}");
+
+  let longer = at(&corpus, "m14-longer.mp3");
+  let report = write_edited(&source, &longer, &|nth, duration, _| {
+    if nth == 5 {
+      *duration = duration.map(|d| {
+        let ticks =
+          3 * i64::from(d.timebase().den().get()) / (1000 * i64::from(d.timebase().num()));
+        Timestamp::new(d.pts() + ticks, d.timebase())
+      });
+    }
+  });
+  assert_eq!(added(&report), ["Durations"], "{report:?}");
+  let (before, after) = (ffmpeg_reads(&source), ffmpeg_reads(&longer));
+  assert_eq!(
+    after.frames[5].duration, before.frames[5].duration,
+    "read back lasting its samples"
+  );
+
+  let report = write_edited(&source, &at(&corpus, "m14-skip.mp3"), &|nth, _, sides| {
+    if nth == 5 {
+      sides.push(entry(skip, &trim(100, 0)));
+    }
+  });
+  assert_eq!(
+    added(&report),
+    [format!("side data {skip} Dropped")],
+    "{report:?}"
+  );
+
+  let report = write_edited(
+    &source,
+    &at(&corpus, "m14-discard.mp3"),
+    &|nth, _, sides| {
+      if nth == 5 {
+        sides.push(entry(skip, &trim(0, 100)));
+      }
+    },
+  );
+  assert_eq!(
+    added(&report),
+    [format!("side data {skip} Dropped")],
+    "{report:?}"
+  );
+
+  let report = write_edited(&source, &at(&corpus, "m14-other.mp3"), &|nth, _, sides| {
+    if nth == 5 || nth == 6 {
+      sides.push(entry(other, b"key\0value\0"));
+    }
+  });
+  assert_eq!(
+    added(&report),
+    [format!("side data {other} Dropped")],
+    "{report:?}"
+  );
+}

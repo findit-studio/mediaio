@@ -2364,3 +2364,90 @@ fn o15_replay_gain_is_reported_not_written() {
     assert_eq!(lines, expected, "{gained}: {report:?}");
   }
 }
+
+/// **O16 — what the writer names by its own track is reported by the
+/// table's.** Vorbis encoded into Matroska with a PNG attached, the
+/// table turned so the attachment comes first — the cover, which the
+/// writer holds no stream for — and the Vorbis track second, the writer's
+/// first: the encoder's comment the writer reports
+/// ([`OggLoss::EncoderComment`]) names table track 1, and a packet 3 ms
+/// late, which the writer refuses ([`OggPacketRule::Gap`]), names track 1.
+///
+/// Control: the table in its own order, the Vorbis track first — both
+/// name track 0.
+#[test]
+fn o16_the_writers_track_is_reported_by_the_tables() {
+  let Some(corpus) = Corpus::new() else { return };
+  let cover = green_png(&corpus);
+  let mkv = at(&corpus, "o16.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=1.21",
+    "-attach",
+    text(&cover),
+    "-metadata:s:t",
+    "mimetype=image/png",
+    "-c:a",
+    "vorbis",
+    "-strict",
+    "-2",
+    "-ac",
+    "2",
+    text(&mkv),
+  ]);
+  for turned in [true, false] {
+    let (mut table, _, timed) = read_source(&mkv);
+    assert_eq!(
+      table.iter().map(|row| row.kind()).collect::<Vec<_>>(),
+      [TrackKind::Audio, TrackKind::Attachment],
+      "the premise"
+    );
+    if turned {
+      table.swap(0, 1);
+    }
+    let vorbis = TrackIndex::new(usize::from(turned));
+    let (mut muxer, opened) = FfmpegOwnedMuxer::open(
+      File::create(at(&corpus, &format!("o16-{turned}.oga"))).expect("create"),
+      ContainerName::new("oga"),
+      table,
+      &[],
+      PacketLimits::default(),
+    )
+    .expect("open");
+    assert!(
+      opened.uncarried().iter().any(|line| matches!(
+        line,
+        Uncarried::Ogg { track, loss: OggLoss::EncoderComment { .. } } if *track == vorbis
+      )),
+      "{turned}: {opened:?}"
+    );
+    let mut refused = None;
+    for (nth, packet) in timed.into_iter().enumerate() {
+      let DemuxedPacket::Audio(p) = packet else {
+        continue;
+      };
+      let (_, p) = p.into_parts();
+      let p = AudioTrackPacket::new(vorbis, p);
+      let p = if nth == 12 { nudged(p, 3) } else { p };
+      if let Err(error) = muxer.write_audio(p) {
+        refused = Some(error.map_packet(drop));
+        break;
+      }
+    }
+    assert!(
+      matches!(
+        refused,
+        Some(MuxError::Backend {
+          refusal: FfmpegMuxRefusal::Ogg {
+            track: Some(track),
+            rule: OggRule::Packet(OggPacketRule::Gap { .. }),
+          },
+          ..
+        }) if track == vorbis
+      ),
+      "{turned}: {refused:?}"
+    );
+  }
+}
