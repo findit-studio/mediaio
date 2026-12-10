@@ -769,3 +769,6 @@ impl OggLoss {
     }
   }
 }
+
+#[cfg(test)]
+mod tests;

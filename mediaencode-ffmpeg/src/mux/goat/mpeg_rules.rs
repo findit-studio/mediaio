@@ -781,3 +781,6 @@ impl MpegLoss {
     }
   }
 }
+
+#[cfg(test)]
+mod tests;
