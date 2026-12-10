@@ -35,7 +35,10 @@
 //! carries neither, or [`FfmpegMuxRefusal::ClockInexact`] where the time
 //! lands on no tick of the stream's clock. A frame of video is written at
 //! the tick of its frame rate its time agrees with; one between two ticks
-//! is refused ([`FfmpegMuxRefusal::ClockInexact`]), never rounded. A
+//! is refused ([`FfmpegMuxRefusal::ClockInexact`]), never rounded — VP8's
+//! rate the track's frame rate, else its ticket's, else a tick of its
+//! time base, in the order FFmpeg's writer takes them (see
+//! `vp8_frame_rate`). A
 //! duration shorter than the samples a packet holds is an end trim — the
 //! duration skip-samples side data states, as FFmpeg's encoders and
 //! readers state it: the side data itself is not written, and is not
@@ -1011,6 +1014,19 @@ fn ogg_codec<'a, D: AsRef<[u8]>>(
 /// A VP8 stream's frame rate, frames a second as a fraction: the track's,
 /// else its ticket's, else a tick of its time base; `(0, 1)` where none
 /// is known, which oggoat refuses by name.
+///
+/// FFmpeg's writer, too, writes the stream's time base into the header as
+/// its rate (`ogg_build_vp8_headers`, `libavformat/oggenc.c` 447–448 in
+/// FFmpeg 9.0.1), first set to a tick of the stream's frame rate
+/// (`r_frame_rate`) where its caller set one (439–446): a frame rate where
+/// one is known, else the time base's tick — the order here, the track's
+/// frame rate the one its demuxer read (`avg_frame_rate`), the ticket's
+/// the encoder's. The header's rate is the stream's clock: a frame whose
+/// time is on none of its ticks is refused by name
+/// ([`FfmpegMuxRefusal::ClockInexact`]) rather than counted at the
+/// nearest, as a caller of FFmpeg's writer would count it into the time
+/// base the writer set. Where the rate is the time base's own, every time
+/// lands on a tick.
 fn vp8_frame_rate<D>(description: &TrackDescription<Ffmpeg, D, CodecTicket>) -> (u32, u32) {
   let positive = |num: i32, den: i32| match (u32::try_from(num), u32::try_from(den)) {
     (Ok(num), Ok(den)) if num > 0 && den > 0 => Some((num, den)),

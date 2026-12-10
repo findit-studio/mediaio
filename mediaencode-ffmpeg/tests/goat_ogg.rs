@@ -1861,6 +1861,25 @@ fn vorbis_ms_mkv(corpus: &Corpus, name: &str) -> PathBuf {
   encoded_ms_mkv(corpus, "vorbis", name)
 }
 
+/// `p`, its times `by` milliseconds later: a frame of a Matroska source.
+fn nudged_frame(
+  p: VideoTrackPacket<Ffmpeg, FfmpegBytes>,
+  by: i64,
+) -> VideoTrackPacket<Ffmpeg, FfmpegBytes> {
+  let (track, p) = p.into_parts();
+  let later = |time: Option<Timestamp>| time.map(|t| Timestamp::new(t.pts() + by, t.timebase()));
+  let (pts, dts, duration, flags) = (later(p.pts()), later(p.dts()), p.duration(), p.flags());
+  let (data, extra) = p.into_parts();
+  VideoTrackPacket::new(
+    track,
+    DemuxVideoPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
+      .with_pts(pts)
+      .with_dts(dts)
+      .with_duration(duration)
+      .with_flags(flags),
+  )
+}
+
 /// Each timed stream's packets as FFmpeg's demuxer reads them, each time
 /// and duration at the nearest millisecond, and its bytes' length.
 /// A packet's bytes' length, and its time and duration at the nearest
@@ -1905,16 +1924,28 @@ fn write_nudged(
   )
   .expect("the table is one the container holds");
   for (nth, packet) in timed.into_iter().enumerate() {
-    let DemuxedPacket::Audio(p) = packet else {
-      panic!("an audio source");
-    };
-    let p = match nudge {
-      Some((at, by)) if at == nth => nudged(p, by),
-      _ => p,
-    };
-    muxer
-      .write_audio(p)
-      .map_err(|error| error.map_packet(drop))?;
+    let by = nudge.filter(|&(at, _)| at == nth).map(|(_, by)| by);
+    match packet {
+      DemuxedPacket::Audio(p) => {
+        let p = match by {
+          Some(by) => nudged(p, by),
+          None => p,
+        };
+        muxer
+          .write_audio(p)
+          .map_err(|error| error.map_packet(drop))?;
+      }
+      DemuxedPacket::Video(p) => {
+        let p = match by {
+          Some(by) => nudged_frame(p, by),
+          None => p,
+        };
+        muxer
+          .write_video(p)
+          .map_err(|error| error.map_packet(drop))?;
+      }
+      other => panic!("a packet the source should not hold: {other:?}"),
+    }
   }
   let (_, report) = muxer.finish_into_sink().map_err(MuxError::Fault)?;
   Ok(report)
@@ -2040,4 +2071,96 @@ fn o12_a_millisecond_clock_over_44100_is_written_by_the_samples() {
     ),
     "{refused:?}"
   );
+}
+
+/// **O13 — a VP8 frame is written at its frame rate's tick, and one
+/// between two ticks is refused, never rounded.** VP8 at 30000/1001
+/// frames a second in Matroska, which counts milliseconds — a frame
+/// lasting 33.37 ms: the header states the track's frame rate, each
+/// frame's millisecond agrees with its tick of that rate, so it is
+/// written, nothing reported of its times, and FFmpeg's demuxer reads
+/// every frame back in the source's millisecond.
+///
+/// Controls: one frame 5 ms late, and one 1 ms late — on no tick of the
+/// frame rate, the nearest tick reading back a millisecond or more away
+/// — each refused by name ([`FfmpegMuxRefusal::ClockInexact`], the clock
+/// the header states), the packet handed back; the judge a millisecond
+/// off, caught.
+#[test]
+fn o13_a_vp8_frame_off_its_frame_rate_is_refused() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !has_encoder("libvpx") {
+    eprintln!("skip: this ffmpeg has no libvpx");
+    return;
+  }
+  let mkv = at(&corpus, "o13.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=64x48:rate=30000/1001:duration=1",
+    "-c:v",
+    "libvpx",
+    "-b:v",
+    "200k",
+    text(&mkv),
+  ]);
+  let copy = at(&corpus, "o13.ogv");
+  let report = write_nudged(&mkv, "ogv", &copy, None).expect("written whole");
+  assert!(
+    !report
+      .uncarried()
+      .iter()
+      .any(|line| matches!(line, Uncarried::Rewritten { .. })),
+    "{report:?}"
+  );
+  let times = |read: &FfmpegRead| -> Vec<(usize, Option<i64>)> {
+    in_millis(read)[0]
+      .iter()
+      .map(|&(bytes, pts, _)| (bytes, pts))
+      .collect()
+  };
+  let source = times(&ffmpeg_reads(&mkv));
+  let read = times(&ffmpeg_reads(&copy));
+  assert_eq!(read, source, "read back in the source's milliseconds");
+  assert_eq!(source.len(), 30, "the premise: a second of frames");
+  assert!(
+    source
+      .iter()
+      .any(|(_, pts)| pts.is_some_and(|ms| ms * 30_000 % 1_001_000 != 0)),
+    "the premise: a millisecond no frame's tick lands on"
+  );
+  let mut off = source.clone();
+  off[7].1 = off[7].1.map(|ms| ms + 1);
+  assert_ne!(read, off, "the judge catches a millisecond");
+
+  for by in [5, 1] {
+    let refused = write_nudged(
+      &mkv,
+      "ogv",
+      &at(&corpus, &format!("o13-{by}.ogv")),
+      Some((7, by)),
+    )
+    .expect_err("a frame off its tick is refused");
+    match refused {
+      MuxError::Backend {
+        refusal:
+          FfmpegMuxRefusal::ClockInexact {
+            track,
+            timestamp,
+            clock,
+          },
+        ..
+      } => {
+        assert_eq!(track.get(), 0);
+        assert_eq!(Some(timestamp.pts()), source[7].1.map(|ms| ms + by), "{by}");
+        assert_eq!(
+          (clock.num(), clock.den().get()),
+          (1001, 30_000),
+          "the header's rate"
+        );
+      }
+      other => panic!("{by}: {other:?}"),
+    }
+  }
 }
