@@ -2480,3 +2480,107 @@ fn m14_what_a_packet_states_and_mpeg_does_not_keep_is_reported() {
     "{report:?}"
   );
 }
+
+/// `row` described by the parameters `params` makes of its codec: its
+/// ticket, its time base, its extradata and its language kept.
+fn reparamed(
+  row: TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket>,
+  params: impl FnOnce(CodecId) -> mediaencode::mediaspine::demuxer::TrackParams<Ffmpeg>,
+) -> TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket> {
+  let codec = row.codec();
+  let (timebase, _, extradata, ticket, language, _, _) = row.into_parts_with_disposition();
+  TrackDescription::new(timebase, params(codec), ticket)
+    .expect("a timed description")
+    .with_extradata(extradata)
+    .with_language(language)
+}
+
+/// **M15 — a table the MPEG audio road cannot open is refused by name,
+/// and nothing is written.** Over an MP2 stream's one track: described as
+/// data while its ticket is audio ([`MuxOpenError::MediaTypeMismatch`]);
+/// of a kind no backend named ([`MuxOpenError::UnknownTrackKind`]); and
+/// its ticket's sample rate 0, or past what a clock of 32-bit terms
+/// counts — its parameters' `int` negative —
+/// ([`MuxOpenError::ConfigurationInvalid`]).
+///
+/// Control: the table as read opens.
+#[test]
+fn m15_a_table_mpeg_cannot_open_is_refused_by_name() {
+  use mediaencode::mediaspine::demuxer::{DataTrackParams, TrackParams, UnknownTrackParams};
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("mp2") {
+    return;
+  }
+  let source = mp2(&corpus);
+  let open = |name: &str, change: &dyn Fn(&mut Table)| {
+    let (mut table, _, _) = read_source(&source);
+    change(&mut table);
+    let target = at(&corpus, name);
+    let opened = FfmpegOwnedMuxer::open(
+      File::create(&target).expect("create"),
+      ContainerName::new("mp2"),
+      table,
+      &[],
+      PacketLimits::default(),
+    )
+    .map(drop);
+    (opened, std::fs::metadata(&target).expect("the file").len())
+  };
+  // The ticket's sample rate set to `rate`.
+  let rated = |rate: i32| {
+    move |table: &mut Table| {
+      let index = table[0].side_data().stream_index();
+      let mut parameters = table[0].side_data().rebuild().expect("the parameters");
+      // SAFETY: `parameters` owns its `AVCodecParameters`, live for the
+      // write; `sample_rate` is a plain integer field.
+      unsafe {
+        (*parameters.as_mut_ptr()).sample_rate = rate;
+      }
+      *table[0].side_data_mut() =
+        CodecTicket::mirror(&parameters, index, usize::MAX).expect("the ticket");
+    }
+  };
+
+  let (opened, _) = open("m15.mp2", &|_| {});
+  opened.expect("the table as read opens");
+
+  let (refused, bytes) = open("m15-data.mp2", &|table| {
+    let row = table.remove(0);
+    table.insert(
+      0,
+      reparamed(row, |codec| TrackParams::Data(DataTrackParams::new(codec))),
+    );
+  });
+  assert!(
+    matches!(refused, Err(MuxOpenError::MediaTypeMismatch { track }) if track.get() == 0),
+    "{refused:?}"
+  );
+  assert_eq!(bytes, 0, "nothing written");
+
+  let (refused, bytes) = open("m15-unknown.mp2", &|table| {
+    let row = table.remove(0);
+    table.insert(
+      0,
+      reparamed(row, |codec| {
+        TrackParams::Unknown(UnknownTrackParams::new(codec))
+      }),
+    );
+  });
+  assert!(
+    matches!(refused, Err(MuxOpenError::UnknownTrackKind { track }) if track.get() == 0),
+    "{refused:?}"
+  );
+  assert_eq!(bytes, 0, "nothing written");
+
+  for rate in [0, -1] {
+    let (refused, bytes) = open(&format!("m15-rate{rate}.mp2"), &rated(rate));
+    assert!(
+      matches!(
+        refused,
+        Err(MuxOpenError::ConfigurationInvalid { track, .. }) if track.get() == 0
+      ),
+      "{rate}: {refused:?}"
+    );
+    assert_eq!(bytes, 0, "nothing written");
+  }
+}

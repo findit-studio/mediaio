@@ -2737,3 +2737,110 @@ fn o18_theora_reads_back_by_ffmpeg_and_the_ogg_crate() {
   .expect_err("caught");
   assert!(caught.starts_with("frame"), "{caught}");
 }
+
+/// `row` described by the parameters `params` makes of its codec: its
+/// ticket, its time base, its extradata and its language kept.
+fn reparamed(
+  row: TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket>,
+  params: impl FnOnce(CodecId) -> mediaencode::mediaspine::demuxer::TrackParams<Ffmpeg>,
+) -> TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket> {
+  let codec = row.codec();
+  let (timebase, _, extradata, ticket, language, _, _) = row.into_parts_with_disposition();
+  TrackDescription::new(timebase, params(codec), ticket)
+    .expect("a timed description")
+    .with_extradata(extradata)
+    .with_language(language)
+}
+
+/// **O19 — a table the Ogg road cannot open is refused by name, and
+/// nothing is written.** Over the Theora fixture's one track: described
+/// as data while its ticket is video ([`MuxOpenError::MediaTypeMismatch`]);
+/// of a kind no backend named ([`MuxOpenError::UnknownTrackKind`]); and a
+/// frame rate of `2^31` frames a second, which no clock of 32-bit terms
+/// counts ([`MuxOpenError::ConfigurationInvalid`]).
+///
+/// Controls: the table as read opens; and a frame rate of `2^31 - 1`
+/// frames, the most a clock counts, opens.
+#[test]
+fn o19_a_table_ogg_cannot_open_is_refused_by_name() {
+  use mediaencode::mediaspine::demuxer::{DataTrackParams, TrackParams, UnknownTrackParams};
+  let dir = tempfile::tempdir().expect("a directory");
+  let source = theora_fixture();
+  let open = |name: &str, change: &dyn Fn(&mut Table)| {
+    let (mut table, _, _) = read_source(&source);
+    change(&mut table);
+    let target = dir.path().join(name);
+    let opened = FfmpegOwnedMuxer::open(
+      File::create(&target).expect("create"),
+      ContainerName::new("ogv"),
+      table,
+      &[],
+      PacketLimits::default(),
+    )
+    .map(drop);
+    (opened, std::fs::metadata(&target).expect("the file").len())
+  };
+  // The identification header's frame rate, `FRN` frames every `FRD`
+  // seconds, set to `frames` frames.
+  let rated = |frames: u32| {
+    move |table: &mut Table| {
+      let mut extradata = match table[0].extradata() {
+        Some(bytes) => bytes.as_ref().to_vec(),
+        None => table[0].side_data().extradata().to_vec(),
+      };
+      let at = extradata
+        .windows(7)
+        .position(|window| window == b"\x80theora")
+        .expect("the identification header");
+      extradata[at + 22..at + 26].copy_from_slice(&frames.to_be_bytes());
+      extradata[at + 26..at + 30].copy_from_slice(&1u32.to_be_bytes());
+      table[0].set_extradata(Some(
+        FfmpegBytes::try_copy_from_slice(&extradata).expect("a copy"),
+      ));
+    }
+  };
+
+  // Controls.
+  let (opened, _) = open("o19.ogv", &|_| {});
+  opened.expect("the table as read opens");
+  let (opened, _) = open("o19-most.ogv", &rated(i32::MAX as u32));
+  opened.expect("a clock of 2^31 - 1 ticks a second opens");
+
+  let (refused, bytes) = open("o19-data.ogv", &|table| {
+    let row = table.remove(0);
+    table.insert(
+      0,
+      reparamed(row, |codec| TrackParams::Data(DataTrackParams::new(codec))),
+    );
+  });
+  assert!(
+    matches!(refused, Err(MuxOpenError::MediaTypeMismatch { track }) if track.get() == 0),
+    "{refused:?}"
+  );
+  assert_eq!(bytes, 0, "nothing written");
+
+  let (refused, bytes) = open("o19-unknown.ogv", &|table| {
+    let row = table.remove(0);
+    table.insert(
+      0,
+      reparamed(row, |codec| {
+        TrackParams::Unknown(UnknownTrackParams::new(codec))
+      }),
+    );
+  });
+  assert!(
+    matches!(refused, Err(MuxOpenError::UnknownTrackKind { track }) if track.get() == 0),
+    "{refused:?}"
+  );
+  assert_eq!(bytes, 0, "nothing written");
+
+  let (refused, bytes) = open("o19-rate.ogv", &rated(1 << 31));
+  assert!(
+    matches!(
+      refused,
+      Err(MuxOpenError::ConfigurationInvalid { track, .. }) if track.get() == 0
+    ),
+    "{refused:?}"
+  );
+  assert_eq!(bytes, 0, "nothing written");
+}
