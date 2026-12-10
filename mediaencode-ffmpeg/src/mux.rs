@@ -777,7 +777,11 @@
 //! layer takes, is taken in MP4, FLV and Matroska alike (L115j): `hvcC`'s
 //! writer refuses it only as it parses Annex B (`hevc.c` 749–751), which
 //! it is not handed. Where the open's hook leaves libavformat its
-//! conversion, MP4 and FLV refuse it as before.
+//! conversion, MP4 and FLV refuse it as before. A configuration of fewer
+//! than 6 bytes, which `hvcC`'s and `vvcC`'s writers refuse unread, is
+//! never made a record of, though it holds no unit the pure layer
+//! refuses: left to the writer, and refused in every container, at open
+//! and as a packet's new extradata (L115a).
 //!
 //! **R20's rulings** (the coordinator's, under the class rules ruled
 //! before). **r1, the write-failure poison:** a write that failed — the
@@ -1283,7 +1287,7 @@
 //! | | | Annex B: a 32nd SPS, a 256th PPS, a 256th SPS extension, which H.264's identifier ranges allow | a | refused — L114b–d |
 //! | | | Annex B: the SPSs with their lengths fewer than 6 bytes — none among them; no PPS, which may come in band | a | refused — L114h, L114i |
 //! | | | `ff_avc_decode_sps` (196–313): its checked reader over at most 31 sets of 65 535 bytes, which cannot fail | — | none |
-//! | `ff_isom_write_hvcc` (`hevc.c` 1293–1406) | MP4's `hvcC`, complete under `hvc1` (1639–1652), FLV (889), not complete; Matroska (1176) | fewer than 6 bytes | a | refused — L115a |
+//! | `ff_isom_write_hvcc` (`hevc.c` 1293–1406) | MP4's `hvcC`, complete under `hvc1` (1639–1652), FLV (889), not complete; Matroska (1176) | fewer than 6 bytes | a | refused, at open and as new extradata, whatever it holds — Matroska's header answering it — and never made a record of ([`OwnRecords::makes`]) — L115a |
 //! | | | an `hvcC` of fewer than 23 bytes, or of more than `init_get_bits8` takes | a | refused — L115b; the unit law |
 //! | | | an `hvcC` whose array's unit runs past it: success answered, nothing written | a | refused, Matroska's too — L115c |
 //! | | | a 65 536th unit of an array, its 16-bit count | a | refused — L115d |
@@ -18763,7 +18767,8 @@ impl OwnRecords {
   /// container converts by — the one [`length_prefixed`] reads as Annex B,
   /// and FLV's every one that does not open as a record does
   /// ([`flv_rewrites`]); FLV's track of a record too, for the Annex B
-  /// configuration a packet may bring it.
+  /// configuration a packet may bring it. FLV's track of one of fewer than
+  /// 6 bytes is refused at open, of the writer's mirror ([`Self::makes`]).
   ///
   /// Left to libavformat, as they were: a track of no configuration, which
   /// states nothing to make a record of — FLV's `extract_extradata` makes
@@ -18839,6 +18844,35 @@ impl OwnRecords {
       converts_new: mp4 || flv,
     })
   }
+
+  /// Whether this muxer makes the record of `config` — a track's stated
+  /// configuration, or a packet's new one — rather than the container's
+  /// writer: an Annex B one of 6 bytes or more, which every writer reads.
+  /// `hvcC`'s and `vvcC`'s refuse one of fewer unread (`hevc.c` 1300–1302,
+  /// `vvc.c` 886–888), and `avcC`'s one of 6 or fewer (`avc.c` 40–41), too
+  /// short to hold the SPS and PPS its record is made of; the pure layer
+  /// makes an incomplete `hvcC` of no array of a configuration of no unit,
+  /// which the writer, handed it, would write. So such a configuration is
+  /// judged as the writer is handed it, and refused in every container as
+  /// it was (review 2, 12): MP4's and Matroska's tracks of one are
+  /// libavformat's ([`length_prefixed`]); FLV's, and a packet's, are
+  /// judged so ([`Self::made_len`], which [`handed_writes`] and Matroska's
+  /// judgement ask) — the one gate, which the open and the packet pass
+  /// before any record is made, sized or folded of the configuration, so
+  /// that none is of one it refuses.
+  fn makes(config: &[u8]) -> bool {
+    config.len() >= 6 && annex_b(config)
+  }
+
+  /// The length of the record this muxer makes of `config`, where it makes
+  /// one ([`Self::makes`]) and the pure layer does: what the writer is
+  /// handed in `config`'s stead.
+  fn made_len(own: Option<Self>, config: &[u8]) -> Option<usize> {
+    own
+      .filter(|_| Self::makes(config))
+      .and_then(|own| own.form.record(config).ok())
+      .map(|record| record.len())
+  }
 }
 
 /// What `writer` does with the configuration libavformat holds of a
@@ -18850,14 +18884,15 @@ impl OwnRecords {
 /// pictures, which the pure layer takes and `hvcC`'s writer parses only
 /// of Annex B (`hevc.c` 749–751, 917–919). Else `config` itself
 /// ([`records::Writer::writes`]): the track's whose records are
-/// libavformat's; an HEVC configuration of a layer above the base, whose
-/// record libavformat's writer makes; and one the pure layer makes no
-/// record of, refused by name besides, at the stream's creation and at the
-/// packet.
+/// libavformat's; a configuration the writer is handed as it is, of fewer
+/// than 6 bytes or no Annex B ([`OwnRecords::makes`]); an HEVC
+/// configuration of a layer above the base, whose record libavformat's
+/// writer makes; and one the pure layer makes no record of, refused by
+/// name besides, at the stream's creation and at the packet.
 fn handed_writes(own: Option<OwnRecords>, writer: Writer, config: &[u8]) -> Wrote {
-  match own.map(|own| own.form.record(config)) {
-    Some(Ok(record)) => writer.writes_made(config, record.len()),
-    _ => writer.writes(config),
+  match OwnRecords::made_len(own, config) {
+    Some(len) => writer.writes_made(config, len),
+    None => writer.writes(config),
   }
 }
 

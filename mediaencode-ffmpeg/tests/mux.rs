@@ -10537,6 +10537,11 @@ fn recoded_law(
   );
 }
 
+/// The HEVC laws' frame: an IDR slice, Annex B.
+fn hevc_slice() -> Vec<u8> {
+  start_coded(&[&escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42])])
+}
+
 /// An HEVC law: `cases` against `ff_isom_write_hvcc` in `containers`, of
 /// the tag `tag` where given, after a track stating `base` on the packet
 /// road where `packets`.
@@ -10548,12 +10553,15 @@ fn hvcc_law(
   cases: &[(&str, Vec<u8>, bool)],
 ) {
   let Some(corpus) = Corpus::new() else { return };
-  let slice = start_coded(&[&escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42])]);
   recoded_law(
     &corpus,
     law,
     containers,
-    (ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC, tag, &slice),
+    (
+      ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC,
+      tag,
+      &hevc_slice(),
+    ),
     (base, packets),
     cases,
   );
@@ -10578,22 +10586,96 @@ fn matroska() -> Vec<(ContainerName, &'static str)> {
 }
 
 /// **L115a — an HEVC configuration of fewer than 6 bytes is refused**
-/// (`hevc.c` 1294–1296; `movenc.c` 1639–1652; `flvenc.c` 889); one of
-/// its parameter sets taken.
+/// (`hevc.c` 1300–1302; `movenc.c` 1639–1652; `flvenc.c` 889), whatever it
+/// holds — a unit of one byte, no unit, a start code alone, of 4 bytes or
+/// 3, one and a byte — at open and as new extradata, in MP4, under `hvc1`
+/// too, and in FLV, whose track's records are this muxer's: `hvcC`'s writer
+/// refuses it unread, though the pure layer makes a record of no array of
+/// a configuration of no unit, so that none is made of it (review 2, 12).
+/// One of 6 bytes and no unit is FFmpeg's `hvcC` of no array: taken at
+/// open, and in FLV as new extradata, which MP4 refuses as one that
+/// changes how the packets after it are written (L43). Matroska's header
+/// answers the writer's refusal itself, nothing written, and ignores a
+/// packet's (`mkv_check_new_extra_data`, `matroskaenc.c` 3114–3118). One
+/// of its parameter sets taken.
 ///
-/// PLANT: the length unjudged opens, and takes FLV's packet.
+/// PLANT: the length unjudged opens, and takes FLV's packet; FLV's record
+/// made of a configuration under 6 bytes, at open and of a packet's.
 #[test]
 fn l115a_an_hevc_configuration_of_fewer_than_6_bytes_is_refused() {
+  use ffmpeg_next::ffi::{AVCodecID::AV_CODEC_ID_HEVC as HEVC, AVPacketSideDataType as T};
+  let short = [
+    ("five bytes", vec![0, 0, 0, 1, 0x40]),
+    ("five bytes of no unit", vec![0, 0, 0, 1, 0]),
+    ("a start code", vec![0, 0, 0, 1]),
+    ("a short start code", vec![0, 0, 1]),
+    ("a start code and a byte", vec![0, 0, 1, 9]),
+  ];
+  let six = ("six bytes of no unit", vec![0, 0, 0, 1, 0, 0]);
+  let mut cases: Vec<_> = short
+    .iter()
+    .map(|(name, config)| (*name, config.clone(), true))
+    .collect();
+  cases.push(("its parameter sets", hevc_base(), false));
+  hvcc_law("l115a", &mp4_and_flv(), None, (&hevc_base(), true), &cases);
   hvcc_law(
-    "l115a",
-    &mp4_and_flv(),
+    "l115a-hvc1",
+    &[(ContainerName::MP4, "mp4")],
+    Some(b"hvc1"),
+    (&hevc_base(), true),
+    &cases,
+  );
+  let six = [(six.0, six.1, false)];
+  hvcc_law(
+    "l115a-six",
+    &[(ContainerName::new("flv"), "flv")],
     None,
     (&hevc_base(), true),
-    &[
-      ("five bytes", vec![0, 0, 0, 1, 0x40], true),
-      ("its parameter sets", hevc_base(), false),
-    ],
+    &six,
   );
+  hvcc_law(
+    "l115a-six-open",
+    &[
+      (ContainerName::MP4, "mp4"),
+      (ContainerName::MATROSKA, "mkv"),
+    ],
+    None,
+    (&hevc_base(), false),
+    &six,
+  );
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames) = recoded_fixture(&corpus, &hevc_slice());
+  let track = |config: &[u8]| restated(&row, HEVC, config, None, None);
+  for (index, (name, config)) in short.iter().enumerate() {
+    let what = format!("l115a {name}, mkv");
+    let opened = opened_in(
+      &corpus,
+      &format!("l115a-{index}.mkv"),
+      "matroska",
+      vec![track(config)],
+    );
+    assert!(
+      matches!(&opened, Err(MuxOpenError::Fault(fault)) if fault.stage() == MuxStage::Header),
+      "{what}: {opened:?}"
+    );
+    let target = output(&corpus, &format!("l115a-{index}-new.mkv"));
+    let mut muxer = muxer_into(&target, ContainerName::MATROSKA, vec![track(&hevc_base())]);
+    for (at, frame) in frames.iter().enumerate() {
+      let mut frame = frame.clone();
+      if at == 0 {
+        frame
+          .extra_mut()
+          .set_side_data(vec![side(T::AV_PKT_DATA_NEW_EXTRADATA, config)]);
+      }
+      muxer
+        .write_video(VideoTrackPacket::new(TrackIndex::new(0), frame))
+        .map_err(|error| error.map_packet(drop))
+        .unwrap_or_else(|error| panic!("{what}, new: {error:?}"));
+    }
+    muxer
+      .finish()
+      .unwrap_or_else(|error| panic!("{what}, new: {error:?}"));
+  }
 }
 
 /// **L115b — an `hvcC` of fewer than 23 bytes is refused** (`hevc.c`
