@@ -19,21 +19,33 @@ echo "::group::every variant has its own arm"
 cargo +nightly check -p mediaencode-ffmpeg
 echo "::endgroup::"
 
-rules=mediaencode-ffmpeg/src/mux/goat/ogg_rules.rs
-arm='      HeaderRefusal::TheoraSetup => Self::TheoraSetup,'
-grep -qF -- "$arm" "$rules" || { echo "the control's arm is gone from $rules"; exit 1; }
-backup=$(mktemp)
-cp "$rules" "$backup"
-trap 'cp "$backup" "$rules"; rm -f "$backup"' EXIT
-grep -vF -- "$arm" "$backup" > "$rules"
+# One arm of each writer's, left out in turn.
+control() {
+  local rules=$1 arm=$2 named=$3
+  grep -qF -- "$arm" "$rules" || { echo "the control's arm is gone from $rules"; exit 1; }
+  local backup
+  backup=$(mktemp)
+  cp "$rules" "$backup"
+  trap 'cp "'"$backup"'" "'"$rules"'"; rm -f "'"$backup"'"' EXIT
+  grep -vF -- "$arm" "$backup" > "$rules"
 
-echo "::group::control: one arm removed"
-if out=$(cargo +nightly check -p mediaencode-ffmpeg 2>&1); then
-  echo "$out"
-  echo "the control built: the guard does not catch an arm left out"
-  exit 1
-fi
-echo "$out" | grep -F "HeaderRefusal::TheoraSetup" | grep -F "not covered" \
-  || { echo "$out"; echo "the control failed, but not for the arm left out"; exit 1; }
-echo "::endgroup::"
-echo "the guard catches an arm left out"
+  echo "::group::control: $named left out"
+  local out
+  if out=$(cargo +nightly check -p mediaencode-ffmpeg 2>&1); then
+    echo "$out"
+    echo "the control built: the guard does not catch an arm left out"
+    exit 1
+  fi
+  echo "$out" | grep -F "$named" | grep -F "not covered" \
+    || { echo "$out"; echo "the control failed, but not for the arm left out"; exit 1; }
+  echo "::endgroup::"
+  cp "$backup" "$rules"
+  rm -f "$backup"
+  trap - EXIT
+}
+
+control mediaencode-ffmpeg/src/mux/goat/ogg_rules.rs \
+  '      HeaderRefusal::TheoraSetup => Self::TheoraSetup,' 'HeaderRefusal::TheoraSetup'
+control mediaencode-ffmpeg/src/mux/goat/mpeg_rules.rs \
+  '      Uncarried::FreeFormat => Self::FreeFormat,' 'Uncarried::FreeFormat'
+echo "the guard catches an arm left out, of either writer"
