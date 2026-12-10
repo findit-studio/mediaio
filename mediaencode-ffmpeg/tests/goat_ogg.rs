@@ -1171,8 +1171,20 @@ fn o6_what_ogg_cannot_hold_is_refused_by_name() {
     }
     other => panic!("{:?}", other.map_err(|error| error.map_packet(drop))),
   }
-  // And the end of a stream that took no packet: headers alone.
+  // And the end of a stream that took no packet: headers alone — refused
+  // as MPEG audio's road refuses its own (M11), the sink left with what
+  // the open wrote, the header pages, and nothing after.
+  let opened = std::fs::read(at(&corpus, "o6-mkv.opus")).expect("the file");
+  assert!(
+    opened.starts_with(b"OggS"),
+    "the premise: the open wrote the headers"
+  );
   let fault = muxer.finish_into_sink().expect_err("refused");
+  assert_eq!(
+    std::fs::read(at(&corpus, "o6-mkv.opus")).expect("the file"),
+    opened,
+    "the sink holds what the open wrote"
+  );
   assert!(
     matches!(
       fault.refusal(),

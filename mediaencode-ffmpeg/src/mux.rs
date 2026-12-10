@@ -1693,9 +1693,9 @@ impl fmt::Display for ContainerName {
 /// of the census, see [the module](self)): the MOV family's MP4, MOV, iPod
 /// and AVIF, Matroska's and WebM's, MPEG-TS, FLV, IVF, WAV and Wave64, and
 /// the raw streams of AAC (ADTS), AC-3, E-AC-3, DTS, FLAC, H.264, HEVC and
-/// AV1 (OBU) — the modern formats the owner keeps (R21). Ogg's four are
-/// and MPEG audio's two are routed to the family's own writers before this
-/// is asked ([`Routed`]); any other is refused at open
+/// AV1 (OBU) — the modern formats the owner keeps (R21). Ogg's four and
+/// MPEG audio's two are routed to the family's own writers before this is
+/// asked ([`Routed`]); any other is refused at open
 /// ([`MuxOpenError::ContainerNotSupported`]): PSP's, 3GP's, 3G2's, ISMV's
 /// and F4V's modes, the MPEG program stream's five, AVI, ASF and its
 /// streaming form, NUT, Speex in Ogg, the MXF family's three, and the raw

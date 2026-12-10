@@ -17,6 +17,10 @@
 //! | any other attachment | reported ([`Uncarried::Attachment`]) | reported |
 //! | a video, subtitle or data track, or audio of another codec | refused ([`MuxOpenError::CodecNotCarried`]) | refused |
 //!
+//! FFmpeg's reader numbers the audio stream first and the cover's after
+//! it, whatever the table's order: a track the table numbers otherwise is
+//! reported ([`Uncarried::StreamOrder`]).
+//!
 //! Each chapter of `mp3` is a `CHAP` frame of the ID3v2 tag, under its
 //! `CTOC`, titled with a `TIT2`, its start and end in milliseconds: one
 //! no millisecond counts is reported ([`Uncarried::ChapterSpan`]), and so
@@ -103,7 +107,7 @@ use smol_bytes::Utf8Bytes;
 use super::{
   Face, GoatSink, Offered, agrees, count, cover_mime, first_start,
   mpeg_rules::{LameRule, MpegFrameRule, MpegLoss, MpegOpenRule, MpegRule, Places},
-  on_clock,
+  on_clock, report_copy,
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MP2, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
@@ -345,6 +349,16 @@ impl<W: Write + Seek> MpegMuxer<W> {
       audio,
       cover: cover.map(|(track, _, _)| track),
     };
+    // The streams as FFmpeg's reader numbers them: the audio first, then
+    // the `APIC` frame's picture (`mp3dec.c`, `id3v2.c`), whatever the
+    // table's order; each the table numbers otherwise, reported.
+    for (track, read_as) in [(Some(audio), 0), (places.cover, 1)] {
+      if let Some(track) = track
+        && track.get() != read_as
+      {
+        push(&mut lines, Uncarried::StreamOrder { track, read_as })?;
+      }
+    }
 
     // The chapters, each a `CHAP` of its span in milliseconds and its
     // title; none in a stream of frames alone.
@@ -476,7 +490,8 @@ impl<W: Write + Seek> MpegMuxer<W> {
       run: Run::default(),
     };
     muxer.sync_reserved();
-    let report = muxer.report.clone();
+    let report = report_copy(&muxer.report)
+      .map_err(|_| oom_open(muxer.report.uncarried.len() * size_of::<Uncarried>()))?;
     Ok((muxer, report))
   }
 }
@@ -773,6 +788,18 @@ impl<W: Write + Seek> MpegMuxer<W> {
       run,
       ..
     } = self;
+    // A stream of no frame is no stream a reader opens — FFmpeg's finds
+    // no two frames — so it is refused, as Ogg's is, the sink left with
+    // what the open wrote, the tag, and nothing after it.
+    if run.frames == 0 {
+      return Err(MuxFault::refused(
+        stage,
+        FfmpegMuxRefusal::Mpeg {
+          track,
+          rule: MpegRule::NothingWritten,
+        },
+      ));
+    }
     report
       .uncarried
       .try_reserve(END_LINES)
@@ -858,7 +885,10 @@ fn reserve<T>(vec: &mut Vec<T>, more: usize) -> Result<(), MuxOpenError> {
 
 /// A line of the open's report, its room asked for fallibly.
 fn push(lines: &mut Vec<Uncarried>, line: Uncarried) -> Result<(), MuxOpenError> {
-  reserve(lines, 1)?;
+  // Grown as a vector grows, not a line at a time: amortised.
+  lines
+    .try_reserve(1)
+    .map_err(|_| oom_open(size_of::<Uncarried>()))?;
   // Within the capacity just reserved: no allocation.
   lines.push(line);
   Ok(())

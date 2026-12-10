@@ -1840,3 +1840,157 @@ fn m10_a_millisecond_clock_over_44100_is_written_by_the_samples() {
   let report = remux(&raw, "mp2", &at(&corpus, "m10-raw.mp2"), &Wiring::default());
   assert_eq!(rewrites(&report), [], "{report:?}");
 }
+
+/// A sink the test keeps a hand on: what it holds is read after the
+/// muxer, and the sink with it, is gone.
+#[derive(Debug, Clone, Default)]
+struct Kept(Arc<Mutex<Cursor<Vec<u8>>>>);
+
+impl Kept {
+  fn bytes(&self) -> Vec<u8> {
+    self.0.lock().expect("the lock").get_ref().clone()
+  }
+}
+
+impl Write for Kept {
+  fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    self.0.lock().expect("the lock").write(bytes)
+  }
+  fn flush(&mut self) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+impl Seek for Kept {
+  fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+    self.0.lock().expect("the lock").seek(to)
+  }
+}
+
+/// **M11 — a stream of no frame is refused at `finish`, the sink left
+/// with what the open wrote.** LAME's MP3 table, its cover and chapters
+/// among it, opened into `mp3` and finished with no packet: refused by
+/// name ([`MpegRule::NothingWritten`]), as Ogg's road refuses its own
+/// (O6), and the sink holds the tag the open wrote — every byte of it —
+/// and nothing after.
+///
+/// Control: three frames written — `finish` answers, and FFmpeg opens
+/// the file and reads them.
+#[test]
+fn m11_a_stream_of_no_frame_is_refused_at_finish() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = lame_mp3(&corpus);
+  let kept = Kept::default();
+  let (table, chapters, _) = read_source(&source);
+  let (muxer, _) = FfmpegOwnedMuxer::open(
+    kept.clone(),
+    ContainerName::new("mp3"),
+    table,
+    &chapters,
+    PacketLimits::default(),
+  )
+  .expect("open");
+  let opened = kept.bytes();
+  assert!(
+    opened.starts_with(b"ID3"),
+    "the premise: the open wrote the tag"
+  );
+  let fault = muxer.finish_into_sink().expect_err("refused");
+  assert!(
+    matches!(
+      fault.refusal(),
+      Some(FfmpegMuxRefusal::Mpeg {
+        track,
+        rule: MpegRule::NothingWritten
+      }) if track.get() == 0
+    ),
+    "{fault:?}"
+  );
+  assert_eq!(kept.bytes(), opened, "the sink holds what the open wrote");
+
+  // Control: one frame, and `finish` answers.
+  let (table, chapters, audio) = read_source(&source);
+  let one = at(&corpus, "m11-three.mp3");
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    File::create(&one).expect("create"),
+    ContainerName::new("mp3"),
+    table,
+    &chapters,
+    PacketLimits::default(),
+  )
+  .expect("open");
+  for frame in audio.into_iter().take(3) {
+    muxer
+      .write_audio(frame)
+      .unwrap_or_else(|error| panic!("{:?}", error.map_packet(drop)));
+  }
+  muxer.finish_into_sink().expect("finished");
+  assert_eq!(ffmpeg_reads(&one).frames.len(), 3);
+}
+
+/// **M12 — a stream FFmpeg numbers otherwise than the table is reported**,
+/// as the Ogg road reports its own (O8): the table's cover first and the
+/// audio second, which FFmpeg's reader numbers audio first, the cover
+/// after — each reported ([`Uncarried::StreamOrder`]) with the number
+/// FFmpeg reads it by, and FFmpeg indeed reads them so.
+///
+/// Control: the table in FFmpeg's order — nothing of the kind reported.
+#[test]
+fn m12_a_stream_ffmpeg_numbers_otherwise_is_reported() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = lame_mp3(&corpus);
+  let orders = |report: &MuxReport| -> Vec<(usize, usize)> {
+    report
+      .uncarried()
+      .iter()
+      .filter_map(|line| match line {
+        Uncarried::StreamOrder { track, read_as } => Some((track.get(), *read_as)),
+        _ => None,
+      })
+      .collect()
+  };
+  let written = |name: &str, swap: bool| {
+    let (mut table, _, audio) = read_source(&source);
+    assert_eq!(
+      table.iter().map(|row| row.kind()).collect::<Vec<_>>(),
+      [TrackKind::Audio, TrackKind::Attachment],
+      "the premise: audio, then the cover"
+    );
+    if swap {
+      table.swap(0, 1);
+    }
+    let path = at(&corpus, name);
+    let (mut muxer, opened) = FfmpegOwnedMuxer::open(
+      File::create(&path).expect("create"),
+      ContainerName::new("mp3"),
+      table,
+      &[],
+      PacketLimits::default(),
+    )
+    .expect("open");
+    for packet in audio {
+      let (_, p) = packet.into_parts();
+      let track = TrackIndex::new(usize::from(swap));
+      muxer
+        .write_audio(AudioTrackPacket::new(track, p))
+        .unwrap_or_else(|error| panic!("{:?}", error.map_packet(drop)));
+    }
+    let (_, report) = muxer.finish_into_sink().expect("finished");
+    assert_eq!(orders(&opened), orders(&report), "reported at open");
+    let demuxer = FfmpegOwnedDemuxer::open(&path).expect("FFmpeg opens it");
+    let kinds: Vec<TrackKind> = demuxer.tracks().iter().map(|row| row.kind()).collect();
+    (orders(&report), kinds)
+  };
+  let (reported, kinds) = written("m12.mp3", true);
+  assert_eq!(kinds, [TrackKind::Audio, TrackKind::Attachment]);
+  assert_eq!(reported, [(1, 0), (0, 1)]);
+  let (reported, kinds) = written("m12-control.mp3", false);
+  assert_eq!(kinds, [TrackKind::Audio, TrackKind::Attachment]);
+  assert_eq!(reported, []);
+}

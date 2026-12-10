@@ -509,6 +509,11 @@ pub enum MpegRule {
   /// LAME tag cannot hold.
   #[error("the trim: {0}")]
   Gapless(LameRule),
+  /// No frame was written: the stream would be its tag alone, in which
+  /// FFmpeg's reader finds no stream. Refused at `finish`, the sink left
+  /// with what the open wrote.
+  #[error("no frame was written: the stream would be its tag alone")]
+  NothingWritten,
 }
 
 /// A reader mpegoat names in its report.

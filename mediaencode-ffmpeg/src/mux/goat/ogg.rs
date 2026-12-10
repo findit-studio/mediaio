@@ -78,7 +78,7 @@ use smol_bytes::Utf8Bytes;
 use super::{
   Face, GoatSink, Offered, count, cover_mime, first_start,
   ogg_rules::{OggLoss, OggOpenRule, OggRule},
-  on_clock, ticks_of,
+  on_clock, report_copy, ticks_of,
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
@@ -569,7 +569,8 @@ impl<W: Write + Seek> OggMuxer<W> {
         },
       )));
     }
-    let report = muxer.report.clone();
+    let report = report_copy(&muxer.report)
+      .map_err(|_| oom_open(muxer.report.uncarried.len() * size_of::<Uncarried>()))?;
     Ok((muxer, report))
   }
 }
@@ -895,7 +896,10 @@ fn reserve<T>(vec: &mut Vec<T>, more: usize) -> Result<(), MuxOpenError> {
 
 /// A line of the open's report, its room asked for fallibly.
 fn push(lines: &mut Vec<Uncarried>, line: Uncarried) -> Result<(), MuxOpenError> {
-  reserve(lines, 1)?;
+  // Grown as a vector grows, not a line at a time: amortised.
+  lines
+    .try_reserve(1)
+    .map_err(|_| oom_open(size_of::<Uncarried>()))?;
   // Within the capacity just reserved: no allocation.
   lines.push(line);
   Ok(())

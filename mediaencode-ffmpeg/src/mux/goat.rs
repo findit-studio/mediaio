@@ -57,6 +57,13 @@
 //! by another hand, or a file opened to append, which takes the patch at
 //! its end — is refused by name ([`FfmpegMuxRefusal::SinkMoved`]).
 //!
+//! **A stream of no packet** is no stream a reader opens — an Ogg
+//! stream of headers alone, an MP3 file of its tag alone — so `finish`
+//! refuses it by name on both roads ([`OggRule::NothingWritten`],
+//! [`MpegRule::NothingWritten`]), and both leave the sink the same way:
+//! holding what the open wrote — Ogg's header pages, MPEG audio's tag —
+//! and nothing after it, the end not written, no seek made.
+//!
 //! # Every refusal and every loss, by name
 //!
 //! A writer's refusals and its report reach this crate's by name: each of
@@ -441,6 +448,18 @@ pub(super) fn ticks_of(
       timestamp: at,
     })),
   }
+}
+
+/// A copy of `report`, its room asked for fallibly: the report the open
+/// answers beside the muxer, which keeps its own.
+pub(super) fn report_copy(
+  report: &super::MuxReport,
+) -> Result<super::MuxReport, std::collections::TryReserveError> {
+  let mut uncarried = Vec::new();
+  uncarried.try_reserve_exact(report.uncarried.len())?;
+  // Within the capacity just reserved: no allocation.
+  uncarried.extend_from_slice(&report.uncarried);
+  Ok(super::MuxReport { uncarried })
 }
 
 /// The caller's sink, written by a road of the family's own writers: each
