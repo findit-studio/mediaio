@@ -75,10 +75,13 @@ crate moves only when it changes.
   there (findit-studio/mediaio#94 stays open for them): an H.264
   configuration that is neither a record nor Annex B; MP4's HEVC handed
   the multilayer flag (`lhvC`); an HEVC configuration of a layer above
-  the base, at open or brought by a packet; and LCEVC. A track that
-  states no configuration, whose record only FFmpeg's conversion would
-  make, is refused at open in MP4, FLV and Matroska
-  (`MuxOpenError::ConfigurationMissing`; L263). `hvcC`'s writer still walks the record it is handed —
+  the base, at open or brought by a packet; LCEVC; and FLV's track that
+  states no configuration, whose record its `extract_extradata` makes of
+  the first packet inside libavformat (L263). MP4's and Matroska's track
+  of no configuration is refused at open by name
+  (`MuxOpenError::ConfigurationMissing`; L263): MP4's as before, and
+  Matroska's, whose header failed handing the empty configuration to the
+  record's writer. `hvcC`'s writer still walks the record it is handed —
   its fields read back, each unit's RBSP copied, a small allocation whose
   failure the write audit names at `finish` — but parses none of its
   parameter sets (`hevc.c` 917–919).
@@ -97,22 +100,31 @@ crate moves only when it changes.
   by `PayloadRule::ParameterSetChanged { in_band }`, which names the
   sample entry that carries it (`avc3`, `hev1`, `vvi1`), unless the same
   packet brings a new description (`AV_PKT_DATA_NEW_EXTRADATA`) that
-  holds it (L261). FFmpeg's conversion keeps them in `avc1`'s and
-  `vvc1`'s samples and drops every one by its type under `hvc1`, a
+  holds it (L261) — H.264's and HEVC's alone, whose FFmpeg decoders read
+  a new description's sets: under `vvc1` a set the description in use
+  does not hold is refused whatever new extradata brings it, FFmpeg's VVC
+  decoder reading none (L265). The refusal holds the track: each packet
+  after it is refused under the same name until an IRAP picture whose
+  sets the description holds — the refused one brought again with its new
+  extradata, or the old sequence's next (L266). FFmpeg's conversion
+  keeps them in `avc1`'s and `vvc1`'s samples and drops every one by its type under `hvc1`, a
   changed one lost and the pictures after it decoded by the description's.
   `avc3`, `hev1`, `vvi1`, Matroska and FLV keep them in band; FLV's VVC
   record no longer declares its arrays complete. VVC's prefix APSs, which
   `vvcC` now holds and FFmpeg's decoder reads in band alone
-  (`vvc/dec.c` 1280–1284), are also written in band before the first
-  picture under each record that holds none of its own
-  (`Rewrite::ParameterSetsInBand`; L260). A configuration
+  (`vvc/dec.c` 1280–1284), are also written in band, in MP4, Matroska
+  and FLV alike, before the first picture under each record and every
+  IRAP picture after it that holds none of its own — after the AUD and
+  OPI its access unit opens on (H.266, 7.4.2.4.3), and at a later IRAP
+  picture only while no packet has replaced one of them in band
+  (`Rewrite::ParameterSetsInBand`; L260, L267, L269). A configuration
   `mediaspine::nal::record` refuses is refused at open by
   `MuxOpenError::ConfigurationRecord { track, codec, refusal }`, which
   names the refusal — a bad NAL header field (L262), a VVC unit no array
   holds, a multilayer VVC VPS; units of no decoding meaning left out of
   `vvcC` are said (`Rewrite::ConfigurationUnitsDropped`), as is an HEVC
   `min_spatial_segmentation_idc` of 4096 written as none
-  (`Rewrite::SegmentationDropped`). An owned track's packet is judged
+  (`Rewrite::SegmentationDropped`; L270). An owned track's packet is judged
   against the packet's own bounds on the bytes it retains, no longer
   against the buffer libavformat's conversion would have opened.
 - **The write audit** (findit-studio/mediaio#95): what FFmpeg wrote, read
