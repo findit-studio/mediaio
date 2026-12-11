@@ -29,7 +29,10 @@ use mediadecode::{
 use mediadecode_ffmpeg::{CodecId, Ffmpeg, FfmpegOwnedDemuxer};
 use mediaencode::{
   MuxError, MuxRefusal, Muxer,
-  mediaspine::{demuxer::Chapter, track::TrackDescription},
+  mediaspine::{
+    demuxer::{AttachmentPacket, AttachmentTrackParams, Chapter, TrackParams},
+    track::{AttachedFile, TrackDescription},
+  },
 };
 use mediaencode_ffmpeg::{
   CodedSideDataReadBack, ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MpegFrameRule,
@@ -860,7 +863,9 @@ fn m1_mp3_reads_back_by_ffmpeg_and_mpg123() {
     ..Wiring::default()
   };
   let report = remux(&source, "mp3", &copy, &language());
-  assert!(report.is_empty(), "{report:?}");
+  // The chapters are written, and FFmpeg reads them; libmpg123's API
+  // hands none over (M21).
+  assert_eq!(report.uncarried(), [chapters_unread()], "{report:?}");
   let before = ffmpeg_reads(&source);
   assert!(before.frames[0].trim.is_some(), "the premise: a LAME delay");
   assert_eq!(before.pictures.len(), 1, "the premise: a cover");
@@ -984,7 +989,11 @@ fn m2_a_sink_that_cannot_seek_reports_the_xing_frame() {
   // Control: a file seeks — no such line, and the trim read back.
   let file = at(&corpus, "m2-file.mp3");
   let report = remux(&source, "mp3", &file, &Wiring::default());
-  assert!(mpeg_losses(&report).is_empty(), "{report:?}");
+  assert_eq!(
+    mpeg_losses(&report),
+    [MpegLoss::Id3v2ChaptersUnread],
+    "the chapters' line alone: {report:?}"
+  );
   assert_eq!(ffmpeg_reads(&file).frames[0].trim, before.frames[0].trim);
 }
 
@@ -1161,7 +1170,7 @@ fn m4_what_mpeg_audio_cannot_hold_is_refused_by_name() {
       .expect("written");
   }
   let (written, report) = muxer.finish_into_sink().expect("finished");
-  assert!(report.is_empty(), "{report:?}");
+  assert_eq!(report.uncarried(), [chapters_unread()], "{report:?}");
   let copy = at(&corpus, "m4-joined.mp3");
   std::fs::write(&copy, written.into_inner()).expect("the copy");
   ffmpeg_reads_as_source(&ffmpeg_reads(&lame), &ffmpeg_reads(&copy))
@@ -3689,4 +3698,111 @@ fn m20_an_mp2_duration_is_judged_against_the_whole_frame() {
       "{ms}: read back whole"
     );
   }
+}
+
+/// The line of a file of chapters, which libmpg123's API hands none of.
+fn chapters_unread() -> Uncarried {
+  Uncarried::Mpeg {
+    track: TrackIndex::new(0),
+    loss: MpegLoss::Id3v2ChaptersUnread,
+  }
+}
+
+/// **M21 — what mpegoat says of the chapters, and a cover of no byte,
+/// by name.** LAME's MP3 of two chapters and a cover, remuxed: the
+/// chapters written, FFmpeg reading both back with their titles, and
+/// reported as libmpg123's API hands none over
+/// ([`MpegLoss::Id3v2ChaptersUnread`]) — the one line of the report. The
+/// cover's attachment of no byte, which FFmpeg and libmpg123 both drop
+/// and mpegoat refuses (`Id3v2Rule::EmptyPicture`): not made a cover —
+/// so never handed to mpegoat — and reported as an attachment not
+/// written ([`Uncarried::Attachment`]); FFmpeg reads no picture back.
+///
+/// Controls: the same stream with no chapter, nothing reported; the cover
+/// of its own bytes, written and read back.
+#[test]
+fn m21_chapters_libmpg123_hands_none_of_and_an_empty_cover_are_named() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = lame_mp3(&corpus);
+  let copy = at(&corpus, "m21.mp3");
+  let report = remux(&source, "mp3", &copy, &Wiring::default());
+  assert_eq!(report.uncarried(), [chapters_unread()], "{report:?}");
+  let read = ffmpeg_reads(&copy);
+  let titles: Vec<_> = read
+    .chapters
+    .iter()
+    .map(|chapter| chapter.0.clone())
+    .collect();
+  assert_eq!(
+    titles,
+    [Some("Opening".to_owned()), Some("Rest".to_owned())],
+    "FFmpeg reads them"
+  );
+  assert_eq!(read.pictures.len(), 1, "the control: the cover");
+
+  // Control: no chapter, no line.
+  let bare = at(&corpus, "m21-bare.mp3");
+  let report = remux(
+    &source,
+    "mp3",
+    &bare,
+    &Wiring {
+      chapters: Some(Box::new(|chapters: &mut Vec<Chapter<Ffmpeg>>| {
+        chapters.clear()
+      })),
+      ..Wiring::default()
+    },
+  );
+  assert!(report.is_empty(), "no chapter: {report:?}");
+
+  // The cover of no byte.
+  let (table, _, _) = read_source(&source);
+  let cover = table
+    .iter()
+    .position(|row| matches!(row.params(), TrackParams::Attachment(_)))
+    .expect("the premise: a cover");
+  let empty = at(&corpus, "m21-empty.mp3");
+  let report = remux(
+    &source,
+    "mp3",
+    &empty,
+    &Wiring {
+      table: Some(Box::new(move |table: &mut Table| {
+        let row = table.remove(cover);
+        let codec = row.codec();
+        let (timebase, _, _, ticket, _, _, file) = row.into_parts_with_disposition();
+        let file = file.expect("the cover's file");
+        let payload = AttachmentPacket::new(
+          FfmpegBytes::try_copy_from_slice(&[]).expect("no byte"),
+          mediaio_ffmpeg::extras::AttachmentPacketExtra::new(0),
+        );
+        table.insert(
+          cover,
+          TrackDescription::attachment(
+            timebase,
+            AttachmentTrackParams::new(codec),
+            AttachedFile::new(payload)
+              .with_filename(file.filename().cloned())
+              .with_mime_type(file.mime_type().cloned()),
+            ticket,
+          ),
+        );
+      })),
+      ..Wiring::default()
+    },
+  );
+  assert_eq!(
+    report.uncarried(),
+    [
+      Uncarried::Attachment {
+        track: TrackIndex::new(cover),
+      },
+      chapters_unread(),
+    ],
+    "{report:?}"
+  );
+  assert!(ffmpeg_reads(&empty).pictures.is_empty(), "no picture");
 }

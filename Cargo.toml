@@ -37,7 +37,7 @@ mediaframe  = { version = "0.13", default-features = false, features = ["frame"]
 # findit-studio/mpegoat#2 — and swapped for the released versions once they
 # are published: these two lines alone change.
 oggoat      = { git = "https://github.com/findit-studio/oggoat", rev = "cdf9480daa32122c66cf3043c29b5db639d05657", default-features = false, features = ["alloc"] }
-mpegoat     = { git = "https://github.com/findit-studio/mpegoat", rev = "a9264dc96487b5ad15aad9028a66653757cbf63b", default-features = false }
+mpegoat     = { git = "https://github.com/findit-studio/mpegoat", rev = "95e2192967c1e9f04725677743413f8eba2209bb", default-features = false }
 
 # External deps used by more than one member, pinned at the workspace level.
 mediatime   = { version = "0.5", default-features = false }

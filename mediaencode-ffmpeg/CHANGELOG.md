@@ -119,7 +119,11 @@ crate moves only when it changes.
   `MpegOpenRule` (with `Id3v2Rule` and `Id3v2Place`, the tag's places
   named by the table's tracks and chapters), `FfmpegMuxRefusal::Mpeg`
   and `MpegRule` (with `MpegFrameRule`, `MpegHeaderRule`, `LameRule`),
-  `Uncarried::Mpeg` and `MpegLoss` — with the same nightly guard. A
+  `Uncarried::Mpeg` and `MpegLoss` — with the same nightly guard; a
+  file of chapters reports that libmpg123's API hands none of them over
+  (`MpegLoss::Id3v2ChaptersUnread`), a still image of no byte is not made
+  the cover and is reported as an attachment, and `Id3v2GenreRenamed`
+  and `Id3v1Misread` name FFmpeg's reading alone, with no reader. A
   packet whose time disagrees with the samples before it, by the same
   rule as Ogg's, is written and reported (`Rewrite::Timeline`), as MPEG
   audio states no time to refuse it by; a stream whose first packet skips nothing,

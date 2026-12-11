@@ -150,6 +150,7 @@ fn header_and_frame_refusals_map_by_name() {
         },
       ),
       (W::FreeFormat, O::FreeFormat),
+      (W::Slots { len: 13 }, O::Slots { len: 13 }),
       (
         W::Length {
           expected: 6,
@@ -192,6 +193,15 @@ fn lame_refusals_map_by_name() {
       (W::Skip { samples: 3 }, O::Skip { samples: 3 }),
       (W::Padding { samples: 4 }, O::Padding { samples: 4 }),
       (W::Gain { tenths: -5 }, O::Gain { tenths: -5 }),
+      (W::EncoderNul { at: 6 }, O::EncoderNul { at: 6 }),
+      (
+        W::GainMicrobels {
+          microbels: -5_110_001,
+        },
+        O::GainMicrobels {
+          microbels: -5_110_001,
+        },
+      ),
     ],
     O::of,
   );
@@ -248,6 +258,11 @@ fn id3v2_refusals_map_by_name_and_place() {
       O::EmptyValue { at: OUR_LANGUAGE },
     ),
     (W::MimeType { picture: 0 }, O::MimeType { track: cover }),
+    (
+      W::EmptyPicture { picture: 0 },
+      O::EmptyPicture { at: OUR_COVER },
+    ),
+    (W::FileIcon { picture: 0 }, O::FileIcon { at: OUR_COVER }),
     (
       W::Repeated {
         at: COVER,
@@ -357,14 +372,8 @@ fn losses_map_by_name_and_place() {
       O::Id3v2ValuesUnread { at: OUR_TITLE },
     ),
     (
-      W::Id3v2GenreRenamed {
-        at: LANGUAGE,
-        reader: Reader::Mpg123,
-      },
-      O::Id3v2GenreRenamed {
-        at: OUR_LANGUAGE,
-        reader: MpegReader::Mpg123,
-      },
+      W::Id3v2GenreRenamed { at: LANGUAGE },
+      O::Id3v2GenreRenamed { at: OUR_LANGUAGE },
     ),
     (
       W::Id3v2KeyShared {
@@ -420,22 +429,47 @@ fn losses_map_by_name_and_place() {
     (
       W::Id3v1Misread {
         field: mpegoat::Id3v1Field::Comment,
-        reader: Reader::Ffmpeg,
       },
       O::Id3v1Misread {
         field: Id3v1Field::Comment,
-        reader: MpegReader::Ffmpeg,
       },
     ),
     (
       W::Id3v1Misread {
         field: mpegoat::Id3v1Field::Genre,
-        reader: Reader::Mpg123,
       },
       O::Id3v1Misread {
         field: Id3v1Field::Genre,
-        reader: MpegReader::Mpg123,
       },
+    ),
+    (W::Id3v1Unread, O::Id3v1Unread),
+    (
+      W::ReplayGainCut {
+        track: -13,
+        album: 14,
+      },
+      O::ReplayGainCut {
+        track: -13,
+        album: 14,
+      },
+    ),
+    (W::Unsynced, O::Unsynced),
+    (
+      W::Id3v2ByteOrderMark { at: TITLE },
+      O::Id3v2ByteOrderMark { at: OUR_TITLE },
+    ),
+    (
+      W::Id3v2EmptyValuesDropped { at: LANGUAGE },
+      O::Id3v2EmptyValuesDropped { at: OUR_LANGUAGE },
+    ),
+    (W::Id3v2ChaptersUnread, O::Id3v2ChaptersUnread),
+    (
+      W::Id3v2PictureUnread { picture: 0 },
+      O::Id3v2PictureUnread { at: OUR_COVER },
+    ),
+    (
+      W::Id3v2DescriptionTrimmed { picture: 0 },
+      O::Id3v2DescriptionTrimmed { at: OUR_COVER },
     ),
   ];
   for (writer, ours) in cases {

@@ -201,6 +201,13 @@ pub enum MpegFrameRule {
   /// A frame of free format and one of a stated bit rate in one stream.
   #[error("a frame of free format and one of a stated bit rate in one stream")]
   FreeFormat,
+  /// A stream's first free format frame of layer I whose length is no
+  /// whole count of its four-byte slots, which no layer I frame is.
+  #[error("a free format layer I frame of {len} bytes, no whole count of its four-byte slots")]
+  Slots {
+    /// The packet's bytes.
+    len: usize,
+  },
   /// A packet of another length than its frame's header states: a packet
   /// of several frames among them.
   #[error("{offered} bytes handed in as a frame of {expected}")]
@@ -255,6 +262,7 @@ impl MpegFrameRule {
         mode: MpegChannelMode::of(mode),
       },
       FrameRefusal::FreeFormat => Self::FreeFormat,
+      FrameRefusal::Slots { len } => Self::Slots { len },
       FrameRefusal::Length { expected, offered } => Self::Length { expected, offered },
       FrameRefusal::Stream { first, offered } => Self::Stream {
         first: first.bits(),
@@ -306,6 +314,24 @@ pub enum LameRule {
     /// The tenths of a decibel.
     tenths: i32,
   },
+  /// An encoder string holding a zero before a byte that is not, where
+  /// FFmpeg's reader ends it.
+  #[error(
+    "the encoder's short version string holds a zero at byte {at} before a byte that is not, where FFmpeg's reader ends it"
+  )]
+  EncoderNul {
+    /// The first zero's place in the string.
+    at: usize,
+  },
+  /// A replay gain past the ±5 110 000 hundred-thousandths of a decibel
+  /// the tag holds, judged before it is cut to the tenth.
+  #[error(
+    "a replay gain of {microbels} hundred-thousandths of a decibel is past the ±5110000 the LAME tag holds"
+  )]
+  GainMicrobels {
+    /// The hundred-thousandths of a decibel.
+    microbels: i32,
+  },
   /// A refusal a later mpegoat names that this release does not.
   #[error("{0}")]
   Unnamed(Unnamed),
@@ -320,6 +346,8 @@ impl LameRule {
       LameRefusal::Skip { samples } => Self::Skip { samples },
       LameRefusal::Padding { samples } => Self::Padding { samples },
       LameRefusal::Gain { tenths } => Self::Gain { tenths },
+      LameRefusal::EncoderNul { at } => Self::EncoderNul { at },
+      LameRefusal::GainMicrobels { microbels } => Self::GainMicrobels { microbels },
       other => Self::Unnamed(Unnamed::new(Said::MpegLame(other))),
     }
   }
@@ -392,6 +420,19 @@ pub enum Id3v2Rule {
     /// The cover's track.
     track: TrackIndex,
   },
+  /// A picture of no byte, which FFmpeg and libmpg123 drop: an empty
+  /// cover attachment.
+  #[error("{at} holds no byte")]
+  EmptyPicture {
+    /// The picture.
+    at: Id3v2Place,
+  },
+  /// A picture of the 32×32 file icon's type that is no 32×32 PNG.
+  #[error("{at} is a 32x32 file icon, and holds no 32x32 PNG")]
+  FileIcon {
+    /// The picture.
+    at: Id3v2Place,
+  },
   /// A second frame of one identifier or description.
   #[error("{at} repeats {first}")]
   Repeated {
@@ -445,6 +486,12 @@ impl Id3v2Rule {
       Id3v2Refusal::EmptyValue { at: place } => Self::EmptyValue { at: at(place) },
       Id3v2Refusal::MimeType { .. } => Self::MimeType {
         track: places.cover(),
+      },
+      Id3v2Refusal::EmptyPicture { picture } => Self::EmptyPicture {
+        at: at(Place::Picture(picture)),
+      },
+      Id3v2Refusal::FileIcon { picture } => Self::FileIcon {
+        at: at(Place::Picture(picture)),
       },
       Id3v2Refusal::Repeated { at: place, first } => Self::Repeated {
         at: at(place),
@@ -638,6 +685,14 @@ pub enum MpegLoss {
     /// The reader.
     reader: MpegReader,
   },
+  /// The replay gain stated past its tenth: written cut to the tenth
+  /// toward zero, as the tag holds tenths.
+  ReplayGainCut {
+    /// The hundred-thousandths of a decibel cut of the track's gain.
+    track: i16,
+    /// Those cut of the album's.
+    album: i16,
+  },
   /// The stream, to FFmpeg: it ends before two consecutive frames alike,
   /// and opens as no stream.
   ShortStream {
@@ -653,6 +708,9 @@ pub enum MpegLoss {
   /// The stream, of free format, which FFmpeg and symphonia do not
   /// decode.
   FreeFormat,
+  /// The stream, to mpg123: of frames libmpg123 finds no spacing of from
+  /// its first, and decodes none or a part of.
+  Unsynced,
   /// The ID3v2 tag.
   Id3v2,
   /// The ID3v2 tag, unsynchronised as version 2.3 has it, which FFmpeg
@@ -670,12 +728,10 @@ pub enum MpegLoss {
     /// The place.
     at: Id3v2Place,
   },
-  /// A genre read as another.
+  /// A genre FFmpeg reads as another.
   Id3v2GenreRenamed {
     /// The place.
     at: Id3v2Place,
-    /// The reader.
-    reader: MpegReader,
   },
   /// A frame read by FFmpeg under the key of another.
   Id3v2KeyShared {
@@ -695,6 +751,35 @@ pub enum MpegLoss {
     /// The chapter's position in the table.
     chapter: usize,
   },
+  /// A string of a version 2.3 tag opening with U+FEFF or U+FFFE, which
+  /// libmpg123 takes for a byte order mark and hands over without.
+  Id3v2ByteOrderMark {
+    /// The place.
+    at: Id3v2Place,
+  },
+  /// A list's empty values, which libmpg123 drops: of a version 2.4 tag,
+  /// a list opening with an empty value; a `TXXX` of one empty value, the
+  /// frame.
+  Id3v2EmptyValuesDropped {
+    /// The place.
+    at: Id3v2Place,
+  },
+  /// The chapters, to mpg123: written, and handed over by none of
+  /// libmpg123's API, which has no place for a chapter. FFmpeg reads
+  /// them. Every tag of chapters libmpg123 reads.
+  Id3v2ChaptersUnread,
+  /// A picture of a MIME type FFmpeg's reader does not know, which it
+  /// skips: no attached picture of it. libmpg123 hands it over.
+  Id3v2PictureUnread {
+    /// The picture.
+    at: Id3v2Place,
+  },
+  /// A picture's description ending in a space, which FFmpeg drops
+  /// before it presents the description as the picture's `title`.
+  Id3v2DescriptionTrimmed {
+    /// The picture.
+    at: Id3v2Place,
+  },
   /// The ID3v1 tag.
   Id3v1,
   /// The end of an ID3v1 field.
@@ -707,13 +792,14 @@ pub enum MpegLoss {
     /// The field.
     field: Id3v1Field,
   },
-  /// An ID3v1 field a reader misreads.
+  /// An ID3v1 field FFmpeg misreads.
   Id3v1Misread {
     /// The field.
     field: Id3v1Field,
-    /// The reader.
-    reader: MpegReader,
   },
+  /// The ID3v1 tag, to FFmpeg: written and none of it read, as the ID3v2
+  /// tag gives FFmpeg text.
+  Id3v1Unread,
   /// A loss a later mpegoat names that this release does not.
   Unnamed(Unnamed),
 }
@@ -751,37 +837,39 @@ impl MpegLoss {
       Uncarried::ReplayGainPeakUnread { reader: by } => {
         Self::ReplayGainPeakUnread { reader: reader(by) }
       }
+      Uncarried::ReplayGainCut { track, album } => Self::ReplayGainCut { track, album },
       Uncarried::ShortStream { frames } => Self::ShortStream { frames },
       Uncarried::FramesSkipped { frames } => Self::FramesSkipped { frames },
       Uncarried::FreeFormat => Self::FreeFormat,
+      Uncarried::Unsynced => Self::Unsynced,
       Uncarried::Id3v2 => Self::Id3v2,
       Uncarried::Id3v2Unsynchronised => Self::Id3v2Unsynchronised,
       Uncarried::Id3v2Skipped => Self::Id3v2Skipped,
       Uncarried::Id3v2EmptyText { at: place } => Self::Id3v2EmptyText { at: at(place) },
       Uncarried::Id3v2ValuesUnread { at: place } => Self::Id3v2ValuesUnread { at: at(place) },
-      Uncarried::Id3v2GenreRenamed {
-        at: place,
-        reader: by,
-      } => Self::Id3v2GenreRenamed {
-        at: at(place),
-        reader: reader(by),
-      },
+      Uncarried::Id3v2GenreRenamed { at: place } => Self::Id3v2GenreRenamed { at: at(place) },
       Uncarried::Id3v2KeyShared { at: place, first } => Self::Id3v2KeyShared {
         at: at(place),
         first: at(first),
       },
       Uncarried::Id3v2ChapterMisread { at: place } => Self::Id3v2ChapterMisread { at: at(place) },
       Uncarried::Id3v2ChapterUntitled { chapter } => Self::Id3v2ChapterUntitled { chapter },
+      Uncarried::Id3v2ByteOrderMark { at: place } => Self::Id3v2ByteOrderMark { at: at(place) },
+      Uncarried::Id3v2EmptyValuesDropped { at: place } => {
+        Self::Id3v2EmptyValuesDropped { at: at(place) }
+      }
+      Uncarried::Id3v2ChaptersUnread => Self::Id3v2ChaptersUnread,
+      Uncarried::Id3v2PictureUnread { picture } => Self::Id3v2PictureUnread {
+        at: at(Place::Picture(picture)),
+      },
+      Uncarried::Id3v2DescriptionTrimmed { picture } => Self::Id3v2DescriptionTrimmed {
+        at: at(Place::Picture(picture)),
+      },
       Uncarried::Id3v1 => Self::Id3v1,
       Uncarried::Id3v1Cut { field: of } => Self::Id3v1Cut { field: field(of) },
       Uncarried::Id3v1Respelled { field: of } => Self::Id3v1Respelled { field: field(of) },
-      Uncarried::Id3v1Misread {
-        field: of,
-        reader: by,
-      } => Self::Id3v1Misread {
-        field: field(of),
-        reader: reader(by),
-      },
+      Uncarried::Id3v1Misread { field: of } => Self::Id3v1Misread { field: field(of) },
+      Uncarried::Id3v1Unread => Self::Id3v1Unread,
       other => Self::Unnamed(Unnamed::new(Said::MpegLoss(other))),
     }
   }
