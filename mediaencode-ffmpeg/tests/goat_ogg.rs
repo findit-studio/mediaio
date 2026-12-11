@@ -5619,9 +5619,9 @@ fn samples_read(
 /// 11.25 ticks a sample, a packet a tick off its sample written as it,
 /// two ticks off — within a tick of no sample — refused by name
 /// ([`FfmpegMuxRefusal::ClockInexact`]), the first packet as a later one;
-/// and a Theora frame a tick off its frame — a frame's tick is the
-/// stream's own, and none lies within a tick of the time — refused by
-/// name, the first frame as a later one.
+/// and a Theora frame, and a VP8 frame of libvpx's, a tick off its
+/// frame — a frame's tick is the stream's own, and none lies within a
+/// tick of the time — refused by name, the first frame as a later one.
 #[test]
 fn o31_a_first_packet_a_tick_off_on_a_finer_clock_is_judged_as_any() {
   use mediaencode::mediaspine::mediatime::Rounding;
@@ -5846,11 +5846,21 @@ fn o31_a_first_packet_a_tick_off_on_a_finer_clock_is_judged_as_any() {
     }
   }
 
-  // Control: a Theora frame a tick off its frame, first or later.
-  let theora = theora_fixture();
-  let frame = Timebase::new(1001, core::num::NonZeroI32::new(24_000).expect("a rate"));
-  for (off, by) in [(0usize, 0i64), (0, 1), (0, -1), (5, 1)] {
-    let (table, _, timed) = read_source(&theora);
+  // Control: a Theora frame, and a VP8 frame, a tick off its frame,
+  // first or later.
+  let rate = |frames: i32, seconds: i32| {
+    Timebase::new(seconds, core::num::NonZeroI32::new(frames).expect("a rate"))
+  };
+  let mut videos = vec![("theora", theora_fixture(), rate(24_000, 1001))];
+  if has_vp8() {
+    videos.push(("vp8", vp8_mkv(&corpus), rate(25, 1)));
+  }
+  for ((name, source, frame), (off, by)) in videos
+    .iter()
+    .flat_map(|video| [(0usize, 0i64), (0, 1), (0, -1), (5, 1)].map(|case| (video, case)))
+  {
+    let frame = *frame;
+    let (table, _, timed) = read_source(source);
     let (mut muxer, _) = FfmpegOwnedMuxer::open(
       Cursor::new(Vec::new()),
       ContainerName::new("ogv"),
@@ -5893,11 +5903,11 @@ fn o31_a_first_packet_a_tick_off_on_a_finer_clock_is_judged_as_any() {
       }
     }
     match refused {
-      None => assert_eq!(by, 0, "theora {off} {by:+}: written"),
+      None => assert_eq!(by, 0, "{name} {off} {by:+}: written"),
       Some((nth, error)) => {
         assert!(
           by != 0 && nth == off,
-          "theora {off} {by:+}: refused at {nth}"
+          "{name} {off} {by:+}: refused at {nth}"
         );
         assert!(
           matches!(
@@ -5907,7 +5917,7 @@ fn o31_a_first_packet_a_tick_off_on_a_finer_clock_is_judged_as_any() {
               ..
             }
           ),
-          "theora {off} {by:+}: {error:?}"
+          "{name} {off} {by:+}: {error:?}"
         );
       }
     }
