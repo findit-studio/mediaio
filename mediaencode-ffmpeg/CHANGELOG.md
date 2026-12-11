@@ -38,15 +38,23 @@ crate moves only when it changes.
   every time agrees with, a cut Vorbis's first millisecond held to it,
   at most 64 packets a stream held, room had at open: a Matroska
   millisecond over 44.1 kHz audio that agrees is written by the samples,
-  nothing reported, and read back in the same millisecond; one within a
-  millisecond of the count, as FFmpeg's `-c copy` rescales it, is written
-  at the count and reported once a track with the largest move
-  (`Uncarried::TimesMoved`, new); one further off is refused by name
+  nothing reported, and read back in the same millisecond; a time or a
+  duration within one tick of the track's clock of the count — a
+  Matroska millisecond, or a tick of whatever clock the track counts —
+  as FFmpeg's `-c copy` rescales it, is written at the count, as its
+  samples, mid-stream or at the end, and reported once a track with the
+  largest move, in the stream's samples (`Uncarried::TimesMoved`, new;
+  MPEG audio's alike, kept apart from `Rewrite::Timeline`); a time
+  further off is refused by name
   (oggoat's `Gap` or `Overlap`, or `FfmpegMuxRefusal::ClockInexact`, new,
   of a time on no tick of the stream's clock), a video frame's off its
-  frame rate's ticks among them, never rounded; a duration short of its
-  samples no skip side data states as a trim is refused at its packet
-  (`OggPacketRule::DurationDisagrees`); a stream a reader numbers otherwise
+  frame rate's ticks among them, never rounded; a duration more than a
+  tick short of its samples, no skip side data stating it as a trim, is
+  refused at its packet (`OggPacketRule::DurationDisagrees`), but a
+  stream's first's, which the writer judges by its place, whatever the
+  clock; a packet the stream cannot place is refused by the rule its
+  place breaks before its duration is judged (a cut FLAC stream,
+  `FlacStartsElsewhere`); a stream a reader numbers otherwise
   than the table is reported (`Uncarried::StreamOrder`, new); each
   chapter's end is read back as FFmpeg's `compute_chapters_end` reads it
   — the next start by start, the last the file's end as each stream's

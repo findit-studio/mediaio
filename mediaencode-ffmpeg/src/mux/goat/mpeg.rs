@@ -60,9 +60,12 @@
 //! clock, are the time — a Matroska millisecond's of 44.1 kHz, the
 //! millisecond they round to; a clock finer than a sample's, the tick
 //! the sample lands on. A time that disagrees cannot be written — no
-//! frame states a time, and a gap is no frame — so the first packet not
-//! at its place is reported ([`Rewrite::Timeline`]), as a duration other
-//! than its frame's samples is ([`Rewrite::Durations`]).
+//! frame states a time, and a gap is no frame. One within a tick of the
+//! track's clock of its place, as FFmpeg's stream copy rounds one, is a
+//! move, as Ogg's: reported once with the furthest, in samples
+//! ([`Uncarried::TimesMoved`]); the first packet further from its place
+//! is reported ([`Rewrite::Timeline`]), as a duration other than its
+//! frame's samples is ([`Rewrite::Durations`]).
 //!
 //! The count runs from zero, where FFmpeg's reader puts the first frame,
 //! whatever the source stated: it gives the stream a packet time of zero
@@ -121,7 +124,7 @@ use smol_bytes::Utf8Bytes;
 use super::{
   Face, GoatSink, Offered, Span, agrees, coded_side_data_lost, count, cover_mime,
   mpeg_rules::{LameRule, MpegFrameRule, MpegLoss, MpegOpenRule, MpegRule, Places},
-  on_clock, report_copy, skip_samples,
+  on_clock, report_copy, skip_samples, within_a_tick,
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MP2, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
@@ -208,6 +211,10 @@ struct Run {
   trim: Option<Trim>,
   /// Whether a packet off its place was reported.
   timeline: bool,
+  /// The report line of the times moved within a tick
+  /// ([`Uncarried::TimesMoved`]), and the largest move in it, in the
+  /// stream's samples.
+  moved: Option<(usize, i64)>,
   /// Whether a duration other than its frame's was reported.
   durations: bool,
   /// Whether a trim not written was reported, of side data.
@@ -735,7 +742,9 @@ impl<W: Write + Seek> MpegMuxer<W> {
     self
       .report
       .uncarried
-      .try_reserve(sides.count_ones() as usize + PACKET_LINES)
+      .try_reserve(
+        sides.count_ones() as usize + PACKET_LINES + usize::from(self.run.moved.is_none()),
+      )
       .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
 
     // The writer judges the frame whole before it changes.
@@ -766,16 +775,43 @@ impl<W: Write + Seek> MpegMuxer<W> {
     let run = &mut self.run;
     let lines = &mut self.report.uncarried;
     // Within the capacity reserved above: no allocation.
-    let mut rewritten = |rewrite| lines.push(Uncarried::Rewritten { track, rewrite });
     // FFmpeg reads each frame back where the samples before it end, from
     // zero — the first at zero, whatever delay the tag states, which it
     // reads as the first packet's skip (`mp3dec.c` 260–270, `demux.c`
-    // 1545–1556 in FFmpeg 9.0.1): a time that is not that is reported,
-    // an encoder's first packet before zero among them.
-    if !run.timeline && !agrees(run.samples, clock, presented) {
-      run.timeline = true;
-      rewritten(Rewrite::Timeline);
+    // 1545–1556 in FFmpeg 9.0.1): a time within a tick of the track's
+    // clock of that is a move, as Ogg's (`within_a_tick`), reported once
+    // with the furthest; one further is reported, an encoder's first
+    // packet before zero among them.
+    if !agrees(run.samples, clock, presented) {
+      match within_a_tick(run.samples, clock, presented) {
+        Some(moved) => {
+          let line = Uncarried::TimesMoved {
+            track,
+            largest: Timestamp::new(moved, clock),
+          };
+          match run.moved {
+            None => {
+              run.moved = Some((lines.len(), moved));
+              lines.push(line);
+            }
+            Some((at, largest)) if moved.unsigned_abs() > largest.unsigned_abs() => {
+              run.moved = Some((at, moved));
+              lines[at] = line;
+            }
+            Some(_) => {}
+          }
+        }
+        None if !run.timeline => {
+          run.timeline = true;
+          lines.push(Uncarried::Rewritten {
+            track,
+            rewrite: Rewrite::Timeline,
+          });
+        }
+        None => {}
+      }
     }
+    let mut rewritten = |rewrite| lines.push(Uncarried::Rewritten { track, rewrite });
     // The end trim an earlier packet stated, which this one follows.
     let lost = run.trim.take();
     run.trim = trim;

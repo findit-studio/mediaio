@@ -3631,21 +3631,30 @@ pub enum Uncarried {
     loss: MpegLoss,
   },
   /// An audio track's packets written at its stream's running count of
-  /// samples where their times fit no one count, each within one tick of
-  /// the track's clock of it: Ogg places each Opus, Vorbis and FLAC packet
-  /// where the one before it ended, and a time FFmpeg's stream copy
-  /// rounded to the other side of the count (`av_rescale_delta`,
-  /// `libavutil/mathematics.c` 168–189 in FFmpeg 9.0.1) is read back a
-  /// tick from the time offered ([`goat::ogg`]). `largest` is the move
-  /// furthest from it, the time offered less the time read back, in the
-  /// track's clock. Reported once a track, at the first packet moved, the
-  /// line's `largest` kept the furthest as later packets are written; a
-  /// time further than a tick from the count is refused
-  /// ([`OggPacketRule::Gap`], [`OggPacketRule::Overlap`]).
+  /// samples where their times or their durations disagree with it, each
+  /// within one tick of the track's clock — a Matroska millisecond, or a
+  /// tick of whatever clock the track counts — of what the samples state:
+  /// Ogg places each Opus, Vorbis and FLAC packet where the one before it
+  /// ended, as long as its samples, and MPEG audio states no time at all,
+  /// so a time or a duration FFmpeg's stream copy rounded to the other
+  /// side of the count (`av_rescale_delta`, `libavutil/mathematics.c`
+  /// 168–189 in FFmpeg 9.0.1) is read back as the samples state it
+  /// ([`goat::ogg`], [`goat::mpeg`]). `largest` is the move furthest from
+  /// it, starts and durations alike — the time offered less the time
+  /// written, in the stream's own clock, which a reader counts in: of
+  /// Ogg's audio and MPEG's, its samples. Reported once a track, at the
+  /// first packet moved, the line's `largest` kept the furthest as later
+  /// packets are written. A time further than a tick from the count is a
+  /// gap or an overlap, refused by Ogg ([`OggPacketRule::Gap`],
+  /// [`OggPacketRule::Overlap`]) and reported by MPEG
+  /// ([`Rewrite::Timeline`]); a duration further, refused by Ogg
+  /// ([`OggPacketRule::DurationDisagrees`]) where its side data states no
+  /// trim, and reported by MPEG ([`Rewrite::Durations`]).
   TimesMoved {
     /// The track.
     track: TrackIndex,
-    /// The furthest move, the time offered less the time written.
+    /// The furthest move, the time offered less the time written, in the
+    /// stream's clock.
     largest: Timestamp,
   },
   /// A track a reader numbers otherwise than the table: its stream is

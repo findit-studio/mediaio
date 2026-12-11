@@ -130,12 +130,17 @@
 //!
 //! A time that agrees is written at the count, and nothing is reported:
 //! a reader reads it back in the track's own tick. One within one tick
-//! of the track's clock of it ([`within_a_tick`]) — what FFmpeg's own
-//! `-c copy` writes, rescaling each time to the coarser tick with
-//! `av_rescale_delta` (libavutil/mathematics.c 168–189) — is written at
-//! the count and reported by name, once per track, with the largest
-//! move ([`Uncarried::TimesMoved`]). One
-//! further off is a gap or an overlap, and never moved unsaid. Where the
+//! of the track's clock of it ([`within_a_tick`]) — a Matroska
+//! millisecond, or a tick of whatever clock the track counts, 40 ms of
+//! one of 1/25 — is what FFmpeg's own `-c copy` writes, rescaling each
+//! time to the coarser tick with `av_rescale_delta`
+//! (libavutil/mathematics.c 168–189): it is written at the count and
+//! reported by name, once per track, with the largest move — the time
+//! offered, at its nearest tick of the stream's clock, less the count —
+//! ([`Uncarried::TimesMoved`]). A duration is judged the same way
+//! against the samples the packet presents: one within a tick of them is
+//! written as them, its move on the same line. One further off is a gap
+//! or an overlap, and never moved unsaid. Where the
 //! container carries the difference exactly, and FFmpeg reads the same
 //! times back, it is written; else it is refused by name, or — where the
 //! container states no time to refuse it by — reported by name. Each
@@ -159,9 +164,10 @@
 //!   name ([`FfmpegMuxRefusal::ClockInexact`]), never rounded.
 //! - **MPEG audio** states no time a reader reads: a frame is read where
 //!   the samples before it end, whatever its time, and FFmpeg presents
-//!   the first at zero. A time that disagrees with the frames' count from
-//!   zero is reported ([`Rewrite::Timeline`](super::Rewrite::Timeline)),
-//!   and a duration other than the frame's samples
+//!   the first at zero. A time within a tick of the frames' count from
+//!   zero is a move, as Ogg's ([`Uncarried::TimesMoved`]); one further is
+//!   reported ([`Rewrite::Timeline`](super::Rewrite::Timeline)), and a
+//!   duration other than the frame's samples
 //!   ([`Rewrite::Durations`](super::Rewrite::Durations)).
 //!
 //! # File-level tags
@@ -526,19 +532,25 @@ impl Span {
   }
 }
 
-/// How far `at`, a time of the track's clock, lies from `ticks` of
-/// `clock` counted at the nearest tick of the track's clock, in the
-/// track's ticks, where it is one tick or less: a time that does not
-/// agree with a count of samples, but rounds otherwise than to the
-/// nearest — FFmpeg's stream copy carries the times it shifts by
-/// `av_rescale_delta` (`libavutil/mathematics.c` 168–189 in FFmpeg
-/// 9.0.1), which keeps a count of samples of its own and takes each time
-/// from it, to either side of the time's own rounding. `None` where it
-/// lies further.
+/// The move of `at`, a time of the track's clock that does not agree
+/// with `ticks` of `clock` but lies one tick of the track's clock or less
+/// from them, counted at its nearest tick: `at` at the nearest tick of
+/// `clock`, less `ticks`, in ticks of `clock` — what a reader of the
+/// stream, which counts in them, reads moved. Such a time FFmpeg's stream
+/// copy makes: it carries the times it shifts by `av_rescale_delta`
+/// (`libavutil/mathematics.c` 168–189 in FFmpeg 9.0.1), which keeps a
+/// count of samples of its own and takes each time from it, to either
+/// side of the time's own rounding — a start, or a duration, a tick off.
+/// `None` where `at` agrees, or lies further.
 pub(super) fn within_a_tick(ticks: i64, clock: Timebase, at: Timestamp) -> Option<i64> {
   let read = clock.checked_rescale_with(ticks, at.timebase(), Rounding::Nearest)?;
-  let moved = at.pts().checked_sub(read)?;
-  (moved.abs() <= 1).then_some(moved)
+  let off = at.pts().checked_sub(read)?;
+  if off == 0 || off.abs() > 1 {
+    return None;
+  }
+  at.timebase()
+    .checked_rescale_with(at.pts(), clock, Rounding::Nearest)?
+    .checked_sub(ticks)
 }
 
 /// [`on_clock`], where a time that does not agree is refused by name
