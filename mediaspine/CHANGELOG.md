@@ -77,8 +77,42 @@ Its versions are its own: they do not move with the rest of the family's.
   bits; FFmpeg's readers and GPAC's skip it by its count either way. A
   configuration no sound record is made of is refused by name
   (`RecordError`: `NotAnnexB`, `Missing`, `Truncated`, `Invalid`, `UnitTooLong`,
-  `TooMany`, `Unrepresentable`, `UpperLayer`), where FFmpeg reads zeros
+  `TooMany`, `Unrepresentable`, `UpperLayer`, `UnitType`, `Headerless`,
+  `Multilayer`), where FFmpeg reads zeros
   past a parameter set's end or cuts a unit's length to 16 bits.
+- **`nal::record`, as 14496-15 and H.264/H.265/H.266 rule it** (the Codex
+  final review of 843c176, findit-studio/mediaio#94). Four more cases
+  where the record holds the standard and not FFmpeg's writer, tabled
+  with the others: `vvcC` keeps a DCI and a prefix APS (types 13 and 17)
+  in arrays of their own, the DCI's of no count and declared complete
+  where the record is, as 14496-15 (11.2.4.2.3) allows and FFmpeg's
+  writer drops them; a VVC record's general constraint information sets
+  a bit only where every profile, tier and level sets it, an absent one
+  counting as none set, so that the record no longer turns on the order
+  of the parameter sets; `vvcC`'s `constant_frame_rate` is 0, which a
+  configuration alone cannot say otherwise of, as `hvcC`'s is; and an
+  H.264 SPS of profile 135 writes its chroma format and bit depths
+  (7.3.2.1.1). Refused by name where FFmpeg's writer keeps or misreads
+  them: a VVC unit no array of `vvcC` holds that has a decoding process —
+  a suffix SEI unit among them (`RecordError::UnitType`); a unit that ends
+  inside its header (`RecordError::Headerless`); a VVC VPS of more than
+  one layer, whose output layer set no stream here derives
+  (`RecordError::Multilayer`); and, each by its field
+  (`RecordError::Invalid`), a kept unit's `forbidden_zero_bit`
+  (`Field::ForbiddenZeroBit`), H.266's `nuh_reserved_zero_bit`
+  (`ReservedZeroBit`), a reserved `nuh_layer_id` (`LayerId`), a
+  `nuh_temporal_id_plus1` of 0 or, of a parameter set that must be of
+  TemporalId 0, past 1 (`TemporalId`), H.264's `nal_ref_idc` of 0 for a
+  parameter set (`NalRefIdc`), a VVC VPS's `vps_ptl_max_tid` past its
+  `vps_max_sublayers_minus1` (`PtlMaxTid`), and an SPS of profile 135
+  that ends before its chroma format (`RecordError::Truncated`). VVC's AUD,
+  EOS, EOB and filler units, of no decoding meaning, are left out and said
+  so (`Vvcc::dropped_units`), and an HEVC `min_spatial_segmentation_idc`
+  of 4096 written as none is said so too (`Hvcc::segmentation_dropped`).
+  `UnitKind::Dci` and `UnitKind::PrefixAps` name the new kinds.
+  `Avcc::holds`, `Hvcc::holds` and `Vvcc::holds` say whether a record holds
+  a unit byte for byte, and `Vvcc::adaptation_parameter_sets` yields the
+  APSs it holds; none of them allocates.
 - **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
   as libavformat's splitter does (`nal_parse_units`), and
   `length_prefixed_len` and `write_length_prefixed` rewrite them behind

@@ -71,11 +71,14 @@ crate moves only when it changes.
   conversion refuses (`hevc.c` 749–751), is written into MP4, FLV and
   Matroska alike, where MP4 and FLV refused it at open and Matroska's
   header failed (L115j).
-  Left to libavformat's conversion, as they were: a track that states no
-  configuration; an H.264 configuration that is neither a record nor
-  Annex B; MP4's HEVC handed the multilayer flag (`lhvC`); an HEVC
-  configuration of a layer above the base, at open or brought by a
-  packet; and LCEVC. `hvcC`'s writer still walks the record it is handed —
+  Left to libavformat's conversion, as they were, its census rows open
+  there (findit-studio/mediaio#94 stays open for them): an H.264
+  configuration that is neither a record nor Annex B; MP4's HEVC handed
+  the multilayer flag (`lhvC`); an HEVC configuration of a layer above
+  the base, at open or brought by a packet; and LCEVC. A track that
+  states no configuration, whose record only FFmpeg's conversion would
+  make, is refused at open in MP4, FLV and Matroska
+  (`MuxOpenError::ConfigurationMissing`; L263). `hvcC`'s writer still walks the record it is handed —
   its fields read back, each unit's RBSP copied, a small allocation whose
   failure the write audit names at `finish` — but parses none of its
   parameter sets (`hevc.c` 917–919).
@@ -84,6 +87,34 @@ crate moves only when it changes.
   packets this muxer rewrites. movenc drops a packet of no bytes before
   it makes a sample of it, where its own rewrite wrote a sample of none;
   the packet is refused by name. FLV and Matroska take it.
+- **Samples whose sample entry holds the parameter sets** (the Codex final
+  review of 843c176). Under MP4's `avc1`, `hvc1` and `vvc1`, whose
+  records hold the parameter sets out of band (ISO/IEC 14496-15:2010 5.1
+  for AVC; the arrays `hvcC` and `vvcC` declare complete), a packet's
+  parameter set the description's record holds byte for byte is dropped
+  from the sample, and one it does not hold — changed, or new — is
+  refused before any of the packet is written, the packet handed back,
+  by `PayloadRule::ParameterSetChanged { in_band }`, which names the
+  sample entry that carries it (`avc3`, `hev1`, `vvi1`), unless the same
+  packet brings a new description (`AV_PKT_DATA_NEW_EXTRADATA`) that
+  holds it (L261). FFmpeg's conversion keeps them in `avc1`'s and
+  `vvc1`'s samples and drops every one by its type under `hvc1`, a
+  changed one lost and the pictures after it decoded by the description's.
+  `avc3`, `hev1`, `vvi1`, Matroska and FLV keep them in band; FLV's VVC
+  record no longer declares its arrays complete. VVC's prefix APSs, which
+  `vvcC` now holds and FFmpeg's decoder reads in band alone
+  (`vvc/dec.c` 1280–1284), are also written in band before the first
+  picture under each record that holds none of its own
+  (`Rewrite::ParameterSetsInBand`; L260). A configuration
+  `mediaspine::nal::record` refuses is refused at open by
+  `MuxOpenError::ConfigurationRecord { track, codec, refusal }`, which
+  names the refusal — a bad NAL header field (L262), a VVC unit no array
+  holds, a multilayer VVC VPS; units of no decoding meaning left out of
+  `vvcC` are said (`Rewrite::ConfigurationUnitsDropped`), as is an HEVC
+  `min_spatial_segmentation_idc` of 4096 written as none
+  (`Rewrite::SegmentationDropped`). An owned track's packet is judged
+  against the packet's own bounds on the bytes it retains, no longer
+  against the buffer libavformat's conversion would have opened.
 - **The write audit** (findit-studio/mediaio#95): what FFmpeg wrote, read
   as the caller's sink takes it — the base's tap on the writer guard,
   walking the file in constant memory, keeping no byte and allocating
@@ -795,6 +826,15 @@ crate moves only when it changes.
 
 ### Changed
 
+- A container that writes one of a packet's two times reports the
+  other's loss whatever the two are. Matroska and WebM write a block's
+  presentation time and no decode time, and IVF likewise: every packet
+  states a decode time, whose loss IVF reported only where a packet's two
+  times differed and Matroska and WebM never. `Rewrite::DecodeTimes` is
+  now reported once, at a track's first packet. Matroska's video in VFW
+  mode writes the decode time instead, and reports
+  `Rewrite::PresentationTimes` at the first packet whose two times
+  differ (L259; L40, L74 and L77 changed with it).
 - **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** A container's name is
   `smol-bytes` 0.2's `Utf8Bytes` (`ContainerName`), and the write faces this
   crate implements are `mediaencode` 0.20's, on `mediaspine` 0.2 and
