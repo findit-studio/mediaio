@@ -6706,6 +6706,9 @@ impl Seek for Unseekable {
 /// over, in order — and a stream lasting to the last of them, which its
 /// decoder decodes; libFLAC, through its API, states the block's total,
 /// decodes the same samples, and fails the block's MD5.
+///
+/// Control: the whole stream, written whole — libFLAC decodes the
+/// 882,000 samples its block states, and passes the MD5.
 #[test]
 fn o38_a_flac_stream_refused_at_the_finish_leaves_a_cut_the_caller_discards() {
   let Some(corpus) = Corpus::new() else { return };
@@ -6826,7 +6829,13 @@ fn o38_a_flac_stream_refused_at_the_finish_leaves_a_cut_the_caller_discards() {
   );
 
   // libFLAC: the block's total stated, the same samples decoded, the
-  // MD5 failed.
+  // MD5 failed. CI installs it: there a missing libFLAC is a failure, not
+  // a skip.
+  if libflac::library().is_none() {
+    assert!(std::env::var_os("CI").is_none(), "libFLAC is missing");
+    eprintln!("skipped: libFLAC is missing");
+    return;
+  }
   assert_eq!(
     libflac::reads(&copy),
     libflac::Read {
@@ -6834,6 +6843,21 @@ fn o38_a_flac_stream_refused_at_the_finish_leaves_a_cut_the_caller_discards() {
       decoded: end as u64,
       md5_ok: false,
     }
+  );
+  // Control: the whole stream, written whole — libFLAC decodes every
+  // sample the block states, and their MD5 is the block's.
+  let whole = at(&corpus, "o38-whole.oga");
+  let report = written_from(&long, "oga", &whole, 0, None)
+    .unwrap_or_else(|(nth, error)| panic!("whole: packet {nth}: {error:?}"));
+  assert!(report.is_empty(), "whole: {report:?}");
+  assert_eq!(
+    libflac::reads(&whole),
+    libflac::Read {
+      total: 882_000,
+      decoded: 882_000,
+      md5_ok: true,
+    },
+    "whole"
   );
 }
 
