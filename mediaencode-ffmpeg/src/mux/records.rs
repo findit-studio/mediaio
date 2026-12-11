@@ -505,10 +505,15 @@ fn walked<'a>(units: impl Iterator<Item = &'a [u8]>) -> impl Iterator<Item = (&'
 /// 1024⌋ − 64` bytes — `2^31 − 1088` of the real bound — so that a unit
 /// ending past them is walked short, or not at all. A unit the walk keeps
 /// not, so cut, is lost to nothing the walk writes.
+///
+/// `keeps` is asked of every unit, in the walk's order, once the rewrite
+/// is known to pass `bound` — never before — so that a walk whose answer
+/// rests on the units before it ([`HvccKept`]) follows them, and a rewrite
+/// within the bound costs one count of its units and nothing else.
 pub(super) fn rewrite_cut_keeps(
   bytes: &[u8],
   bound: u64,
-  mut keeps: impl FnMut(usize, &[u8], [u8; 2]) -> bool,
+  mut keeps: impl FnMut(&[u8], [u8; 2]) -> bool,
 ) -> bool {
   let total: u64 = nal_units(bytes).map(|unit| 4 + unit.len() as u64).sum();
   if total <= bound {
@@ -516,35 +521,48 @@ pub(super) fn rewrite_cut_keeps(
   }
   let held = ((bound + 64) / 1024 * 1024).saturating_sub(64);
   let mut end = 0;
-  for (index, (unit, head)) in walked(nal_units(bytes)).enumerate() {
+  for (unit, head) in walked(nal_units(bytes)) {
     end += 4 + unit.len() as u64;
-    if end > held && keeps(index, unit, head) {
+    if keeps(unit, head) && end > held {
       return true;
     }
   }
   false
 }
 
-/// Of each unit of the Annex B configuration `config` the `hvcC` writer's
-/// walk reads ([`walked`]), whether it keeps it (`hvcc_add_nal_unit`,
-/// `hevc.c` 862–933): of the five kept types, of the base layer or the
-/// alpha layer a VPS extension named before it — of every layer where
-/// `lhvc`, `lhvC`'s walk (R22, the census of exactness).
-pub(super) fn hvcc_kept(config: &[u8], lhvc: bool) -> Vec<bool> {
-  let mut record = Hvcc::default();
-  walked(nal_units(config))
-    .map(|(unit, [first, _])| {
-      let kind = (first >> 1) & 0x3F;
-      HEVC_ARRAYS
-        .iter()
-        .position(|&kept| kept == kind)
-        .is_some_and(|array| {
-          let before = record.counts[array];
-          let _ = hvcc_add(&mut record, unit, array, (true, lhvc));
-          record.counts[array] > before
-        })
-    })
-    .collect()
+/// The `hvcC` writer's walk of an Annex B configuration, unit by unit in
+/// its order ([`walked`]): whether it keeps each (`hvcc_add_nal_unit`,
+/// `hevc.c` 862–933) — of the five kept types, of the base layer or the
+/// alpha layer a VPS extension named before it; of every layer where
+/// `lhvc`, `lhvC`'s walk (R22, the census of exactness). Of a fixed size:
+/// what it reads of a unit rests on the units before it, which it holds as
+/// the writer's own record does, and nothing of them is kept besides.
+pub(super) struct HvccKept {
+  record: Hvcc,
+  lhvc: bool,
+}
+
+impl HvccKept {
+  pub(super) fn new(lhvc: bool) -> Self {
+    Self {
+      record: Hvcc::default(),
+      lhvc,
+    }
+  }
+
+  /// Whether the walk keeps `unit`, the next it reads, its type read from
+  /// `first`.
+  pub(super) fn keeps(&mut self, unit: &[u8], first: u8) -> bool {
+    let kind = (first >> 1) & 0x3F;
+    HEVC_ARRAYS
+      .iter()
+      .position(|&kept| kept == kind)
+      .is_some_and(|array| {
+        let before = self.record.counts[array];
+        let _ = hvcc_add(&mut self.record, unit, array, (true, self.lhvc));
+        self.record.counts[array] > before
+      })
+  }
 }
 
 /// The `vvcC` writer's kept types, by the second byte of a unit's header

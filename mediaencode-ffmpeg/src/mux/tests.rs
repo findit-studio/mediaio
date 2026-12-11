@@ -1176,6 +1176,7 @@ fn eac3_track(frame_size: i32) -> TrackState {
       extradata: Vec::new(),
     },
     written: false,
+    in_band: Vec::new(),
     cues: Cues::default(),
     ac3: Ac3State::default(),
     remainder: 0,
@@ -5683,6 +5684,7 @@ fn a_configuration_is_identified_by_the_record_libavformat_holds() {
   let own = Some(OwnRecords {
     form,
     converts_new: true,
+    out_of_band: None,
   });
   let identity = |config: &[u8]| record_identity(own, CodecId::H264, config);
   let as_it_is = |config: &[u8]| (config.len() as u64, config_fold(CONFIG_SEED, config));

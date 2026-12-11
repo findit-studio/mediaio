@@ -48,10 +48,12 @@ pub(super) enum Form {
   /// complete under MP4's `hvc1` alone (`movenc.c` 1645–1650;
   /// `matroskaenc.c` 1176; `flvenc.c` 889).
   Hvcc { complete: bool },
-  /// VVC's `vvcC`, its parameter sets' arrays declared complete or not:
-  /// complete under MP4's `vvc1` and in FLV, and not under `vvi1` nor in
-  /// Matroska (`movenc.c` 1716–1721; `flvenc.c` 891; `matroskaenc.c`
-  /// 1179).
+  /// VVC's `vvcC`, its DCI, VPS, SPS and PPS arrays declared complete or
+  /// not: complete under MP4's `vvc1` alone, whose samples then hold none
+  /// of them ([`Sets`]; 14496-15, 11.2.4.2.3; `movenc.c` 1716–1721), and
+  /// not under `vvi1`, in Matroska nor in FLV, whose packets keep theirs —
+  /// FFmpeg's FLV writer declares them complete (`flvenc.c` 891) and keeps
+  /// them in its packets, which the declaration says none holds.
   Vvcc { complete: bool },
 }
 
@@ -77,6 +79,78 @@ impl Form {
       (Ok(a), Ok(b)) => a.same(&b),
       _ => false,
     }
+  }
+}
+
+/// The parameter sets a sample entry holds out of band — MP4's `avc1`,
+/// `hvc1` and `vvc1` — whose samples hold none (ISO/IEC 14496-15): H.264's
+/// SPSs, PPSs and SPS extensions (types 7, 8, 13; 5.1 of its 2010 edition:
+/// they "shall not be part of AVC samples"); HEVC's VPSs, SPSs and PPSs
+/// (32 to 34), whose arrays `hvc1`'s record declares complete (8.3.3.1.2);
+/// VVC's DCIs, VPSs, SPSs and PPSs (13 to 16), whose arrays `vvc1`'s
+/// declares so (11.2.4.2.3). `avc3`, `hev1` and `vvi1` keep theirs in the
+/// samples, as Matroska and FLV do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sets {
+  Avc,
+  Hevc,
+  Vvc,
+}
+
+impl Sets {
+  /// Whether `unit`, a NAL unit of a packet, is one of the sets.
+  pub(super) fn holds(self, unit: &[u8]) -> bool {
+    match self {
+      Self::Avc => unit
+        .first()
+        .is_some_and(|&first| matches!(first & 0x1F, 7 | 8 | 13)),
+      Self::Hevc => unit
+        .first()
+        .is_some_and(|&first| matches!((first >> 1) & 0x3F, 32..=34)),
+      Self::Vvc => unit
+        .get(1)
+        .is_some_and(|&second| matches!(second >> 3, 13..=16)),
+    }
+  }
+
+  /// The sample entry that keeps the sets in its samples, for a refusal to
+  /// name.
+  pub(super) const fn in_band(self) -> &'static str {
+    match self {
+      Self::Avc => "avc3",
+      Self::Hevc => "hev1",
+      Self::Vvc => "vvi1",
+    }
+  }
+}
+
+/// What a record leaves out of its configuration, or puts beside it, for
+/// the caller to say: VVC's units of no decoding process, which no array
+/// of `vvcC` holds ([`Vvcc::dropped_units`]); HEVC's
+/// `min_spatial_segmentation_idc` past the 4095 H.265 allows, written as
+/// none ([`Hvcc::segmentation_dropped`]); VVC's prefix APSs, written in
+/// band too ([`Record::in_band`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Losses {
+  pub(super) units: bool,
+  pub(super) segmentation: bool,
+  pub(super) in_band: bool,
+}
+
+impl Losses {
+  /// Each, as the report names it.
+  pub(super) fn rewrites(self) -> impl Iterator<Item = super::Rewrite> {
+    [
+      self
+        .units
+        .then_some(super::Rewrite::ConfigurationUnitsDropped),
+      self
+        .segmentation
+        .then_some(super::Rewrite::SegmentationDropped),
+      self.in_band.then_some(super::Rewrite::ParameterSetsInBand),
+    ]
+    .into_iter()
+    .flatten()
   }
 }
 
@@ -121,6 +195,60 @@ impl Record<'_> {
     }
   }
 
+  /// What the record leaves out of its configuration, to be said.
+  pub(super) fn losses(&self) -> Losses {
+    match self {
+      Self::Avcc(_) => Losses::default(),
+      Self::Hvcc(record) => Losses {
+        segmentation: record.segmentation_dropped(),
+        ..Losses::default()
+      },
+      Self::Vvcc(record) => Losses {
+        units: record.dropped_units(),
+        in_band: record.adaptation_parameter_sets().next().is_some(),
+        ..Losses::default()
+      },
+    }
+  }
+
+  /// The units of the record FFmpeg's decoder reads in band alone: VVC's
+  /// prefix APSs. Its VVC decoder reads the record through CBS, which
+  /// keeps the parameter sets it reads, and decodes none of the record's
+  /// units itself (`vvc/dec.c` 1280–1284, 1023–1027): an APS the record
+  /// alone holds reaches no picture, every one that reads it refused
+  /// (Codex final review of 843c176, 1).
+  pub(super) fn in_band(&self) -> impl Iterator<Item = &[u8]> + '_ {
+    let aps = match self {
+      Self::Vvcc(record) => Some(record.adaptation_parameter_sets()),
+      Self::Avcc(_) | Self::Hvcc(_) => None,
+    };
+    aps.into_iter().flatten()
+  }
+
+  /// The bytes [`Self::in_band`]'s units take in a sample, each behind its
+  /// 4-byte length.
+  pub(super) fn in_band_len(&self) -> u64 {
+    self
+      .in_band()
+      .map(|unit| (annexb::LENGTH_BYTES + unit.len()) as u64)
+      .sum()
+  }
+
+  /// Writes [`Self::in_band`]'s units into `room`, each behind its 4-byte
+  /// length, filling it.
+  pub(super) fn write_in_band(&self, room: &mut [u8]) -> bool {
+    annexb::write_length_prefixed(self.in_band(), room) == Ok(room.len())
+  }
+
+  /// Whether the record holds `unit` byte for byte.
+  fn holds(&self, unit: &[u8]) -> bool {
+    match self {
+      Self::Avcc(record) => record.holds(unit),
+      Self::Hvcc(record) => record.holds(unit),
+      Self::Vvcc(record) => record.holds(unit),
+    }
+  }
+
   /// Whether `other` is this record, byte for byte.
   fn same(&self, other: &Self) -> bool {
     match (self, other) {
@@ -137,10 +265,15 @@ impl Record<'_> {
 pub(super) enum Kept {
   /// Every unit (`nal_parse_units`, `nal.c` 74–111 in FFmpeg 9.0.2).
   All,
-  /// MP4's HEVC under `hvc1`: every unit but a VPS, an SPS and a PPS,
-  /// which the sample entry's record holds for the samples
-  /// (`ff_hevc_annexb2mp4`, `hevc.c` 1204–1250; [`hevc_sample_units`]).
+  /// MP4's HEVC under `hvc1`, as libavformat's rewrite walks it: every
+  /// unit but a VPS, an SPS and a PPS (`ff_hevc_annexb2mp4`, `hevc.c`
+  /// 1204–1250; [`hevc_sample_units`]) — the size of a packet left to
+  /// libavformat's conversion.
   HevcSample,
+  /// A sample entry's that holds its parameter sets out of band: every
+  /// unit but those [`Sets`] names, each of which the entry's record holds
+  /// byte for byte ([`out_of_band_len`]).
+  OutOfBand(Sets),
 }
 
 /// The units MP4 writes of an HEVC packet `bytes` under `hvc1`, in order —
@@ -187,7 +320,40 @@ pub(super) fn rewritten_len(bytes: &[u8], kept: Kept) -> u64 {
   match kept {
     Kept::All => len(&mut annexb::units(bytes)),
     Kept::HevcSample => len(&mut hevc_sample_units(bytes)),
+    Kept::OutOfBand(sets) => len(&mut annexb::units(bytes).filter(|unit| !sets.holds(unit))),
   }
+}
+
+/// Whether the Annex B packet `bytes` holds a VVC prefix APS of its own,
+/// before which no record's is put ([`Record::in_band`]).
+pub(super) fn holds_aps(bytes: &[u8]) -> bool {
+  annexb::units(bytes).any(|unit| unit.get(1).is_some_and(|&second| second >> 3 == 17))
+}
+
+/// The bytes the rewrite of the Annex B packet `bytes` takes under a
+/// sample entry of out-of-band parameter sets ([`Kept::OutOfBand`]) whose
+/// configuration is `config`, of the form `form` — or `None` where the
+/// packet holds one of `sets` the configuration's record does not hold
+/// byte for byte: a parameter set changed, or new, which the sample entry
+/// cannot carry, and dropping which would leave the samples after it to be
+/// decoded by another. One pass over the packet; the record read only of a
+/// packet that holds a set; nothing is allocated.
+pub(super) fn out_of_band_len(bytes: &[u8], sets: Sets, form: Form, config: &[u8]) -> Option<u64> {
+  let mut record = None;
+  let mut len = 0;
+  for unit in annexb::units(bytes) {
+    if !sets.holds(unit) {
+      len += (annexb::LENGTH_BYTES + unit.len()) as u64;
+      continue;
+    }
+    if record.is_none() {
+      record = Some(form.record(config).ok()?);
+    }
+    if !record.as_ref().is_some_and(|record| record.holds(unit)) {
+      return None;
+    }
+  }
+  Some(len)
 }
 
 /// Writes the rewrite of the Annex B packet `bytes` into `room`, and
@@ -197,6 +363,9 @@ pub(super) fn write_rewritten(bytes: &[u8], kept: Kept, room: &mut [u8]) -> bool
   let written = match kept {
     Kept::All => annexb::write_length_prefixed(annexb::units(bytes), room),
     Kept::HevcSample => annexb::write_length_prefixed(hevc_sample_units(bytes), room),
+    Kept::OutOfBand(sets) => {
+      annexb::write_length_prefixed(annexb::units(bytes).filter(|unit| !sets.holds(unit)), room)
+    }
   };
   written == Ok(room.len())
 }
