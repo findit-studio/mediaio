@@ -10,8 +10,8 @@ name: CI / ffmpeg
 # so every job restores (or, on a cache miss, builds) FFmpeg 9.0.1 through
 # `.github/actions/ffmpeg`, in one of two variants — `full` (GPL, with the
 # codec libraries and the `ffmpeg` program the integration tests' fixtures
-# are made with) and `lgpl` (no GPL code). macOS only: the hardware lanes
-# need VideoToolbox.
+# are made with) and `lgpl` (no GPL code). macOS, as the hardware lanes
+# need VideoToolbox — but for the goat laws' x86_64 job, on Linux.
 on:
   push:
     branches: [main]
@@ -139,6 +139,10 @@ jobs:
     # The write adapter's `gpl` combinations are the GPL lane: against
     # the full build, its GPL encoders are admitted by name. Its
     # `test-support`, as the base's, runs in one lane of its own.
+    # mpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs);
+    # flac: libFLAC, the FLAC laws' (tests/goat_ogg.rs).
+    - name: Install mpg123 and flac
+      run: brew install mpg123 flac
     - name: The write adapter, every feature combination
       run: cargo hack test -p mediaencode-ffmpeg --feature-powerset --exclude-no-default-features --exclude-features test-support
     - name: The write adapter, with test-support
@@ -177,6 +181,62 @@ jobs:
     - name: The umbrella with ffmpeg
       run: cargo test -p mediaio --features ffmpeg
 
+  # The goat laws on x86_64 (findit-studio/mediaio#97, #98). Every other
+  # job runs on arm64 macOS, where oggoat's CRC takes its PMULL road;
+  # here it takes PCLMULQDQ, which oggoat asks the processor for at run
+  # time (its `std`, the write adapter's default) and every x86_64 runner
+  # has — the job checks it does. Each page the laws read back, by
+  # FFmpeg's demuxer and the `ogg` crate, is checked against its CRC.
+  goat-x86_64:
+    name: goat laws (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-full-goat-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-ffmpeg-full-goat-
+    - uses: ./.github/actions/ffmpeg
+      with:
+        variant: full
+    - name: Install Rust
+      run: rustup update stable && rustup default stable
+    # libmpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs);
+    # libFLAC, the FLAC laws' (tests/goat_ogg.rs).
+    - name: Install libmpg123 and libFLAC
+      run: sudo apt-get install -y -q libmpg123-dev libflac-dev
+    - name: The processor has PCLMULQDQ and SSSE3
+      run: |
+        uname -m
+        grep -qw pclmulqdq /proc/cpuinfo
+        grep -qw ssse3 /proc/cpuinfo
+    - name: The goat road's unit tests and laws
+      run: |
+        cargo test -p mediaencode-ffmpeg --features test-support --lib goat
+        cargo test -p mediaencode-ffmpeg --features test-support --test goat_ogg --test goat_mpeg
+
+  goat-exhaustive:
+    # The family writers' `#[non_exhaustive]` types, matched with an arm a
+    # variant (findit-studio/mediaio#97, #98): a nightly build denies an
+    # omitted one, and its control shows it caught.
+    name: goat exhaustive (nightly)
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: ./.github/actions/ffmpeg
+      with:
+        variant: lgpl
+    - name: Install Rust
+      run: rustup update nightly
+    - name: Every writer variant has its own arm, and the control
+      run: ci/goat_exhaustive.sh
+
   coverage:
     name: coverage
     runs-on: macos-latest
@@ -209,6 +269,10 @@ jobs:
         uses: taiki-e/install-action@v2.88.1
         with:
           tool: cargo-llvm-cov@0.9.1
+      # mpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs);
+      # flac: libFLAC, the FLAC laws' (tests/goat_ogg.rs).
+      - name: Install mpg123 and flac
+        run: brew install mpg123 flac
       - name: Run cargo-llvm-cov
         # Doctests are covered on nightly, the toolchain this job uses.
         run: cargo llvm-cov -p mediaio-ffmpeg -p mediadecode-ffmpeg -p mediaencode-ffmpeg --all-features --doctests --lcov --output-path lcov.info

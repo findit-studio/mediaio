@@ -619,8 +619,8 @@ fn hdr10_plus_judged(bytes: &[u8], linked: usize) -> Result<(), HdrMetadataError
         return Err(HdrMetadataError::Count);
       }
       map.anchors = anchors as u8;
-      for i in 0..anchors {
-        map.anchor[i] = written(
+      for (i, anchor) in map.anchor[..anchors].iter_mut().enumerate() {
+        *anchor = written(
           fields.rational(window!(w, bezier_curve_anchors) + i * size_of::<Rational>()),
           Unit::Int(1023),
           10,

@@ -148,7 +148,8 @@
 //!
 //! | site | what is read or written | the contract |
 //! |---|---|---|
-//! | `open` | `av_guess_format`; the static muxer's `flags`; `avformat_alloc_output_context2`; `ctx.pb` and `ctx.flags` written | a NUL-terminated name live for the call; a non-null static muxer; a valid out-pointer, null on failure; the I/O context outlives the context, and is the caller's (`AVFMT_FLAG_CUSTOM_IO`) |
+//! | `open` | `guess` (below); `avformat_alloc_output_context2`; `ctx.pb` and `ctx.flags` written | a valid out-pointer, null on failure; the I/O context outlives the context, and is the caller's (`AVFMT_FLAG_CUSTOM_IO`) |
+//! | `guess`, of `open` and `resolve` | `av_guess_format`; the static muxer's `flags`, and of `resolve` its `name` (bounded, `table_text`) | a NUL-terminated name live for the call; a non-null static muxer, whose name is a literal in libavformat's static tables |
 //! | `container`, `container_mime_type`, `strict_decode_times`, `shifts_early_times` | the static muxer's `name` and `mime_type` (each bounded, `table_text`, the MIME type null where unstated) and `flags` | `oformat` is never null on a context `open` returned |
 //! | `sink_fault` | the I/O context's `error` (`pb`, kept from `open`) | the I/O context the `Output` owns, live as long as it is; a plain `int` libavformat writes only inside the `&mut self` calls, read after they return |
 //! | `position` | `avio_seek` of 0 from the current position (`pb`) | as `sink_fault`'s; `SEEK_CUR` of 0 answers the position from the context's own fields and calls no callback (`aviobuf.c` 258–261 in FFmpeg 9.0.1) |
@@ -199,7 +200,7 @@
 //!
 //! | call | reached from | its failures | named as |
 //! |---|---|---|---|
-//! | `av_guess_format` | `open` | null | `UnknownContainer` |
+//! | `av_guess_format` | `open`, `resolve` | null | `UnknownContainer` |
 //! | `StreamIo::from_write_seek`: `av_mallocz`, `avio_alloc_context` | `open` | `ENOMEM` | `Ffmpeg` |
 //! | `avformat_alloc_output_context2` | `open` | a negative code, or a null context | `Ffmpeg` (`AVERROR_UNKNOWN` were it to answer success with no context, which `mux.c` 95–159 never does) |
 //! | `avformat_query_codec` | `query_codec` | a negative code: libavformat cannot tell | `CodecQuery::Unknown` |
@@ -244,11 +245,12 @@ use ffmpeg_next::{
   ffi::{
     AV_DISPOSITION_ATTACHED_PIC, AV_INPUT_BUFFER_PADDING_SIZE, AVChapter, AVCodecParameters,
     AVFMT_FLAG_AUTO_BSF, AVFMT_FLAG_CUSTOM_IO, AVFMT_NOFILE, AVFMT_NOTIMESTAMPS, AVFMT_TS_NEGATIVE,
-    AVFMT_TS_NONSTRICT, AVFormatContext, AVIOContext, AVRational, AVStream, av_dict_free,
-    av_dict_set, av_dynarray_add_nofree, av_free, av_freep, av_get_audio_frame_duration2,
-    av_guess_format, av_interleaved_write_frame, av_mallocz, av_opt_set_int, av_rescale_q,
-    av_write_trailer, avcodec_parameters_copy, avformat_alloc_output_context2,
-    avformat_free_context, avformat_new_stream, avformat_write_header, avio_flush, avio_seek,
+    AVFMT_TS_NONSTRICT, AVFormatContext, AVIOContext, AVOutputFormat, AVRational, AVStream,
+    av_dict_free, av_dict_set, av_dynarray_add_nofree, av_free, av_freep,
+    av_get_audio_frame_duration2, av_guess_format, av_interleaved_write_frame, av_mallocz,
+    av_opt_set_int, av_rescale_q, av_write_trailer, avcodec_parameters_copy,
+    avformat_alloc_output_context2, avformat_free_context, avformat_new_stream,
+    avformat_write_header, avio_flush, avio_seek,
   },
   format::context::StreamIo,
   packet::Mut,
@@ -1150,6 +1152,73 @@ impl<W> Output<W> {
   }
 }
 
+/// The muxer libavformat names `container`, by its own short name — the
+/// name [`Output::container`] answers of a context opened for it — with
+/// no context made and no sink: what a writer that is not libavformat's
+/// is routed by. libavformat matches a short name case-insensitively, so
+/// `"OGG"` resolves to `"ogg"`.
+///
+/// Refused by name as [`Output::open`] refuses it: a name libavformat does
+/// not know, a name holding a NUL, and a muxer that writes no byte stream
+/// of its own. The name is looked up from a copy on the stack, not
+/// allocated; a refusal holds the name it refuses, which is copied
+/// (`Utf8Bytes`, inline where it is short).
+pub fn resolve(container: &str) -> Result<&'static str, OutputError> {
+  let oformat = guess(container)?;
+  // SAFETY: `oformat` is the non-null static muxer `guess` found; its
+  // `name` is a NUL-terminated literal in libavformat's static tables,
+  // read within a bound.
+  Ok(unsafe { crate::ffi::table_text((*oformat.as_ptr()).name, 256) }.unwrap_or(""))
+}
+
+/// The longest container name looked up. `av_guess_format` matches a
+/// short name whole against each muxer's (`av_match_name`), and no
+/// muxer's is near it — `webm_dash_manifest`'s 18 bytes the longest of
+/// FFmpeg 9.0.1 — so a longer one names none, and is refused as unknown.
+const CONTAINER_NAME_BYTES_MAX: usize = 63;
+
+/// The static muxer libavformat names `container`, of a byte stream:
+/// `av_guess_format` by the short name alone, the name copied onto the
+/// stack, NUL-terminated — the lookup allocating nothing.
+fn guess(container: &str) -> Result<NonNull<AVOutputFormat>, OutputError> {
+  if container.as_bytes().contains(&0) {
+    return Err(OutputError::Nul {
+      text: OutputText::ContainerName,
+    });
+  }
+  let unknown = || OutputError::UnknownContainer {
+    name: Utf8Bytes::from(container),
+  };
+  let mut buffer = [0u8; CONTAINER_NAME_BYTES_MAX + 1];
+  buffer
+    .get_mut(..container.len())
+    .filter(|_| container.len() <= CONTAINER_NAME_BYTES_MAX)
+    .ok_or_else(unknown)?
+    .copy_from_slice(container.as_bytes());
+  // The terminator, held by the type the call takes: the buffer's first
+  // NUL ends the name it was copied, or the name is refused — never a
+  // read past the buffer, whatever the bound above.
+  let name = core::ffi::CStr::from_bytes_until_nul(&buffer)
+    .ok()
+    .filter(|name| name.to_bytes().len() == container.len())
+    .ok_or_else(unknown)?;
+  // SAFETY: `name` is a NUL-terminated string within `buffer`, live for
+  // the call; the other two arguments may be null. libavformat answers a
+  // static muxer or null.
+  let oformat = unsafe { av_guess_format(name.as_ptr(), ptr::null(), ptr::null()) };
+  let Some(oformat) = NonNull::new(oformat.cast_mut()) else {
+    return Err(unknown());
+  };
+  // SAFETY: `oformat` is a non-null static muxer; `flags` is a plain
+  // integer field of it.
+  if unsafe { (*oformat.as_ptr()).flags } & AVFMT_NOFILE != 0 {
+    return Err(OutputError::NoByteStream {
+      name: Utf8Bytes::from(container),
+    });
+  }
+  Ok(oformat)
+}
+
 impl<W: Write + Seek + Send + 'static> Output<W> {
   /// Opens a context for the muxer libavformat names `container` — its
   /// short name, `"matroska"` or `"mp4"` — writing into `sink`.
@@ -1158,26 +1227,7 @@ impl<W: Write + Seek + Send + 'static> Output<W> {
   /// NUL, and a muxer that writes no byte stream of its own. `sink` is
   /// dropped with a refusal: nothing was written into it.
   pub fn open(sink: W, container: &str) -> Result<Self, OutputError> {
-    let name = CString::new(container).map_err(|_| OutputError::Nul {
-      text: OutputText::ContainerName,
-    })?;
-    // SAFETY: `name` is a NUL-terminated string live for the call; the
-    // other two arguments may be null. libavformat answers a static
-    // muxer or null.
-    let oformat = unsafe { av_guess_format(name.as_ptr(), ptr::null(), ptr::null()) };
-    if oformat.is_null() {
-      return Err(OutputError::UnknownContainer {
-        name: Utf8Bytes::from(container),
-      });
-    }
-    // SAFETY: `oformat` is a non-null static muxer; `flags` is a plain
-    // integer field of it.
-    if unsafe { (*oformat).flags } & AVFMT_NOFILE != 0 {
-      return Err(OutputError::NoByteStream {
-        name: Utf8Bytes::from(container),
-      });
-    }
-
+    let oformat = guess(container)?.as_ptr();
     let (guarded, latch, seeks) = GuardedWriter::new(sink);
     let closed = guarded.closer();
     let tap = guarded.tap_slot();

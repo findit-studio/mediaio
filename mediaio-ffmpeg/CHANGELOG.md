@@ -13,6 +13,17 @@ crate moves only when it changes.
 
 ### Added
 
+- **`output::resolve`**: the muxer libavformat names a container, by its
+  own short name, with no context made and no sink — what a writer that
+  is not libavformat's is routed by (findit-studio/mediaio#97). Refused as
+  `Output::open` refuses the name. Neither allocates to look the name
+  up any more: it is copied onto the stack, NUL-terminated — the
+  terminator checked by the `CStr` the call takes — where a `CString`
+  was allocated infallibly, and an allocation failure there ended the
+  process; a name past 63 bytes, which names no muxer, is refused
+  unknown. A refusal still holds a copy of the name it refuses
+  (`Utf8Bytes`).
+
 - **The tap on the write crossing** (hidden, for the muxer's write audit,
   findit-studio/mediaio#95): `writer_guard::SinkTap`, handed every run of
   bytes the caller's sink takes, at libavformat's offset, in the order the

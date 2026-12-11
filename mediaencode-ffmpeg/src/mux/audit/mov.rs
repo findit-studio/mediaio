@@ -1212,7 +1212,8 @@ impl MovWalk {
       // The `udta` of the `moov` and of a `trak`, one each at most, and the
       // `moov`'s `pssh` boxes: their payloads' bytes.
       Role::Opaque if &frame.fourcc == b"udta" && self.parent_of(index, b"moov") => {
-        if self.user_data.replace(frame.read).is_some() {
+        let earlier = self.user_data.replace(frame.read);
+        if earlier.is_some() {
           return Err(structure);
         }
       }

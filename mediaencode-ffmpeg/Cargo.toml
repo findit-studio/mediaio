@@ -13,7 +13,10 @@ categories = ["multimedia", "multimedia::video", "multimedia::audio"]
 
 [features]
 default = ["std"]
-std     = ["mediaencode/std", "mediaio-ffmpeg/std"]
+# The writers' `std`: oggoat asks the processor at run time for the
+# carry-less multiply its page checksum folds with, and both name their
+# errors as `std::error::Error`.
+std     = ["mediaencode/std", "mediaio-ffmpeg/std", "oggoat/std", "mpegoat/std"]
 
 # Lets this crate open GPL encoders (`libx264`, `libx265`, ...) by name.
 # Without it they are refused by name before libavcodec is asked for
@@ -32,6 +35,8 @@ mediaencode    = { workspace = true }
 mediaio-ffmpeg = { workspace = true }
 ffmpeg-next    = { workspace = true }
 smol-bytes     = { workspace = true }
+oggoat         = { workspace = true }
+mpegoat        = { workspace = true }
 thiserror      = { workspace = true }
 
 [dev-dependencies]
@@ -41,6 +46,17 @@ thiserror      = { workspace = true }
 mediadecode        = { workspace = true, features = ["std"] }
 mediadecode-ffmpeg = { workspace = true, features = ["std"] }
 tempfile           = { workspace = true }
+# The readers the Ogg road's laws hold its files to, beside FFmpeg's
+# demuxer (findit-studio/mediaio#97): none of them is a dependency of the
+# library.
+ogg                = "0.9"
+symphonia          = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "flac"] }
+# libmpg123, loaded at run time, for the MPEG audio road's laws to read
+# each file through its API (findit-studio/mediaio#98): what it decodes,
+# the length it counts, the ID3v2 frames and pictures it hands over; and
+# libFLAC, likewise, for the FLAC laws: the total its STREAMINFO states,
+# what it decodes, and the MD5 it checks.
+libloading         = "0.8"
 
 [package.metadata.docs.rs]
 all-features = true

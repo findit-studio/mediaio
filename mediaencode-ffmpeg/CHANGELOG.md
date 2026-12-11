@@ -13,6 +13,142 @@ crate moves only when it changes.
 
 ### Added
 
+- **Ogg, through the family's own writer** (findit-studio/mediaio#97).
+  `ogg`, `oga`, `ogv` and `opus` are no longer withheld: `CarrierMuxer`
+  routes them, by the muxer libavformat resolves the name to, to oggoat,
+  a sans-I/O Ogg writer — FFmpeg still encodes and demuxes the packets —
+  and writes the pages it answers into the caller's sink, under the
+  sink's guard, copying no packet's bytes. Opus, Vorbis, FLAC, Theora
+  and VP8 (`opus` takes Opus; `oga` audio), each track's language in its
+  comment, the chapters with their titles and ids, and a cover picture as
+  the first stream's `METADATA_BLOCK_PICTURE`; the writer's buffers and
+  the report's room are had at open, fallibly, and a packet allocates
+  nothing. Every refusal and loss oggoat names reaches this crate's by
+  name, one variant for each of the writer's — `MuxOpenError::Ogg` and
+  `OggOpenRule`, `FfmpegMuxRefusal::Ogg` and `OggRule` (with
+  `OggPacketRule`, `OggPageRule`, `OggEndRule`, `OggHeaderRule`,
+  `OggCommentRule`), `Uncarried::Ogg` and `OggLoss` — and one a later
+  revision adds is kept whole as the writer said it (`Unnamed`,
+  `GoatWriter`); CI's nightly step denies a variant no arm names
+  (`ci/goat_exhaustive.sh`). A packet's place is the stream's running
+  count of samples, its time judged against that count at the precision
+  of the track's own clock, by one rule both roads share, and anchored at
+  the stream's origin — minus Opus's pre-skip (so FFmpeg's Matroska Opus
+  at -3 ms, and libopus's at -7 ms, are written whole), else the count
+  every time agrees with, a cut Vorbis's first millisecond held to it,
+  at most 64 packets a stream held, room had at open: a Matroska
+  millisecond over 44.1 kHz audio that agrees is written by the samples,
+  nothing reported, and read back in the same millisecond; a time or a
+  duration within one tick of the track's clock of the count — a
+  Matroska millisecond, or a tick of whatever clock the track counts —
+  as FFmpeg's `-c copy` rescales it, is written at the count, as its
+  samples, mid-stream or at the end, and reported once a track with the
+  largest move, in the stream's samples (`Uncarried::TimesMoved`, new;
+  MPEG audio's times and durations alike, kept apart from
+  `Rewrite::Timeline` and `Rewrite::Durations`) — one that lands on the
+  count's own sample, of a clock finer than the samples, agrees and
+  moves nothing, a stream's first packet's as a later one's — its anchors
+  the samples it lies within a tick of, so MPEG-TS's Opus, whose 90 kHz
+  times land on no sample's tick in seven of fifteen, is written from the
+  first packet's nearest sample, and a time within a tick of no sample is
+  refused; a time
+  further off is refused by name
+  (oggoat's `Gap` or `Overlap`, or `FfmpegMuxRefusal::ClockInexact`, new,
+  of a time on no tick of the stream's clock), a video frame's off its
+  frame rate's ticks among them, never rounded; a duration more than a
+  tick short of its samples, no skip side data stating it as a trim, is
+  refused at its packet (`OggPacketRule::DurationDisagrees`), but a
+  stream's first's, which the writer judges by its place, whatever the
+  clock; side data that discards all of a packet's samples discards
+  them, as FFmpeg's decoders take it, and one past them none; a packet
+  cut short ends its stream, as Ogg states a cut only at a stream's end,
+  and a packet after it is refused naming the packet that ended it and
+  the samples its discard cut (`OggRule::EndedByCut`, new); a packet the stream cannot place is refused by the rule its
+  place breaks before its duration is judged (a cut FLAC stream,
+  `FlacStartsElsewhere`), a stream's first packet that no anchor places
+  counted from its nearest sample, so that one on no sample's own tick
+  is refused by that rule too (an Opus cut, `OpusLateCut`), not as
+  `ClockInexact`; a FLAC stream is held to the samples its
+  STREAMINFO states, the block written as handed over on any sink — a
+  frame past them refused at that frame (`OggPacketRule::FlacPastTotal`),
+  a stream short of them at `finish` (`OggEndRule::FlacShortOfTotal`), as
+  FFmpeg's own `-ss` copy of a Matroska FLAC stream is, its block the
+  whole stream's — a refusal at `finish` that consumes the muxer, hands
+  no sink back, and leaves in it a stream cut short, with no page ending
+  it, which readers take for a whole one and the caller discards; a
+  caller hands exactly the frames the block states, or the block
+  restated; a Theora frame rate past 31 bits that reduces
+  within them is counted reduced, as oggoat writes it; chapters defined
+  otherwise by two tracks' comments are refused at open
+  (`OggOpenRule::ChapterConflict`), and each comment field FFmpeg's
+  reader does not keep as written is reported (`OggLoss::CommentField`,
+  with `OggCommentAt`, `OggCommentLoss`), as are a later Opus or Vorbis
+  track no single-stream reader opens (`OggLoss::NotFirstOfCodec`,
+  `OggReader`), an Opus family opusfile refuses, a Vorbis first packet
+  FFmpeg reads as lasting otherwise, and a last packet cut to no sample
+  (`OggLoss::CutToNoSample`), with every other line and refusal oggoat
+  names — the gap refusals now naming the tick a frame bridges them at;
+  a stream a reader numbers otherwise
+  than the table is reported (`Uncarried::StreamOrder`, new); each
+  chapter's end is read back as FFmpeg's `compute_chapters_end` reads it
+  — the next start by start, the last the file's end as FFmpeg sums it,
+  each stream's start and its duration — its last position's time, less
+  that start where the mapping's reader takes it off, Opus's not —
+  rounded to the microsecond apart — and every chapter whose span so differs
+  from the table's is reported at `finish` (`Uncarried::ChapterSpan`),
+  the libopus fixture committed with how it was made; a track's coded side data —
+  replay gain among it — is reported by kind, not written
+  (`Uncarried::CodedSideData`). The laws read every file back with
+  FFmpeg's demuxer and decoder, symphonia and the `ogg` crate
+  (`tests/goat_ogg.rs`) — Theora over a fixture libtheora 1.2.0 wrote,
+  committed with the program that made it — and fail each allocation an
+  open, a write and a finish ask for in turn, each answered by name,
+  none an abort. File-level tags have no channel in the muxer yet, for
+  any container (the census's A15).
+
+- **MPEG audio, through the family's own writer** (findit-studio/mediaio#98).
+  `mp3` and `mp2` are no longer withheld: `CarrierMuxer` routes them to
+  mpegoat, a sans-I/O MPEG audio writer that allocates nothing, and
+  writes what it answers into the caller's sink, one frame a packet. MP3
+  carries the ID3v2 tag — the track's language as `TLAN`, the first
+  still-image attachment as a front-cover `APIC`, each chapter as a
+  `CHAP` with its title under a `CTOC` — and the Xing frame with its LAME
+  tag, reserved before the first frame and written back at its place at
+  `finish`: its encoder delay and padding made of the packets' trims as
+  FFmpeg's writer makes them. A sink that answers it cannot seek gets no
+  Xing frame, and what it would hold is reported by name; a sink that
+  does not stand where the stream left it at `finish` — moved by another
+  hand, or a file opened to append — is refused
+  (`FfmpegMuxRefusal::SinkMoved`, new). `mp2` is its frames alone, its
+  chapters, language and attachments reported. Every refusal and loss
+  mpegoat names reaches this crate's by name — `MuxOpenError::Mpeg` and
+  `MpegOpenRule` (with `Id3v2Rule` and `Id3v2Place`, the tag's places
+  named by the table's tracks and chapters), `FfmpegMuxRefusal::Mpeg`
+  and `MpegRule` (with `MpegFrameRule`, `MpegHeaderRule`, `LameRule`),
+  `Uncarried::Mpeg` and `MpegLoss` — with the same nightly guard; a
+  file of chapters reports that libmpg123's API hands none of them over
+  (`MpegLoss::Id3v2ChaptersUnread`), a still image of no byte is not made
+  the cover and is reported as an attachment, and `Id3v2GenreRenamed`
+  and `Id3v1Misread` name FFmpeg's reading alone, with no reader. A
+  packet whose time disagrees with the samples before it, by the same
+  rule as Ogg's, is written and reported (`Rewrite::Timeline`), as MPEG
+  audio states no time to refuse it by; a stream whose first packet skips nothing,
+  which FFmpeg's readers then trim by the decoder's delay, is reported
+  (`Rewrite::DecoderDelayTrimmed`, new); the count runs from zero, where
+  FFmpeg's reader puts the first frame, so a first packet the source
+  presents elsewhere — libmp3lame's at -1105 samples, MP2's at -481, a
+  Matroska copy's at -25 ms — is reported too, its delay, anchored at the
+  sample, written in the LAME tag (1105, not 1103). A stream of no frame is
+  refused at `finish` (`MpegRule::NothingWritten`), as Ogg's is; the
+  cover FFmpeg's reader numbers after the audio, a table that numbers it
+  first is reported (`Uncarried::StreamOrder`); a track's coded side
+  data is reported by kind, not written. The laws read every file back
+  through libavformat's API and libmpg123's, loaded at run time — the
+  samples, the length, the ID3v2 frames and pictures — and fail each
+  allocation in turn as Ogg's do (`tests/goat_mpeg.rs`).
+  `MuxOpenError::ContainerWithheld` and `Withheld`, added in this release
+  for Ogg, MP3 and MP2, are gone with the last of them.
+
 - **The write audit** (findit-studio/mediaio#95): what FFmpeg wrote, read
   as the caller's sink takes it — the base's tap on the writer guard,
   walking the file in constant memory, keeping no byte and allocating
@@ -88,10 +224,9 @@ crate moves only when it changes.
   release audited and keeps (`ContainerName`): the MOV family's MP4, MOV,
   iPod and AVIF, Matroska and WebM, MPEG-TS, FLV, IVF, WAV and Wave64,
   and the raw streams of ADTS AAC, AC-3, E-AC-3, DTS, FLAC, H.264, HEVC
-  and AV1 — Ogg, MP3 and raw MP2, audited, withheld by name and the
-  reason until the project's own Ogg and MPEG audio writers land
-  (`MuxOpenError::ContainerWithheld`, `Withheld`), and any other
-  libavformat names refused at open by the muxer's name
+  and AV1 — Ogg, MP3 and raw MP2 through the family's own writers
+  (above) — and any other libavformat names refused at open by the
+  muxer's name
   (`MuxOpenError::ContainerNotSupported`). `open` takes the sink, the container, the track
   table with each track's `CodecTicket`, the chapters and the packet
   limits, refuses by name what the container cannot take
@@ -502,10 +637,9 @@ crate moves only when it changes.
   formats no longer in use are refused at open by the muxer's name
   (`MuxOpenError::ContainerNotSupported`, renamed from
   `ContainerNotAudited`), their rules, refusals and seams gone with them;
-  Ogg, MP3 and raw MP2, audited, are withheld by name and the reason
-  (`MuxOpenError::ContainerWithheld`; `Withheld`, new —
-  `OggPageBuffering` until findit-studio/oggoat, `Mp3XingFrame` and
-  `Mp2AwaitsMpegoat` until findit-studio/mpegoat, mediaio#98). The MOV
+  MP3 and raw MP2, and Ogg, withheld so until the family's own writers,
+  findit-studio/mpegoat and findit-studio/oggoat, are written by them
+  (above). The MOV
   family writes a stream's encryption initialization as its `pssh` boxes
   again, a key id of no bytes refused at open, before libavutil parses
   it (`MuxOpenError::KeyIdWithoutBytes`, new).
