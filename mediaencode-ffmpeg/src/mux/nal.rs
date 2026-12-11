@@ -19,7 +19,7 @@
 //!   ([`Form::record`]), its size counted first, written once into the
 //!   stream's extradata in place (`Output::write_stream_extradata`);
 //! - **at each packet**, its units behind their lengths ([`rewritten_len`],
-//!   [`write_rewritten`]): the size counted while the packet is judged,
+//!   [`write_prefixed`]): the size counted while the packet is judged,
 //!   with nothing allocated, then the one packet libavformat is handed
 //!   allocated at that size and written in place;
 //! - **at a packet's new extradata**, its record in the entry's place, so
@@ -122,6 +122,23 @@ impl Sets {
       Self::Vvc => "vvi1",
     }
   }
+
+  /// Whether the Annex B packet `bytes` opens a coded video sequence a
+  /// reader can start decoding at — holds a picture of an intra random
+  /// access point: H.264's IDR (type 5, 7.4.1.2.4); HEVC's BLA, IDR or CRA
+  /// (16 to 21, 7.4.2.2); VVC's IDR or CRA (7 to 9), or a GDR (10), which
+  /// opens a sequence too (H.266, 7.4.2.2, 3.62).
+  pub(super) fn irap(self, bytes: &[u8]) -> bool {
+    annexb::units(bytes).any(|unit| match self {
+      Self::Avc => unit.first().is_some_and(|&first| first & 0x1F == 5),
+      Self::Hevc => unit
+        .first()
+        .is_some_and(|&first| matches!((first >> 1) & 0x3F, 16..=21)),
+      Self::Vvc => unit
+        .get(1)
+        .is_some_and(|&second| matches!(second >> 3, 7..=10)),
+    })
+  }
 }
 
 /// What a record leaves out of its configuration, or puts beside it, for
@@ -223,6 +240,11 @@ impl Record<'_> {
       Self::Avcc(_) | Self::Hvcc(_) => None,
     };
     aps.into_iter().flatten()
+  }
+
+  /// [`aps_replaced`] of [`Self::in_band`]'s units.
+  pub(super) fn aps_replaced(&self, bytes: &[u8]) -> u128 {
+    aps_replaced(bytes, || self.in_band())
   }
 
   /// The bytes [`Self::in_band`]'s units take in a sample, each behind its
@@ -330,6 +352,94 @@ pub(super) fn holds_aps(bytes: &[u8]) -> bool {
   annexb::units(bytes).any(|unit| unit.get(1).is_some_and(|&second| second >> 3 == 17))
 }
 
+/// The record's APSs `held` that the Annex B packet `bytes` replaces in
+/// band: an APS, prefix or suffix, of one's type and identifier — its
+/// `aps_params_type` and `aps_adaptation_parameter_set_id`, the byte after
+/// its header (H.266, 7.3.2.6) — whose bytes differ. A bit each, of type
+/// `t` and identifier `i` at `t * 32 + i`; none of a reserved type, which
+/// decoders ignore (7.4.3.5). A copy of the record's put before a later
+/// IRAP picture would undo such a replacement for the pictures after it,
+/// which a decoder that reads on from before holds otherwise
+/// ([`write_prefixed`]). Nothing is allocated.
+fn aps_replaced<'a, I>(bytes: &[u8], held: impl Fn() -> I) -> u128
+where
+  I: Iterator<Item = &'a [u8]>,
+{
+  let key = |unit: &[u8]| {
+    let kind = unit.get(1)? >> 3;
+    let first = *unit.get(2)?;
+    let (params, id) = (first >> 5, first & 0x1F);
+    (matches!(kind, 17 | 18) && params <= 2).then_some(u32::from(params) * 32 + u32::from(id))
+  };
+  annexb::units(bytes)
+    .filter_map(|unit| Some((key(unit)?, unit)))
+    .filter(|&(at, unit)| held().any(|held| key(held) == Some(at) && held != unit))
+    .fold(0, |replaced, (at, _)| replaced | 1 << at)
+}
+
+/// [`aps_replaced`] of the in-band units `stated`, each behind its 4-byte
+/// length ([`Record::write_in_band`]).
+pub(super) fn stated_aps_replaced(stated: &[u8], bytes: &[u8]) -> u128 {
+  aps_replaced(bytes, || {
+    let mut rest = stated;
+    core::iter::from_fn(move || {
+      let (len, tail) = rest.split_first_chunk::<{ annexb::LENGTH_BYTES }>()?;
+      let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+      let unit = tail.get(..len)?;
+      rest = &tail[len..];
+      Some(unit)
+    })
+  })
+}
+
+/// The units the Annex B packet `bytes` opens on that stay first in its
+/// access unit, before any unit put ahead of its own ([`write_prefixed`]):
+/// VVC's access unit delimiter (type 20), then its operating point
+/// information (type 12) — "When an AUD NAL unit is present in an AU, it
+/// shall be the first NAL unit of the AU", and "When an OPI NAL unit is
+/// present in an AU, it shall be the first NAL unit following the AUD NAL
+/// unit, if any, and otherwise shall be the first NAL unit of the AU"
+/// (H.266, 7.4.2.4.3; Claude's review of 66572c8, 19). Neither is a
+/// parameter set a sample entry holds ([`Sets`]), so that each is kept
+/// wherever the packet is rewritten, its first units kept.
+pub(super) fn leading(bytes: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
+  let vvc = |kind| move |unit: &&[u8]| unit.get(1).is_some_and(|&second| second >> 3 == kind);
+  let mut units = annexb::units(bytes).peekable();
+  let aud = units.next_if(vvc(20));
+  let opi = units.next_if(vvc(12));
+  aud.into_iter().chain(opi)
+}
+
+/// Writes the rewrite of the Annex B packet `bytes` into `room` — its
+/// units [`Kept`] behind their lengths, of [`rewritten_len`]'s bytes and
+/// `head` more — with `head` bytes of units put before its own by
+/// `prefix`, where any, after the units its access unit opens on
+/// ([`leading`]), and answers whether it filled it: the room is the one
+/// packet allocated once at that count. Nothing is allocated here.
+pub(super) fn write_prefixed(
+  bytes: &[u8],
+  kept: Kept,
+  head: usize,
+  prefix: impl FnOnce(&mut [u8]) -> bool,
+  room: &mut [u8],
+) -> bool {
+  let (count, lead) = if head == 0 {
+    (0, 0)
+  } else {
+    leading(bytes).fold((0, 0), |(count, len), unit| {
+      (count + 1, len + annexb::LENGTH_BYTES + unit.len())
+    })
+  };
+  if lead + head > room.len() {
+    return false;
+  }
+  let (first, room) = room.split_at_mut(lead);
+  let (put, rest) = room.split_at_mut(head);
+  annexb::write_length_prefixed(leading(bytes).take(count), first) == Ok(lead)
+    && (head == 0 || prefix(put))
+    && write_rewritten_past(bytes, kept, count, rest)
+}
+
 /// The bytes the rewrite of the Annex B packet `bytes` takes under a
 /// sample entry of out-of-band parameter sets ([`Kept::OutOfBand`]) whose
 /// configuration is `config`, of the form `form` — or `None` where the
@@ -356,16 +466,20 @@ pub(super) fn out_of_band_len(bytes: &[u8], sets: Sets, form: Form, config: &[u8
   Some(len)
 }
 
-/// Writes the rewrite of the Annex B packet `bytes` into `room`, and
-/// answers whether it filled it: the room is [`rewritten_len`]'s bytes,
-/// allocated once. Nothing is allocated here.
-pub(super) fn write_rewritten(bytes: &[u8], kept: Kept, room: &mut [u8]) -> bool {
+/// Writes the rewrite of the Annex B packet `bytes` into `room`, past the
+/// first `skip` units it keeps — those its access unit opens on, written
+/// before ([`write_prefixed`]) — and answers whether it filled it.
+/// Nothing is allocated here.
+fn write_rewritten_past(bytes: &[u8], kept: Kept, skip: usize, room: &mut [u8]) -> bool {
   let written = match kept {
-    Kept::All => annexb::write_length_prefixed(annexb::units(bytes), room),
-    Kept::HevcSample => annexb::write_length_prefixed(hevc_sample_units(bytes), room),
-    Kept::OutOfBand(sets) => {
-      annexb::write_length_prefixed(annexb::units(bytes).filter(|unit| !sets.holds(unit)), room)
-    }
+    Kept::All => annexb::write_length_prefixed(annexb::units(bytes).skip(skip), room),
+    Kept::HevcSample => annexb::write_length_prefixed(hevc_sample_units(bytes).skip(skip), room),
+    Kept::OutOfBand(sets) => annexb::write_length_prefixed(
+      annexb::units(bytes)
+        .filter(|unit| !sets.holds(unit))
+        .skip(skip),
+      room,
+    ),
   };
   written == Ok(room.len())
 }

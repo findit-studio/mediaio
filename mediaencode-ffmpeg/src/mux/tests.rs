@@ -1177,6 +1177,8 @@ fn eac3_track(frame_size: i32) -> TrackState {
     },
     written: false,
     in_band: Vec::new(),
+    changed: None,
+    aps_replaced: 0,
     cues: Cues::default(),
     ac3: Ac3State::default(),
     remainder: 0,
@@ -5554,10 +5556,15 @@ fn the_split_written_by_is_the_split_the_mirror_read() {
   assert!(units > 5_000, "the streams hold units: {units}");
 }
 
+/// A packet's rewrite with nothing put before it ([`nal::write_prefixed`]).
+fn write_rewritten(bytes: &[u8], kept: nal::Kept, room: &mut [u8]) -> bool {
+  nal::write_prefixed(bytes, kept, 0, |_| false, room)
+}
+
 /// **A rewrite fills the room counted of it, and no other** (#94). The
 /// decision counts a packet's rewrite ([`nal::rewritten_len`]) and the
 /// write fills the one packet allocated at that count
-/// ([`nal::write_rewritten`]): what is written is FFmpeg's rewrite
+/// ([`nal::write_prefixed`]): what is written is FFmpeg's rewrite
 /// (`ff_nal_parse_units`), byte for byte, and a room a byte longer or
 /// shorter is answered, not written past nor left short.
 #[test]
@@ -5568,13 +5575,13 @@ fn a_rewrite_fills_the_room_counted_of_it_and_no_other() {
     assert_eq!(len, expected.len() as u64, "{stream:?}");
     assert_eq!(len, nal_rewritten_bytes(&stream), "{stream:?}");
     let mut room = vec![0xA5_u8; expected.len()];
-    assert!(nal::write_rewritten(&stream, nal::Kept::All, &mut room));
+    assert!(write_rewritten(&stream, nal::Kept::All, &mut room));
     assert_eq!(room, expected, "{stream:?}");
     let mut long = vec![0xA5_u8; expected.len() + 1];
-    assert!(!nal::write_rewritten(&stream, nal::Kept::All, &mut long));
+    assert!(!write_rewritten(&stream, nal::Kept::All, &mut long));
     assert_eq!(long[expected.len()], 0xA5, "nothing past the rewrite");
     if let Some(short) = expected.len().checked_sub(1) {
-      assert!(!nal::write_rewritten(
+      assert!(!write_rewritten(
         &stream,
         nal::Kept::All,
         &mut vec![0; short]
@@ -5595,7 +5602,7 @@ fn mp4s_hvc1_sample_holds_the_units_ffmpegs_walk_keeps() {
   let kept = nal::Kept::HevcSample;
   let written = |stream: &[u8]| {
     let mut room = vec![0xA5_u8; nal::rewritten_len(stream, kept) as usize];
-    assert!(nal::write_rewritten(stream, kept, &mut room), "{stream:?}");
+    assert!(write_rewritten(stream, kept, &mut room), "{stream:?}");
     room
   };
   let (mut dropped, mut empty) = (0, 0);
@@ -5701,4 +5708,152 @@ fn a_configuration_is_identified_by_the_record_libavformat_holds() {
   assert_eq!(identity(&record), as_it_is(&record));
   assert_eq!(identity(&bare), as_it_is(&bare));
   assert_eq!(record_identity(None, CodecId::H264, &four), as_it_is(&four));
+}
+
+/// `units`, each behind its 4-byte length.
+fn length_prefixed(units: &[&[u8]]) -> Vec<u8> {
+  units
+    .iter()
+    .flat_map(|unit| [&(unit.len() as u32).to_be_bytes()[..], unit].concat())
+    .collect()
+}
+
+/// **The units an access unit opens on stay first** (Claude's review of
+/// 66572c8, 19; H.266, 7.4.2.4.3: an AUD "shall be the first NAL unit of
+/// the AU", an OPI "the first NAL unit following the AUD NAL unit, if any,
+/// and otherwise ... the first NAL unit of the AU"): the units put before a
+/// packet's own are written after its leading AUD and the OPI after it,
+/// each kept, and before every other — an OPI that follows another unit,
+/// an AUD that is not the first, a parameter set — the room filled
+/// exactly, a byte short or long answered. With nothing put before them,
+/// the packet's units are written in their order.
+#[test]
+fn the_units_an_access_unit_opens_on_stay_first() {
+  let header = |kind: u8| [0, kind << 3 | 1];
+  let (aud, opi) = (
+    [&header(20)[..], &[0x28]].concat(),
+    [&header(12)[..], &[0x80]].concat(),
+  );
+  let (sps, picture) = (
+    [&header(15)[..], &[0x00, 0x80]].concat(),
+    [&header(7)[..], &[0x5A, 0x80]].concat(),
+  );
+  let aps = [&header(17)[..], &[0x02, 0x80]].concat();
+  let put = length_prefixed(&[&aps]);
+  for (units, leading) in [
+    (vec![&aud, &opi, &sps, &picture], 2),
+    (vec![&aud, &sps, &picture], 1),
+    (vec![&opi, &picture], 1),
+    (vec![&sps, &picture], 0),
+    (vec![&sps, &aud, &picture], 0),
+    (vec![&aud, &sps, &opi, &picture], 1),
+    (vec![&picture], 0),
+  ] {
+    let units: Vec<&[u8]> = units.into_iter().map(Vec::as_slice).collect();
+    let bytes = start_coded(&units);
+    assert_eq!(nal::leading(&bytes).count(), leading, "{units:?}");
+    let expected = [
+      length_prefixed(&units[..leading]),
+      put.clone(),
+      length_prefixed(&units[leading..]),
+    ]
+    .concat();
+    let len = nal::rewritten_len(&bytes, nal::Kept::All) as usize + put.len();
+    assert_eq!(len, expected.len(), "{units:?}");
+    let prefix = |room: &mut [u8]| {
+      room.copy_from_slice(&put);
+      true
+    };
+    let mut room = vec![0xA5_u8; len];
+    assert!(nal::write_prefixed(
+      &bytes,
+      nal::Kept::All,
+      put.len(),
+      prefix,
+      &mut room
+    ));
+    assert_eq!(room, expected, "{units:?}");
+    for wrong in [len - 1, len + 1] {
+      let mut room = vec![0xA5_u8; wrong];
+      assert!(
+        !nal::write_prefixed(&bytes, nal::Kept::All, put.len(), prefix, &mut room),
+        "{units:?}: a room of {wrong}"
+      );
+    }
+    let mut room = vec![0xA5_u8; len - put.len()];
+    assert!(nal::write_prefixed(
+      &bytes,
+      nal::Kept::All,
+      0,
+      |_| false,
+      &mut room
+    ));
+    assert_eq!(room, length_prefixed(&units), "{units:?}: nothing put");
+  }
+  // Under an entry whose samples hold no set, the sets are dropped after
+  // the leading units are written.
+  let units: Vec<&[u8]> = vec![&aud, &sps, &picture];
+  let bytes = start_coded(&units);
+  let kept = nal::Kept::OutOfBand(nal::Sets::Vvc);
+  let mut room = vec![0_u8; nal::rewritten_len(&bytes, kept) as usize + put.len()];
+  assert!(nal::write_prefixed(
+    &bytes,
+    kept,
+    put.len(),
+    |room| {
+      room.copy_from_slice(&put);
+      true
+    },
+    &mut room
+  ));
+  assert_eq!(
+    room,
+    [
+      length_prefixed(&[&aud]),
+      put.clone(),
+      length_prefixed(&[&picture])
+    ]
+    .concat()
+  );
+}
+
+/// **A record's APS a packet replaces in band is named by its type and
+/// identifier** (Claude's review of 66572c8, 23; H.266, 7.3.2.6,
+/// 7.4.3.5): a prefix or suffix APS of a record APS's `aps_params_type`
+/// and `aps_adaptation_parameter_set_id` whose bytes differ replaces it —
+/// its bit, of type `t` and identifier `i`, at `t * 32 + i` — so that no
+/// later IRAP picture is written with the record's copy; one of the same
+/// bytes, of another identifier or type, or of a reserved type decoders
+/// ignore, replaces none.
+#[test]
+fn a_records_aps_a_packet_replaces_is_named_by_type_and_identifier() {
+  let aps =
+    |kind: u8, params: u8, id: u8, body: u8| vec![0, kind << 3 | 1, params << 5 | id, body, 0x80];
+  let stated = length_prefixed(&[&aps(17, 0, 3, 0x11), &aps(17, 1, 0, 0x22)]);
+  let replaced = |units: &[&[u8]]| nal::stated_aps_replaced(&stated, &start_coded(units));
+  let picture: &[u8] = &[0, 7 << 3 | 1, 0x5A, 0x80];
+  assert_eq!(replaced(&[picture]), 0);
+  assert_eq!(
+    replaced(&[&aps(17, 0, 3, 0x11), picture]),
+    0,
+    "the same bytes"
+  );
+  assert_eq!(replaced(&[&aps(17, 0, 3, 0x12), picture]), 1 << 3);
+  assert_eq!(
+    replaced(&[picture, &aps(18, 0, 3, 0x12)]),
+    1 << 3,
+    "a suffix APS"
+  );
+  assert_eq!(replaced(&[&aps(17, 1, 0, 0x23)]), 1 << 32, "LMCS's");
+  assert_eq!(
+    replaced(&[&aps(17, 0, 3, 0x12), &aps(17, 1, 0, 0x23)]),
+    1 << 3 | 1 << 32
+  );
+  assert_eq!(replaced(&[&aps(17, 0, 4, 0x12)]), 0, "another identifier");
+  assert_eq!(replaced(&[&aps(17, 2, 3, 0x12)]), 0, "another type");
+  assert_eq!(replaced(&[&aps(17, 7, 3, 0x12)]), 0, "a reserved type");
+  assert_eq!(
+    nal::stated_aps_replaced(&[], &start_coded(&[&aps(17, 0, 3, 0x12)])),
+    0
+  );
 }
