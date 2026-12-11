@@ -112,7 +112,16 @@ Its versions are its own: they do not move with the rest of the family's.
   `UnitKind::Dci` and `UnitKind::PrefixAps` name the new kinds.
   `Avcc::holds`, `Hvcc::holds` and `Vvcc::holds` say whether a record holds
   a unit byte for byte, and `Vvcc::adaptation_parameter_sets` yields the
-  APSs it holds; none of them allocates.
+  APSs it holds; none of them allocates. `Avcc::set_of`, `Hvcc::set_of`
+  and `Vvcc::set_of` say which parameter set a unit is — its kind and
+  identifier, a `SetRef` — and `Avcc::named_by`, `Hvcc::named_by` and
+  `Vvcc::named_by` which one it names: a slice's or a picture header's
+  PPS, a PPS's SPS, an SPS's VPS, each identifier read in place before any
+  field that depends on another parameter set, emulation prevention
+  dropped, nothing allocated; a unit that breaks before its name is
+  `Unreadable`. A muxer that holds a description's sets can so tell
+  whether a packet carries every set its pictures read (Claude's review
+  of 9672356, 25).
 - **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
   as libavformat's splitter does (`nal_parse_units`), and
   `length_prefixed_len` and `write_length_prefixed` rewrite them behind

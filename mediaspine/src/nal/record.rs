@@ -95,6 +95,7 @@ use core::fmt;
 mod avcc;
 mod bits;
 mod hvcc;
+mod refs;
 mod vvcc;
 
 // The laws build their configurations in a `Vec`, so they need an allocator.
@@ -103,6 +104,7 @@ mod tests;
 
 pub use avcc::Avcc;
 pub use hvcc::Hvcc;
+pub use refs::{SetRef, Unreadable};
 pub use vvcc::Vvcc;
 
 /// The most bytes a unit may hold in a record: its length is written in 16

@@ -2842,3 +2842,221 @@ fn a_refusal_is_displayed_by_its_name() {
     assert_eq!(refusal.to_string(), text);
   }
 }
+
+// ---------------------------------------------------------------------------
+//  Which parameter set a unit is, and which it names
+// ---------------------------------------------------------------------------
+
+/// A set of `kind` and identifier `id`.
+fn set(kind: UnitKind, id: u8) -> Option<SetRef> {
+  Some(SetRef { kind, id })
+}
+
+/// Of every vector, every SPS, PPS and VPS is read as a set, and each names
+/// one its configuration holds: an encoder's own chain, read in place.
+#[test]
+fn every_vectors_sets_name_the_sets_it_holds() {
+  type SetOf = fn(&[u8]) -> Option<SetRef>;
+  type NamedBy = fn(&[u8]) -> Result<Option<SetRef>, Unreadable>;
+  let reads: [(Kind, SetOf, NamedBy); 3] = [
+    (Kind::Avcc, Avcc::set_of, Avcc::named_by),
+    (Kind::Hvcc { complete: true }, Hvcc::set_of, Hvcc::named_by),
+    (Kind::Vvcc { complete: true }, Vvcc::set_of, Vvcc::named_by),
+  ];
+  for (kind, set_of, named_by) in reads {
+    for config in configurations(kind) {
+      let units: Vec<&[u8]> = annexb::units(&config).collect();
+      let sets: Vec<SetRef> = units.iter().filter_map(|unit| set_of(unit)).collect();
+      assert!(
+        sets.iter().any(|set| set.kind == UnitKind::Sps)
+          && sets.iter().any(|set| set.kind == UnitKind::Pps),
+        "{kind:?}: an SPS and a PPS read"
+      );
+      for unit in &units {
+        if let Some(named) = named_by(unit).expect("readable") {
+          assert!(sets.contains(&named), "{kind:?}: {named:?} held");
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn an_h264_unit_names_its_set_through_emulation_prevention() {
+  // An SPS of identifier 9, a PPS of identifier 200 naming it.
+  let sps = unit(&[0x67], Syntax::default().u(100, 8).u(0, 8).u(31, 8).ue(9));
+  let pps = unit(&[0x68], Syntax::default().ue(200).ue(9).u(0, 8));
+  assert_eq!(Avcc::set_of(&sps), set(UnitKind::Sps, 9));
+  assert_eq!(Avcc::set_of(&pps), set(UnitKind::Pps, 200));
+  assert_eq!(Avcc::named_by(&sps), Ok(None));
+  assert_eq!(Avcc::named_by(&pps), Ok(set(UnitKind::Sps, 9)));
+  // An IDR slice and another, whose first_mb_in_slice's 22 leading zeros
+  // put an emulation prevention byte before the PPS's identifier.
+  for (header, first_mb) in [(0x65, 0), (0x41, (1 << 22) - 1)] {
+    let slice = unit(
+      &[header],
+      Syntax::default().ue(first_mb).ue(7).ue(200).u(0, 8),
+    );
+    assert_eq!(
+      slice.windows(3).any(|window| window == [0, 0, 3]),
+      first_mb > 0,
+      "the premise"
+    );
+    assert_eq!(Avcc::named_by(&slice), Ok(set(UnitKind::Pps, 200)));
+    assert_eq!(Avcc::set_of(&slice), None);
+  }
+  // A data partition B, an SEI and an AUD name none.
+  for other in [[0x23, 0x80], [0x06, 0x80], [0x09, 0xF0]] {
+    assert_eq!(Avcc::named_by(&other), Ok(None));
+    assert_eq!(Avcc::set_of(&other), None);
+  }
+}
+
+#[test]
+fn an_h264_unit_that_breaks_before_its_name_is_unreadable() {
+  for unit in [
+    // Empty; a slice that ends at its type; a slice type past 9; a PPS
+    // identifier past 255; an SPS identifier past 31.
+    vec![],
+    unit(&[0x65], Syntax::default().ue(0)),
+    unit(&[0x65], Syntax::default().ue(0).ue(10).ue(0)),
+    unit(&[0x65], Syntax::default().ue(0).ue(7).ue(256)),
+    unit(&[0x68], Syntax::default().ue(0).ue(32)),
+  ] {
+    assert_eq!(Avcc::named_by(&unit), Err(Unreadable), "{unit:02x?}");
+  }
+  assert_eq!(Avcc::set_of(&[0x67, 0x64, 0x00]), None);
+  assert_eq!(
+    Avcc::set_of(&unit(&[0x67], Syntax::default().u(100, 24).ue(32))),
+    None
+  );
+}
+
+#[test]
+fn an_hevc_unit_names_its_set() {
+  assert_eq!(Hvcc::set_of(&hevc_vps(0)), set(UnitKind::Vps, 0));
+  assert_eq!(Hvcc::set_of(&hevc_pps(false, false)), set(UnitKind::Pps, 0));
+  // An SPS of VPS 3 and identifier 5, its sub-layers' profile and level
+  // present where its flags say — the first's both, the second's its
+  // level alone — and its constraint flags' zeros escaped.
+  let ptl = hevc_ptl_of(Syntax::default().u(3, 4).u(2, 3).u(1, 1), 0, HEVC_FLAGS);
+  let sps = unit(
+    &hevc_header(33, 0),
+    ptl
+      .u(0b11, 2)
+      .u(0b01, 2)
+      .u(0, 12)
+      // The first sub-layer's profile, 88 bits, and level; the second's
+      // level.
+      .u(0, 64)
+      .u(0, 24)
+      .u(0, 8)
+      .u(0, 8)
+      .ue(5)
+      .ue(1),
+  );
+  assert!(
+    sps.windows(3).any(|window| window == [0, 0, 3]),
+    "the premise: escaped"
+  );
+  assert_eq!(Hvcc::set_of(&sps), set(UnitKind::Sps, 5));
+  assert_eq!(Hvcc::named_by(&sps), Ok(set(UnitKind::Vps, 3)));
+  assert_eq!(Hvcc::set_of(&HevcSps::PLAIN.unit()), set(UnitKind::Sps, 0));
+  // An SPS of a layer above the base is of another syntax; of more
+  // sub-layers than H.265 allows, none.
+  let mut upper = HevcSps::PLAIN.unit();
+  upper[..2].copy_from_slice(&hevc_header(33, 1));
+  assert_eq!(Hvcc::set_of(&upper), None);
+  let seven = unit(
+    &hevc_header(33, 0),
+    Syntax::default().u(0, 4).u(7, 3).u(1, 1),
+  );
+  assert_eq!(Hvcc::set_of(&seven), None);
+  // A PPS of identifier 40 naming SPS 5.
+  let pps = unit(&hevc_header(34, 0), Syntax::default().ue(40).ue(5).u(0, 8));
+  assert_eq!(Hvcc::set_of(&pps), set(UnitKind::Pps, 40));
+  assert_eq!(Hvcc::named_by(&pps), Ok(set(UnitKind::Sps, 5)));
+  // A slice names its PPS after its first flag, an IRAP picture's after
+  // its second too: the same bits read otherwise.
+  let bits = Syntax::default().u(1, 1).u(1, 1).ue(40).u(0, 8);
+  for (kind, named) in [(19, 40), (20, 40), (1, 0), (0, 0)] {
+    let slice = unit(&hevc_header(kind, 0), bits.clone());
+    let read = Hvcc::named_by(&slice);
+    if kind >= 16 {
+      assert_eq!(read, Ok(set(UnitKind::Pps, named)), "{kind}");
+    } else {
+      assert_ne!(read, Ok(set(UnitKind::Pps, 40)), "{kind}");
+    }
+  }
+  // An AUD, an SEI and a reserved type name none.
+  for kind in [35, 39, 22, 41] {
+    assert_eq!(
+      Hvcc::named_by(&unit(&hevc_header(kind, 0), Syntax::default().u(0, 8))),
+      Ok(None),
+      "{kind}"
+    );
+  }
+  // A slice's PPS past 63; a PPS's SPS past 15; a slice that ends first.
+  for unit in [
+    unit(&hevc_header(19, 0), Syntax::default().u(1, 2).ue(64)),
+    unit(&hevc_header(34, 0), Syntax::default().ue(0).ue(16)),
+    hevc_header(19, 0).to_vec(),
+  ] {
+    assert_eq!(Hvcc::named_by(&unit), Err(Unreadable), "{unit:02x?}");
+  }
+}
+
+#[test]
+fn a_vvc_unit_names_its_set_where_it_holds_a_picture_header() {
+  let vps = unit(&vvc_header(14), Syntax::default().u(2, 4).u(0, 8));
+  let sps = |vps: u64| unit(&vvc_header(15), Syntax::default().u(4, 4).u(vps, 4).u(0, 8));
+  let pps = unit(&vvc_header(16), Syntax::default().u(33, 6).u(4, 4).u(0, 8));
+  assert_eq!(Vvcc::set_of(&vps), set(UnitKind::Vps, 2));
+  assert_eq!(Vvcc::set_of(&sps(2)), set(UnitKind::Sps, 4));
+  assert_eq!(Vvcc::set_of(&pps), set(UnitKind::Pps, 33));
+  // An SPS of VPS 0 names none (H.266, 7.4.3.4).
+  assert_eq!(Vvcc::named_by(&sps(2)), Ok(set(UnitKind::Vps, 2)));
+  assert_eq!(Vvcc::named_by(&sps(0)), Ok(None));
+  assert_eq!(Vvcc::named_by(&pps), Ok(set(UnitKind::Sps, 4)));
+  // The picture header: of a GDR or IRAP picture its ph_gdr_pic_flag, and
+  // of inter slices allowed its ph_intra_slice_allowed_flag.
+  for (irap, inter) in [(false, false), (false, true), (true, false), (true, true)] {
+    let mut header = Syntax::default().u(u64::from(irap), 1).u(0, 1);
+    if irap {
+      header = header.u(0, 1);
+    }
+    header = header.u(u64::from(inter), 1);
+    if inter {
+      header = header.u(1, 1);
+    }
+    let header = header.ue(33);
+    let ph = unit(&vvc_header(19), header.clone().u(0, 8));
+    assert_eq!(Vvcc::named_by(&ph), Ok(set(UnitKind::Pps, 33)));
+    let mut in_slice = Syntax::default().u(1, 1);
+    in_slice.0.extend(header.0);
+    for kind in [8, 2] {
+      let slice = unit(&vvc_header(kind), in_slice.clone().u(0, 8));
+      assert_eq!(Vvcc::named_by(&slice), Ok(set(UnitKind::Pps, 33)));
+    }
+  }
+  // A slice whose picture header is a unit of its own names none itself.
+  let slice = unit(&vvc_header(7), Syntax::default().u(0, 1).u(0, 8));
+  assert_eq!(Vvcc::named_by(&slice), Ok(None));
+  // An APS, an AUD and a reserved type name none.
+  for kind in [17, 20, 11, 27] {
+    assert_eq!(
+      Vvcc::named_by(&unit(&vvc_header(kind), Syntax::default().u(0, 8))),
+      Ok(None),
+      "{kind}"
+    );
+  }
+  // A picture header's PPS past 63; a header that ends first.
+  for unit in [
+    unit(&vvc_header(19), Syntax::default().u(0, 3).ue(64)),
+    vvc_header(19).to_vec(),
+    vec![0],
+  ] {
+    assert_eq!(Vvcc::named_by(&unit), Err(Unreadable), "{unit:02x?}");
+  }
+  assert_eq!(Vvcc::set_of(&vvc_header(16)), None);
+}
