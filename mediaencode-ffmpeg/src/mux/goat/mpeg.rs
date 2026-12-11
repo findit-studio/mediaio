@@ -63,8 +63,11 @@
 //! frame states a time, and a gap is no frame. One within a tick of the
 //! track's clock of its place, as FFmpeg's stream copy rounds one, is a
 //! move, as Ogg's: reported once with the furthest, in samples
-//! ([`Uncarried::TimesMoved`]); the first packet further from its place
-//! is reported ([`Rewrite::Timeline`]), as a duration other than its
+//! ([`Uncarried::TimesMoved`]), as is a duration within a tick of its
+//! frame's samples — or of those its side data keeps — written as the
+//! frame's; one that lands on the count's own sample, of a clock finer
+//! than the samples, agrees. The first packet further from its place is
+//! reported ([`Rewrite::Timeline`]), as a duration further from its
 //! frame's samples is ([`Rewrite::Durations`]).
 //!
 //! The count runs from zero, where FFmpeg's reader puts the first frame,
@@ -122,9 +125,9 @@ use mpegoat::{
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Face, GoatSink, Offered, Span, agrees, coded_side_data_lost, count, cover_mime,
+  Face, GoatSink, Offered, Span, agrees, coded_side_data_lost, count, cover_mime, larger, moved,
   mpeg_rules::{LameRule, MpegFrameRule, MpegLoss, MpegOpenRule, MpegRule, Places},
-  on_clock, report_copy, skip_samples, within_a_tick,
+  on_clock, report_copy, reserve_lines, skip_samples, within_a_tick,
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MP2, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
@@ -244,6 +247,11 @@ pub(in crate::mux) struct MpegMuxer<W> {
   /// first frame's.
   clock: Timebase,
   run: Run,
+  /// The lines of moves ([`Uncarried::TimesMoved`]) the last
+  /// reservation of the report made room for and no move has taken
+  /// ([`reserve_lines`]): the stream's first move is pushed only within
+  /// them.
+  move_lines: usize,
 }
 
 /// How a write failed: refused, the packet handed back; or a fault.
@@ -522,6 +530,7 @@ impl<W: Write + Seek> MpegMuxer<W> {
       layer,
       clock,
       run: Run::default(),
+      move_lines: 0,
     };
     muxer.sync_reserved();
     let report = report_copy(&muxer.report)
@@ -661,17 +670,41 @@ impl<W: Write + Seek> MpegMuxer<W> {
       .iter()
       .find(|entry| entry.kind() == skip_kind)
       .and_then(|entry| skip_samples(entry.data()));
-    let counted = match duration {
-      None => None,
+    let trimmed = self.layer == Layer::III;
+    // The duration judged against the frame's samples — or, of a frame
+    // whose side data discards some, against those it keeps — at the
+    // precision of the track's clock: agreeing, or within a tick of it
+    // ([`within_a_tick`]), the frame's, the move kept to report; else its
+    // own count, at its nearest tick.
+    let whole = i64::from(samples);
+    let kept = stated
+      .filter(|&(_, discard)| trimmed && discard > 0)
+      .map(|(_, discard)| whole - i64::from(discard));
+    let (counted, stretched) = match duration {
+      None => (None, None),
       Some(stated) => {
-        let (ticks, _) = on_clock(stated, clock, Some(i64::from(samples)))
-          .ok_or_else(|| unrepresentable(stated))?;
-        Some(u64::try_from(ticks).map_err(|_| {
+        let agreeing =
+          agrees(whole, clock, stated) || kept.is_some_and(|kept| agrees(kept, clock, stated));
+        let within = if agreeing {
+          None
+        } else {
+          within_a_tick(whole, clock, stated)
+            .or_else(|| kept.and_then(|kept| within_a_tick(kept, clock, stated)))
+        };
+        let ticks = if within.is_some() {
+          whole
+        } else {
+          on_clock(stated, clock, Some(whole))
+            .ok_or_else(|| unrepresentable(stated))?
+            .0
+        };
+        let ticks = u64::try_from(ticks).map_err(|_| {
           Failed::Refused(Refusal::Container(FfmpegMuxRefusal::NegativeDuration {
             track,
             duration: stated,
           }))
-        })?)
+        })?;
+        (Some(ticks), within)
       }
     };
     let short = counted
@@ -739,13 +772,13 @@ impl<W: Write + Seek> MpegMuxer<W> {
         sides |= kind_bit(entry.kind());
       }
     }
-    self
-      .report
-      .uncarried
-      .try_reserve(
-        sides.count_ones() as usize + PACKET_LINES + usize::from(self.run.moved.is_none()),
-      )
-      .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
+    reserve_lines(
+      &mut self.report.uncarried,
+      &mut self.move_lines,
+      sides.count_ones() as usize + PACKET_LINES,
+      usize::from(self.run.moved.is_none()),
+    )
+    .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
 
     // The writer judges the frame whole before it changes.
     let Self { sink, writer, .. } = self;
@@ -779,28 +812,12 @@ impl<W: Write + Seek> MpegMuxer<W> {
     // zero — the first at zero, whatever delay the tag states, which it
     // reads as the first packet's skip (`mp3dec.c` 260–270, `demux.c`
     // 1545–1556 in FFmpeg 9.0.1): a time within a tick of the track's
-    // clock of that is a move, as Ogg's (`within_a_tick`), reported once
-    // with the furthest; one further is reported, an encoder's first
-    // packet before zero among them.
+    // clock of that is a move, as Ogg's (`within_a_tick`); one further is
+    // reported, an encoder's first packet before zero among them.
+    let mut moved_by = None;
     if !agrees(run.samples, clock, presented) {
       match within_a_tick(run.samples, clock, presented) {
-        Some(moved) => {
-          let line = Uncarried::TimesMoved {
-            track,
-            largest: Timestamp::new(moved, clock),
-          };
-          match run.moved {
-            None => {
-              run.moved = Some((lines.len(), moved));
-              lines.push(line);
-            }
-            Some((at, largest)) if moved.unsigned_abs() > largest.unsigned_abs() => {
-              run.moved = Some((at, moved));
-              lines[at] = line;
-            }
-            Some(_) => {}
-          }
-        }
+        Some(by) => moved_by = moved(by),
         None if !run.timeline => {
           run.timeline = true;
           lines.push(Uncarried::Rewritten {
@@ -811,18 +828,40 @@ impl<W: Write + Seek> MpegMuxer<W> {
         None => {}
       }
     }
+    // The move of its time, then of its duration — the frame's samples
+    // either way — reported once a stream, with the furthest, the first
+    // of two as far.
+    if let Some(by) = larger(moved_by, stretched.and_then(moved)) {
+      let line = Uncarried::TimesMoved {
+        track,
+        largest: Timestamp::new(by, clock),
+      };
+      match run.moved {
+        None => {
+          debug_assert!(self.move_lines > 0 && lines.len() < lines.capacity());
+          self.move_lines = self.move_lines.saturating_sub(1);
+          run.moved = Some((lines.len(), by));
+          lines.push(line);
+        }
+        Some((at, largest)) if larger(Some(largest), Some(by)) != Some(largest) => {
+          run.moved = Some((at, by));
+          lines[at] = line;
+        }
+        Some(_) => {}
+      }
+    }
     let mut rewritten = |rewrite| lines.push(Uncarried::Rewritten { track, rewrite });
     // The end trim an earlier packet stated, which this one follows.
     let lost = run.trim.take();
     run.trim = trim;
-    let trimmed = self.layer == Layer::III;
-    let durations_kept = duration.is_none_or(|duration| {
-      agrees(i64::from(samples), clock, duration)
-        || (trimmed
-          && discard.is_some_and(|discard| {
-            agrees(i64::from(samples) - i64::from(discard), clock, duration)
-          }))
-    });
+    // A duration within a tick of its frame's is written as the frame's,
+    // and moved; one that agrees with what the frame keeps, its trim's.
+    let durations_kept = stretched.is_some()
+      || duration.is_none_or(|duration| {
+        agrees(whole, clock, duration)
+          || (trimmed
+            && discard.is_some_and(|discard| agrees(whole - i64::from(discard), clock, duration)))
+      });
     if !run.durations && (!durations_kept || lost == Some(Trim::Duration)) {
       run.durations = true;
       rewritten(Rewrite::Durations);

@@ -541,7 +541,9 @@ impl Span {
 /// (`libavutil/mathematics.c` 168–189 in FFmpeg 9.0.1), which keeps a
 /// count of samples of its own and takes each time from it, to either
 /// side of the time's own rounding — a start, or a duration, a tick off.
-/// `None` where `at` agrees, or lies further.
+/// `Some(0)` where the track's clock is finer than the stream's and `at`
+/// lands on `ticks` all the same: it reads back as the count, and agrees
+/// — no move ([`moved`]). `None` where `at` agrees, or lies further.
 pub(super) fn within_a_tick(ticks: i64, clock: Timebase, at: Timestamp) -> Option<i64> {
   let read = clock.checked_rescale_with(ticks, at.timebase(), Rounding::Nearest)?;
   let off = at.pts().checked_sub(read)?;
@@ -551,6 +553,37 @@ pub(super) fn within_a_tick(ticks: i64, clock: Timebase, at: Timestamp) -> Optio
   at.timebase()
     .checked_rescale_with(at.pts(), clock, Rounding::Nearest)?
     .checked_sub(ticks)
+}
+
+/// Room in `lines`, asked for fallibly, for `others` lines and `moves`
+/// lines of moves ([`Uncarried::TimesMoved`]): `moves` kept in
+/// `move_lines`, the lines of moves the room holds, which each line of a
+/// move pushed takes one of — so a move's line is pushed only within room
+/// asked for it.
+pub(super) fn reserve_lines(
+  lines: &mut Vec<Uncarried>,
+  move_lines: &mut usize,
+  others: usize,
+  moves: usize,
+) -> Result<(), std::collections::TryReserveError> {
+  lines.try_reserve(others.saturating_add(moves))?;
+  *move_lines = moves;
+  Ok(())
+}
+
+/// A move of [`within_a_tick`] as reported: `None` where it is zero —
+/// the time reads back as the count, and agrees.
+pub(super) const fn moved(by: i64) -> Option<i64> {
+  if by == 0 { None } else { Some(by) }
+}
+
+/// The further of two moves, `a` where they are as far.
+pub(super) const fn larger(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+  match (a, b) {
+    (Some(a), Some(b)) if b.unsigned_abs() > a.unsigned_abs() => Some(b),
+    (Some(a), _) => Some(a),
+    (None, b) => b,
+  }
 }
 
 /// [`on_clock`], where a time that does not agree is refused by name

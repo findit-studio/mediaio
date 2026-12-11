@@ -3639,11 +3639,14 @@ pub enum Uncarried {
   /// so a time or a duration FFmpeg's stream copy rounded to the other
   /// side of the count (`av_rescale_delta`, `libavutil/mathematics.c`
   /// 168–189 in FFmpeg 9.0.1) is read back as the samples state it
-  /// ([`goat::ogg`], [`goat::mpeg`]). `largest` is the move furthest from
+  /// (`goat::ogg`, `goat::mpeg`). `largest` is the move furthest from
   /// it, starts and durations alike — the time offered less the time
   /// written, in the stream's own clock, which a reader counts in: of
-  /// Ogg's audio and MPEG's, its samples. Reported once a track, at the
-  /// first packet moved, the line's `largest` kept the furthest as later
+  /// Ogg's audio and MPEG's, its samples. A time or a duration within a
+  /// tick of a clock finer than the samples that lands on the count's own
+  /// sample reads back as the count: it agrees, and moves nothing.
+  /// Reported once a track, at the first packet moved, the line's
+  /// `largest` kept the furthest — the first, of two as far — as later
   /// packets are written. A time further than a tick from the count is a
   /// gap or an overlap, refused by Ogg ([`OggPacketRule::Gap`],
   /// [`OggPacketRule::Overlap`]) and reported by MPEG

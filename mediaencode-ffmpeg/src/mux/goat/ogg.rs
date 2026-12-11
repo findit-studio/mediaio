@@ -103,9 +103,9 @@ use oggoat::{
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Face, GoatSink, Offered, Span, agrees, coded_side_data_lost, count, cover_mime,
+  Face, GoatSink, Offered, Span, agrees, coded_side_data_lost, count, cover_mime, larger, moved,
   ogg_rules::{OggLoss, OggOpenRule, OggRule},
-  report_copy, skip_samples, ticks_of, within_a_tick,
+  report_copy, reserve_lines, skip_samples, ticks_of, within_a_tick,
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
@@ -180,8 +180,39 @@ struct Stream {
   moved: Option<(usize, i64)>,
   /// How a reader reads the stream's last granule position as a time.
   granule: GranuleRead,
+  /// Where the first packet written begins, in the stream's ticks.
+  begins: Option<i64>,
   /// The packet side-data kinds reported.
   sides: u64,
+}
+
+impl Stream {
+  /// The start and the duration FFmpeg's reader takes the stream to
+  /// have, in the stream's ticks, its first packet written beginning at
+  /// `begins` and its last granule position's time `last`
+  /// (`ogg_get_length`, `oggdec.c` 653–720 in FFmpeg 9.0.1). The start is
+  /// the granule position the first page's packets begin at, as each
+  /// mapping's reader counts it back from that page's: an Opus stream's
+  /// before its pre-skip is taken off (`oggparseopus.c` 165–202), a
+  /// Vorbis stream's not before zero (`oggparsevorbis.c` 468–514), and
+  /// FLAC's, Theora's and VP8's at the first packet's time. The duration
+  /// is `last` less that start where the mapping's reader takes the start
+  /// off it — Vorbis's, Theora's (`oggparsetheora.c` 198–201) and VP8's
+  /// (`oggparsevp8.c` 126–129) — and `last` whole where none does: Opus's
+  /// reader sets the start alone, and FLAC's has none, the start set from
+  /// its first packet after (`ogg_get_length`'s second pass takes off
+  /// none, a start not known in its first).
+  fn read_span(&self, begins: i64, last: i64) -> (i64, i64) {
+    match self.timeline {
+      Some(Timeline::Opus(_, pre_skip)) => (begins.saturating_add(i64::from(pre_skip)), last),
+      Some(Timeline::Flac(_)) => (begins, last),
+      Some(Timeline::Vorbis(_)) => {
+        let start = begins.max(0);
+        (start, last.saturating_sub(start))
+      }
+      None => (begins, last.saturating_sub(begins)),
+    }
+  }
 }
 
 /// Where an audio stream's count of samples starts: its first packet's
@@ -358,6 +389,11 @@ pub(in crate::mux) struct OggMuxer<W, B> {
   /// order they came: room for [`HOLD_PACKETS`] an audio stream, reserved
   /// at open.
   held: Vec<HeldPacket<B>>,
+  /// The lines of moves ([`Uncarried::TimesMoved`]) the last reservation
+  /// of the report made room for and no move has taken
+  /// ([`reserve_lines`]): a stream's first move is pushed only within
+  /// them.
+  move_lines: usize,
   /// Every chapter as FFmpeg's reader reads it back, in the order its
   /// `compute_chapters_end` sorts them: judged at `finish`, where the
   /// file's end is known.
@@ -677,6 +713,7 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
         anchor: Anchor::Open,
         moved: None,
         granule: granule_read(&entry.codec),
+        begins: None,
         sides: 0,
       });
       writer_tracks.push(entry.track);
@@ -725,6 +762,7 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
       streams,
       tracks: writer_tracks,
       held,
+      move_lines: 0,
       chapters: read,
     };
     muxer.sync().map_err(|_| oom_open(0))?;
@@ -874,12 +912,13 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
     // Room for those, the writer's lines, and — of an audio stream that
     // has reported none — a move's.
     let move_line = usize::from(stream.timeline.is_some() && stream.moved.is_none());
-    let new_lines = sides.count_ones() as usize + PACKET_LINES + move_line;
-    self
-      .report
-      .uncarried
-      .try_reserve(new_lines)
-      .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
+    reserve_lines(
+      &mut self.report.uncarried,
+      &mut self.move_lines,
+      sides.count_ones() as usize + PACKET_LINES,
+      move_line,
+    )
+    .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
     // The samples the packet's skip-samples side data skips before it and
     // discards at its end.
     let (skipped, discard) = side_data
@@ -938,7 +977,7 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
     let (start, moved) = match stream.end {
       Some(kept) if agrees(kept, stream.clock, presented) => (kept, None),
       Some(kept) if audio => match within_a_tick(kept, stream.clock, presented) {
-        Some(moved) => (kept, Some(moved)),
+        Some(by) => (kept, moved(by)),
         None => (
           ticks_of(track, presented, stream.clock, None).map_err(Failed::Refused)?,
           None,
@@ -992,6 +1031,7 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
     let state = self.streams[track.get()]
       .as_mut()
       .expect("a track with a face has a stream");
+    state.begins.get_or_insert(start);
     if state.timeline.is_some() {
       state.anchor = Anchor::Counting;
       // Never `None` where the writer took the packet: its rule is the
@@ -1024,8 +1064,11 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
     };
     match state.moved {
       None => {
-        state.moved = Some((self.report.uncarried.len(), moved));
-        self.report.uncarried.push(line);
+        let lines = &mut self.report.uncarried;
+        debug_assert!(self.move_lines > 0 && lines.len() < lines.capacity());
+        self.move_lines = self.move_lines.saturating_sub(1);
+        state.moved = Some((lines.len(), moved));
+        lines.push(line);
       }
       Some((at, largest)) if larger(Some(largest), Some(moved)) != Some(largest) => {
         state.moved = Some((at, moved));
@@ -1082,6 +1125,7 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
     };
     for entry in held.iter().filter(|entry| entry.track == track) {
       let start = pending.chosen.saturating_add(entry.offset);
+      stream.begins.get_or_insert(start);
       let pages = writer
         .write(
           stream.writer,
@@ -1135,10 +1179,7 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
         ) && stream.moved.is_none()
       })
       .count();
-    self
-      .report
-      .uncarried
-      .try_reserve(moves)
+    reserve_lines(&mut self.report.uncarried, &mut self.move_lines, 0, moves)
       .map_err(|_| MuxFault::refused(stage, FfmpegMuxRefusal::OutOfMemory { track: first }))?;
     for index in 0..self.streams.len() {
       if let Some(Stream {
@@ -1188,18 +1229,11 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
   /// before that end, at the next's start — and one that would end before
   /// it starts, or past no end the file states, where it starts
   /// (`compute_chapters_end`, `libavformat/demux.c` 2250–2285 in FFmpeg
-  /// 9.0.1). The file's end is the latest any stream's last granule
-  /// position states (`ogg_get_length`, `oggdec.c` 653–720;
-  /// `update_stream_timings`, `demux.c` 1705–1797), each in microseconds
-  /// at the nearest, then in milliseconds at the nearest (`av_rescale_q`).
-  /// The reader adds a stream's start and its duration, each rounded to
-  /// the microsecond apart (`update_stream_timings`), where this rounds
-  /// the end once: the two differ by a microsecond at most, which moves
-  /// the millisecond only where the end lies within a microsecond of a
-  /// half millisecond, and not on it — which no tick of 8, 11.025, 12,
-  /// 16, 22.05, 24, 32, 44.1, 48, 64, 88.2, 96, 176.4 or 192 kHz, nor of
-  /// 15, 24, 25, 30, 50 or 60 frames a second or their 1000/1001, can be
-  /// (the end is a whole count of ticks).
+  /// 9.0.1). The file's end is the latest any stream states, as the
+  /// reader makes it: its start in microseconds at the nearest, plus its
+  /// duration so rounded apart ([`Stream::read_span`];
+  /// `update_stream_timings`, `demux.c` 1705–1797); then in milliseconds
+  /// at the nearest (`av_rescale_q`).
   fn chapter_ends(&mut self) {
     let micros = Timebase::new(
       1,
@@ -1218,10 +1252,18 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
       if position.get() == 0 {
         continue;
       }
-      let ticks = stream.granule.time(position.get());
-      if let Some(us) = stream
-        .clock
-        .checked_rescale_with(ticks, micros, Rounding::Nearest)
+      let Some(begins) = stream.begins else {
+        continue;
+      };
+      let (start, duration) = stream.read_span(begins, stream.granule.time(position.get()));
+      let us = |ticks| {
+        stream
+          .clock
+          .checked_rescale_with(ticks, micros, Rounding::Nearest)
+      };
+      if let Some(us) = us(start)
+        .zip(us(duration))
+        .and_then(|(start, duration)| start.checked_add(duration))
       {
         end_us = Some(end_us.map_or(us, |end| end.max(us)));
       }
@@ -1329,7 +1371,9 @@ impl Judging<'_> {
   /// The packet's duration in the stream's ticks, where it states one,
   /// and its move where it is written otherwise than it states: judged
   /// against the samples it holds placed at `start` on `timeline` — less
-  /// those its side data discards, an end trim — at the precision of the
+  /// those its side data discards, an end trim, all of them where it
+  /// discards that many and none where more, as FFmpeg's decoders take a
+  /// discard — at the precision of the
   /// track's clock. A duration that agrees is written as those samples;
   /// one that lies within a tick of the track's clock of them, as FFmpeg's
   /// stream copy rounds one, is written as them too, its move returned
@@ -1373,7 +1417,10 @@ impl Judging<'_> {
     let (ticks, moved) = match samples {
       None => (ticks_of(track, stated, self.clock, None)?, None),
       Some(samples) => {
-        let trims = self.discard > 0 && self.discard < samples;
+        // A discard of no more than the packet's samples, as FFmpeg's
+        // decoders take one — all of them, the packet presenting none — and
+        // one past them not at all (`decode.c` 400–415 in FFmpeg 9.0.1).
+        let trims = self.discard > 0 && self.discard <= samples;
         let kept = if trims {
           samples - self.discard
         } else {
@@ -1381,12 +1428,12 @@ impl Judging<'_> {
         };
         if agrees(kept, self.clock, stated) || (trims && agrees(samples, self.clock, stated)) {
           (kept, None)
-        } else if let Some(moved) = within_a_tick(kept, self.clock, stated).or_else(|| {
+        } else if let Some(by) = within_a_tick(kept, self.clock, stated).or_else(|| {
           trims
             .then(|| within_a_tick(samples, self.clock, stated))
             .flatten()
         }) {
-          (kept, Some(moved))
+          (kept, moved(by))
         } else {
           (ticks_of(track, stated, self.clock, Some(kept))?, None)
         }
@@ -1572,15 +1619,6 @@ impl Judging<'_> {
       pending.next,
       duration,
     )
-  }
-}
-
-/// The further of two moves, `a` where they are as far.
-fn larger(a: Option<i64>, b: Option<i64>) -> Option<i64> {
-  match (a, b) {
-    (Some(a), Some(b)) if b.unsigned_abs() > a.unsigned_abs() => Some(b),
-    (Some(a), _) => Some(a),
-    (None, b) => b,
   }
 }
 

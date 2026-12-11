@@ -3533,13 +3533,27 @@ fn ms_samples(ms: i64, rate: i64) -> i64 {
 /// own moved by its nearest sample less them; the first of two as far,
 /// a packet's start before its duration.
 fn furthest_move(offered: &[(i64, Option<i64>)], copy: &Path, rate: i64) -> Option<i64> {
+  owed_moves(offered, copy, rate)
+    .into_iter()
+    .fold(None, |furthest, moved| {
+      if furthest.is_none_or(|furthest: i64| moved.abs() > furthest.abs()) {
+        Some(moved)
+      } else {
+        furthest
+      }
+    })
+}
+
+/// Every move [`furthest_move`] weighs, in the order the packets come, a
+/// packet's start before its duration.
+fn owed_moves(offered: &[(i64, Option<i64>)], copy: &Path, rate: i64) -> Vec<i64> {
   let read = ffmpeg_reads(copy);
   assert_eq!(read.streams[0].packets.len(), offered.len(), "every packet");
   let samples = |Instant(n, d): Instant| {
     assert_eq!((n * i128::from(rate)) % d, 0, "on a sample");
     i64::try_from(n * i128::from(rate) / d).expect("samples")
   };
-  let mut furthest: Option<i64> = None;
+  let mut owed = Vec::new();
   for (&(start, duration), read) in offered.iter().zip(&read.streams[0].packets) {
     let mut moves = vec![(start, samples(read.pts.expect("a time")))];
     if let (Some(duration), Some(read)) = (duration, read.duration) {
@@ -3548,14 +3562,11 @@ fn furthest_move(offered: &[(i64, Option<i64>)], copy: &Path, rate: i64) -> Opti
     for (ms, at) in moves {
       let off = ms - ms_away(Instant(i128::from(at), i128::from(rate)));
       if off.abs() == 1 {
-        let moved = ms_samples(ms, rate) - at;
-        if furthest.is_none_or(|furthest| moved.abs() > furthest.abs()) {
-          furthest = Some(moved);
-        }
+        owed.push(ms_samples(ms, rate) - at);
       }
     }
   }
-  furthest
+  owed
 }
 
 /// The moves of times reported ([`Uncarried::TimesMoved`]).
@@ -3837,16 +3848,51 @@ fn written_changed(
     MuxError<mediaencode_ffmpeg::MuxFault, FfmpegMuxRefusal, ()>,
   ),
 > {
+  written_changed_with(source, container, target, &[], change)
+}
+
+/// [`written_changed`], the file given `chapters`.
+fn written_changed_with(
+  source: &Path,
+  container: &str,
+  target: &Path,
+  chapters: &[Chapter<Ffmpeg>],
+  change: impl Fn(usize, AudioTrackPacket<Ffmpeg, FfmpegBytes>) -> AudioTrackPacket<Ffmpeg, FfmpegBytes>,
+) -> Result<
+  MuxReport,
+  (
+    usize,
+    MuxError<mediaencode_ffmpeg::MuxFault, FfmpegMuxRefusal, ()>,
+  ),
+> {
+  written_changed_upto(source, container, target, chapters, usize::MAX, change)
+}
+
+/// [`written_changed_with`], of the first `upto` packets.
+fn written_changed_upto(
+  source: &Path,
+  container: &str,
+  target: &Path,
+  chapters: &[Chapter<Ffmpeg>],
+  upto: usize,
+  change: impl Fn(usize, AudioTrackPacket<Ffmpeg, FfmpegBytes>) -> AudioTrackPacket<Ffmpeg, FfmpegBytes>,
+) -> Result<
+  MuxReport,
+  (
+    usize,
+    MuxError<mediaencode_ffmpeg::MuxFault, FfmpegMuxRefusal, ()>,
+  ),
+> {
   let (table, _, timed) = read_source(source);
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
     File::create(target).expect("create"),
     ContainerName::new(container),
     table,
-    &[],
+    chapters,
     PacketLimits::default(),
   )
   .expect("the table is one the container holds");
-  for (nth, packet) in timed.into_iter().enumerate() {
+  for (nth, packet) in timed.into_iter().enumerate().take(upto) {
     let DemuxedPacket::Audio(p) = packet else {
       panic!("an audio source");
     };
@@ -4501,4 +4547,744 @@ fn o25_the_origin_and_the_packets_held() {
     first_stream_ms(&big),
     "big: each at its time"
   );
+}
+
+/// `p` with each of `changes` that names its place, `nth`, made: its
+/// time (`'s'`) or its duration (`'d'`) moved by the given milliseconds.
+fn changed(
+  nth: usize,
+  mut p: AudioTrackPacket<Ffmpeg, FfmpegBytes>,
+  changes: &[(usize, char, i64)],
+) -> AudioTrackPacket<Ffmpeg, FfmpegBytes> {
+  for &(at, kind, by) in changes {
+    if at != nth {
+      continue;
+    }
+    p = if kind == 's' {
+      nudged(p, by)
+    } else {
+      let duration = p
+        .packet()
+        .duration()
+        .map(|d| Timestamp::new(d.pts() + by, d.timebase()));
+      restamped(p, None, Some(duration), None)
+    };
+  }
+  p
+}
+
+/// `offered`, each of `changes` made to it.
+fn offered_changed(
+  mut offered: Vec<(i64, Option<i64>)>,
+  changes: &[(usize, char, i64)],
+) -> Vec<(i64, Option<i64>)> {
+  for &(at, kind, by) in changes {
+    if kind == 's' {
+      offered[at].0 += by;
+    } else {
+      offered[at].1 = offered[at].1.map(|d| d + by);
+    }
+  }
+  offered
+}
+
+/// **O26 — a time a tick off, on a clock finer than a sample, that lands
+/// on the count's own sample agrees.** FFmpeg's FLAC, 1024 samples a
+/// packet at 44.1 kHz, its every time and duration counted from its
+/// samples into ticks of 90 kHz — MPEG-TS's clock, half a sample a tick —
+/// at the nearest: written whole, nothing reported. Packet 12's time a
+/// tick early, and its duration a tick short, land on the sample the count
+/// does: a reader of the samples reads them back as the count, so they
+/// agree — no move reported ([`Uncarried::TimesMoved`]) — and the bytes
+/// are the stream's unmoved.
+///
+/// Controls: packet 12's time a tick late, and its duration a tick long,
+/// land on the sample after: a move of one sample, reported, the bytes
+/// still the stream's.
+#[test]
+fn o26_a_tick_finer_than_a_sample_that_lands_on_the_count_agrees() {
+  use mediaencode::mediaspine::mediatime::Rounding;
+  let Some(corpus) = Corpus::new() else { return };
+  let flac = encoded_ms_mkv(&corpus, "flac", "o26.mkv");
+  let n = offered_ms(&flac).len();
+  // 1.21 s at 44.1 kHz: 53 packets, the last of 113 samples.
+  assert_eq!(n, 53, "the premise: packets of 1024 samples");
+  let rate = samples_of(44_100);
+  let ts = Timebase::new(1, core::num::NonZeroI32::new(90_000).expect("a rate"));
+  let in_ts = |samples: i64, by: i64| {
+    let at = Timestamp::new(samples, rate)
+      .checked_rescale_with(ts, Rounding::Nearest)
+      .expect("a tick");
+    Timestamp::new(at.pts() + by, ts)
+  };
+  // A time of `ticks` of 90 kHz at its nearest sample, half away from zero.
+  let sample = |ticks: i64| (2 * ticks * 441 + 900 * ticks.signum()) / 1800;
+  let write = |name: &str, nudge: Option<(char, i64)>| {
+    let copy = at(&corpus, &format!("o26-{name}.oga"));
+    let report = written_changed(&flac, "oga", &copy, |nth, p| {
+      let (by, stretched) = match nudge {
+        Some(('s', by)) if nth == 12 => (by, 0),
+        Some((_, by)) if nth == 12 => (0, by),
+        _ => (0, 0),
+      };
+      let samples = if nth + 1 == n { 113 } else { 1024 };
+      let duration = p.packet().duration().map(|_| in_ts(samples, stretched));
+      restamped(p, Some(in_ts(1024 * nth as i64, by)), Some(duration), None)
+    })
+    .unwrap_or_else(|(nth, error)| panic!("{name}: refused at {nth}: {error:?}"));
+    (report, std::fs::read(&copy).expect("the copy"))
+  };
+  let (report, control) = write("plain", None);
+  assert!(moves(&report).is_empty(), "{report:?}");
+  for (name, nudge, moved) in [
+    (
+      "start-1",
+      ('s', -1),
+      sample(in_ts(12_288, -1).pts()) - 12_288,
+    ),
+    (
+      "duration-1",
+      ('d', -1),
+      sample(in_ts(1024, -1).pts()) - 1024,
+    ),
+    ("start+1", ('s', 1), sample(in_ts(12_288, 1).pts()) - 12_288),
+    ("duration+1", ('d', 1), sample(in_ts(1024, 1).pts()) - 1024),
+  ] {
+    let (report, bytes) = write(name, Some(nudge));
+    let expected: Vec<(usize, Timestamp)> = (moved != 0)
+      .then(|| (0, Timestamp::new(moved, rate)))
+      .into_iter()
+      .collect();
+    assert_eq!(moves(&report), expected, "{name}: {report:?}");
+    assert!(bytes == control, "{name}: written as the samples");
+    assert_eq!(
+      moved,
+      i64::from(name.ends_with("+1")),
+      "the premise: {name} lands on the count's sample, or the next"
+    );
+  }
+}
+
+/// **O27 — of a stream's moves, the furthest is reported, the first of
+/// two as far, wherever it was made.** Each case written as the samples —
+/// byte for byte the stream unmoved — and its one line of moves
+/// ([`Uncarried::TimesMoved`]) the furthest a reader of the copy's
+/// samples finds, each a millisecond's nearest sample less the samples'
+/// own:
+///
+/// - one FLAC packet's time a millisecond early and its duration one
+///   long, the duration's move the further — and the other way, the
+///   time's;
+/// - two Opus durations a millisecond off, 48 samples each way: the
+///   first kept, whichever way it went;
+/// - libopus's packets held to the finish, the first one's duration a
+///   millisecond off, the stream's own;
+/// - a Vorbis stream FFmpeg cut, its last packet's duration — its block's
+///   whole, the samples its side data discards beside it, as Matroska
+///   states a block — a millisecond off: a move of the whole block's.
+#[test]
+fn o27_the_furthest_move_wherever_it_was_made() {
+  let Some(corpus) = Corpus::new() else { return };
+  let flac = encoded_ms_mkv(&corpus, "flac", "o27-flac.mkv");
+  let opus = opus_mkv(&corpus);
+  let case =
+    |source: &Path, container: &str, rate: i64, name: &str, changes: &[(usize, char, i64)]| {
+      let control = at(&corpus, &format!("o27-{name}-control.{container}"));
+      let report = written_changed(source, container, &control, |_, p| p).expect("control");
+      assert_eq!(moves(&report), [], "{name}: control");
+      let copy = at(&corpus, &format!("o27-{name}.{container}"));
+      let report = written_changed(source, container, &copy, |nth, p| changed(nth, p, changes))
+        .unwrap_or_else(|(nth, error)| panic!("{name}: refused at {nth}: {error:?}"));
+      assert!(
+        std::fs::read(&copy).expect("the copy") == std::fs::read(&control).expect("the control"),
+        "{name}: written as the samples"
+      );
+      let owed = owed_moves(&offered_changed(offered_ms(source), changes), &copy, rate);
+      (moves(&report), owed)
+    };
+  let one = |rate: i64, moved: i64| vec![(0usize, Timestamp::new(moved, samples_of(rate as i32)))];
+
+  // One packet's time and duration: the further, whichever.
+  let (reported, owed) = case(
+    &flac,
+    "oga",
+    44_100,
+    "flac-duration-further",
+    &[(12, 's', -1), (12, 'd', 1)],
+  );
+  assert!(
+    owed.len() == 2 && owed[1].abs() > owed[0].abs(),
+    "the premise: {owed:?}"
+  );
+  assert_eq!(reported, one(44_100, owed[1]), "{owed:?}");
+  let (reported, owed) = case(
+    &flac,
+    "oga",
+    44_100,
+    "flac-time-further",
+    &[(12, 's', 1), (12, 'd', -1)],
+  );
+  assert!(
+    owed.len() == 2 && owed[0].abs() > owed[1].abs(),
+    "the premise: {owed:?}"
+  );
+  assert_eq!(reported, one(44_100, owed[0]), "{owed:?}");
+
+  // Two as far, at 48 kHz: the first.
+  for (name, changes) in [
+    ("opus-tied", [(5, 'd', 1), (12, 'd', -1)]),
+    ("opus-tied-swapped", [(5, 'd', -1), (12, 'd', 1)]),
+  ] {
+    let (reported, owed) = case(&opus, "opus", 48_000, name, &changes);
+    assert!(
+      owed.len() == 2 && owed[0] == -owed[1] && owed[0] != 0,
+      "the premise: {name} {owed:?}"
+    );
+    assert_eq!(reported, one(48_000, owed[0]), "{name}: {owed:?}");
+  }
+
+  // libopus's packets restamped 3 ms before each 20 ms: held to the finish
+  // (O25), the first's duration a millisecond off — a move of 48 samples.
+  let libopus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opus/libopus-312.mkv");
+  let n = read_source(&libopus).2.len();
+  let held = |name: &str, by: i64| {
+    let copy = at(&corpus, &format!("o27-held-{name}.opus"));
+    let (lengths, report) = written_watched(&libopus, "opus", &copy, |nth, p| {
+      let duration = (nth + 1 != n).then(|| ms(20 + if nth == 0 { by } else { 0 }));
+      let trim = (nth == 0).then_some(None);
+      restamped(p, Some(ms(20 * nth as i64 - 3)), Some(duration), trim)
+    })
+    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    assert!(
+      lengths.iter().all(|&length| length == lengths[0]),
+      "{name}: the premise: held to the finish"
+    );
+    (report, std::fs::read(&copy).expect("the copy"))
+  };
+  let (report, control) = held("control", 0);
+  assert_eq!(moves(&report), [], "{report:?}");
+  for by in [1, -1] {
+    let (report, bytes) = held(&format!("{by:+}"), by);
+    assert_eq!(moves(&report), one(48_000, 48 * by), "{by:+}: {report:?}");
+    assert!(bytes == control, "{by:+}: written as the samples");
+  }
+
+  // A Vorbis stream FFmpeg cut: its last block's duration whole beside
+  // its discard.
+  let skip = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+  let long = at(&corpus, "o27-vorbis-long.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=20",
+    "-c:a",
+    "vorbis",
+    "-strict",
+    "-2",
+    "-ac",
+    "2",
+    text(&long),
+  ]);
+  let cut = at(&corpus, "o27-vorbis-cut.mkv");
+  ffmpeg(&["-ss", "1.003", "-i", text(&long), "-c", "copy", text(&cut)]);
+  let offered = offered_ms(&cut);
+  let n = offered.len();
+  let (_, _, timed) = read_source(&cut);
+  let Some(DemuxedPacket::Audio(last)) = timed.last() else {
+    panic!("an audio source")
+  };
+  let discard = last
+    .packet()
+    .extra()
+    .side_data()
+    .iter()
+    .find(|entry| entry.kind() == skip)
+    .and_then(|entry| entry.data().get(4..8)?.try_into().ok())
+    .map(|bytes: [u8; 4]| i64::from(u32::from_le_bytes(bytes)))
+    .expect("the last packet discards");
+  let control = at(&corpus, "o27-vorbis-cut.ogg");
+  let report = written_changed(&cut, "ogg", &control, |_, p| p).expect("control");
+  let control_moves = moves(&report);
+  let read = ffmpeg_reads(&control);
+  let Some(Instant(kept, per)) = read.streams[0].packets.last().and_then(|p| p.duration) else {
+    panic!("the last packet's duration")
+  };
+  assert_eq!(per, 44_100);
+  let whole = i64::try_from(kept).expect("samples") + discard;
+  let stated = offered[n - 1].1.expect("a duration");
+  assert_eq!(
+    (whole * 1000 + 22_050) / 44_100,
+    stated,
+    "the premise: the whole block's"
+  );
+  assert_ne!(
+    (i64::try_from(kept).expect("samples") * 1000 + 22_050) / 44_100,
+    stated,
+    "the premise: not the samples kept"
+  );
+  for by in [1, -1] {
+    let copy = at(&corpus, &format!("o27-vorbis-cut{by:+}.ogg"));
+    let report = written_changed(&cut, "ogg", &copy, |nth, p| {
+      changed(nth, p, &[(n - 1, 'd', by)])
+    })
+    .unwrap_or_else(|(nth, error)| panic!("{by:+}: refused at {nth}: {error:?}"));
+    let moved = ms_samples(stated + by, 44_100) - whole;
+    assert!(
+      control_moves
+        .iter()
+        .all(|(_, largest)| largest.pts().abs() < moved.abs()),
+      "the premise: further than the stream's own {control_moves:?}"
+    );
+    assert_eq!(moves(&report), one(44_100, moved), "{by:+}");
+    assert!(
+      std::fs::read(&copy).expect("the copy") == std::fs::read(&control).expect("the control"),
+      "{by:+}: written as the samples"
+    );
+  }
+}
+
+/// **O28 — side data that discards all of a packet's samples discards
+/// them.** FFmpeg's decoders take a discard of no more of a packet's
+/// samples than it holds — all of them, the packet presenting none — and
+/// one past them not at all (`decode.c` 400–415 in FFmpeg 9.0.1). A
+/// Vorbis stream's last packet, its duration its block's whole and its
+/// side data discarding all 1024 samples: written ending where it began,
+/// FFmpeg reading it back of no duration, the stream's samples those
+/// before it. The packet before the last so: cut to nothing, the stream
+/// ends with it, and the last is refused by name
+/// ([`OggRule::TrackEnded`](mediaencode_ffmpeg::OggRule)).
+///
+/// Control: a discard of 1025, past the block, read by no decoder:
+/// written whole, as FFmpeg reads the source.
+#[test]
+fn o28_a_discard_of_all_its_samples_presents_none() {
+  let Some(corpus) = Corpus::new() else { return };
+  let mkv = vorbis_ms_mkv(&corpus, "o28.mkv");
+  let n = offered_ms(&mkv).len();
+  let whole = |nth: usize, discard: u32| {
+    move |at: usize, p: AudioTrackPacket<Ffmpeg, FfmpegBytes>| {
+      if at == nth {
+        restamped(p, None, Some(Some(ms(23))), Some(Some((0, discard))))
+      } else {
+        p
+      }
+    }
+  };
+  let control = at(&corpus, "o28-control.ogg");
+  written_changed(&mkv, "ogg", &control, |_, p| p).expect("control");
+  let control = ffmpeg_reads(&control).streams[0].packets.clone();
+  assert_eq!(
+    control[n - 2].duration,
+    Some(Instant(1024, 44_100)),
+    "the premise: a block of 1024 before the last"
+  );
+
+  let copy = at(&corpus, "o28-last.ogg");
+  written_changed(&mkv, "ogg", &copy, whole(n - 1, 1024))
+    .unwrap_or_else(|(nth, error)| panic!("refused at {nth}: {error:?}"));
+  let read = ffmpeg_reads(&copy).streams[0].packets.clone();
+  assert_eq!(read.len(), n, "every packet");
+  assert_eq!(read[n - 1].duration, None, "the last presents none");
+  assert_eq!(
+    read[n - 1].pts,
+    control[n - 1].pts,
+    "where the stream's samples end"
+  );
+
+  let refused = written_changed(
+    &mkv,
+    "ogg",
+    &at(&corpus, "o28-before.ogg"),
+    whole(n - 2, 1024),
+  );
+  let Err((nth, error)) = refused else {
+    panic!("written: {refused:?}")
+  };
+  assert_eq!(nth, n - 1, "the packet after it");
+  assert!(
+    matches!(
+      error,
+      MuxError::Backend {
+        refusal: FfmpegMuxRefusal::Ogg {
+          rule: mediaencode_ffmpeg::OggRule::TrackEnded,
+          ..
+        },
+        ..
+      }
+    ),
+    "{error:?}"
+  );
+
+  for nth in [n - 1, n - 2] {
+    let copy = at(&corpus, &format!("o28-past-{nth}.ogg"));
+    written_changed(&mkv, "ogg", &copy, whole(nth, 1025))
+      .unwrap_or_else(|(at, error)| panic!("{nth}: refused at {at}: {error:?}"));
+    let read = ffmpeg_reads(&copy).streams[0].packets.clone();
+    assert_eq!(
+      read[nth].duration,
+      Some(Instant(1024, 44_100)),
+      "{nth}: written whole"
+    );
+  }
+}
+
+/// **O29 — a chapter's end is read back at the file's end as FFmpeg sums
+/// it.** FFmpeg's reader ends a file at a stream's start in microseconds
+/// at the nearest, plus its duration so rounded apart
+/// (`update_stream_timings`, `demux.c` 1705–1797 in FFmpeg 9.0.1); a
+/// last chapter of no next ends there, at the nearest millisecond
+/// (`compute_chapters_end`, 2250–2285). Rounded once instead, the end
+/// moves a millisecond where the sum's microsecond and the whole's lie to
+/// either side of a half millisecond. Each stream restamped to start at
+/// the first sample after a second where they do — its duration as
+/// libavformat reads it — and its last chapter given the file's end as
+/// FFmpeg sums it: no line of [`Uncarried::ChapterSpan`], and the end
+/// read back as given.
+///
+/// - Vorbis at 44,056 Hz, a rate FFmpeg's encoder takes and the
+///   reviewer's example's: libavformat starts the stream at its first
+///   packet's start, not before zero (`oggparsevorbis.c` 509–512) — so
+///   the reviewer's start of -1972 samples reads as zero: the start
+///   sought after it, and, the stream restamped before zero, one whose
+///   end summed from zero and summed from its start before zero round
+///   apart, the end read from zero.
+/// - Opus at 48 kHz: libavformat starts the stream at its first page's
+///   granule position before its pre-skip is taken off
+///   (`oggparseopus.c` 165–202) — the first packet's start and the
+///   pre-skip — and takes no start off its duration, the last position's
+///   whole time: a stream a second later ends a second past its last
+///   position, its last chapter given that end not reported, and given
+///   the last position's, reported.
+///
+/// Controls: libavformat reads each stream's start — the source's own,
+/// and a second later — and duration as the premise has them; the last
+/// chapter given the end rounded once, a millisecond off: reported, and
+/// read back at FFmpeg's sum. And of FLAC, Theora, VP8 beside Vorbis,
+/// Vorbis, Opus, and libopus's packets held to the finish — its start
+/// 168 samples, the pre-skip's less the 144 before zero — and VP8
+/// starting 30 frames late, its start taken off its duration
+/// (`oggparsevp8.c` 126–129), a last chapter given the file's end as
+/// libavformat reads it: not reported.
+#[test]
+fn o29_a_chapters_end_is_the_files_as_ffmpeg_sums_it() {
+  let Some(corpus) = Corpus::new() else { return };
+  let vorbis = at(&corpus, "o29-vorbis.ogg");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44056:duration=1",
+    "-c:a",
+    "vorbis",
+    "-strict",
+    "-2",
+    "-ac",
+    "2",
+    text(&vorbis),
+  ]);
+  let chapter = |id: i64, start: i64, end: i64, title: &'static str| {
+    Chapter::<Ffmpeg>::new(id, millis(), ms(start), ms(end))
+      .with_title(Some(Utf8Bytes::from_static(title)))
+  };
+  let spans = |report: &MuxReport| -> Vec<usize> {
+    report
+      .uncarried()
+      .iter()
+      .filter_map(|line| match line {
+        Uncarried::ChapterSpan { chapter } => Some(*chapter),
+        _ => None,
+      })
+      .collect()
+  };
+  // A time of `us` microseconds at the nearest millisecond, half away
+  // from zero.
+  let ms_of = |us: i64| (2 * us + 1000 * us.signum()) / 2000;
+  // The file's end as libavformat reads it, in microseconds.
+  let file_end = |path: &Path| {
+    let input = ffmpeg_next::format::input(path).expect("libavformat opens it");
+    // SAFETY: the context is open, and these two fields plain integers.
+    unsafe { (*input.as_ptr()).start_time + (*input.as_ptr()).duration }
+  };
+  let opus = opus_ogg(&corpus);
+  for (source, container, rate) in [
+    (vorbis.clone(), "ogg", 44_056i64),
+    (opus.clone(), "opus", 48_000),
+  ] {
+    let clock = samples_of(i32::try_from(rate).expect("a rate"));
+    // Ticks of `rate` at the nearest microsecond, half away from zero.
+    let us = |ticks: i64| (2 * ticks * 1_000_000 + rate * ticks.signum()) / (2 * rate);
+    // The stream's start and duration, in its ticks, as libavformat reads
+    // them.
+    let timing = |path: &Path| {
+      let input = ffmpeg_next::format::input(path).expect("libavformat opens it");
+      let stream = input.streams().next().expect("a stream");
+      assert_eq!(
+        stream.time_base(),
+        ffmpeg_next::Rational::new(1, i32::try_from(rate).expect("a rate"))
+      );
+      (stream.start_time(), stream.duration())
+    };
+    let shifted_upto = |name: &str, by: i64, chapters: &[Chapter<Ffmpeg>], upto: usize| {
+      let copy = at(&corpus, &format!("o29-{name}.{container}"));
+      let report = written_changed_upto(&source, container, &copy, chapters, upto, |_, p| {
+        let at = p.packet().pts().map(|at| {
+          let at = at
+            .checked_rescale_with(clock, mediaencode::mediaspine::mediatime::Rounding::Nearest)
+            .expect("a sample");
+          Timestamp::new(at.pts() + by, clock)
+        });
+        restamped(p, at, None, None)
+      })
+      .unwrap_or_else(|(nth, error)| panic!("{name}: refused at {nth}: {error:?}"));
+      (copy, report)
+    };
+    let shifted = |name: &str, by: i64, chapters: &[Chapter<Ffmpeg>]| {
+      shifted_upto(name, by, chapters, usize::MAX)
+    };
+    // The source's first packet, before zero: Vorbis's first block,
+    // Opus's pre-skip.
+    let first = ffmpeg_reads(&source).streams[0].packets[0]
+      .pts
+      .map(|Instant(n, d)| i64::try_from(n * i128::from(rate) / d).expect("samples"))
+      .expect("a time");
+    assert!(first < 0, "{container}: the premise: {first}");
+    let (copy, _) = shifted(&format!("{container}-plain"), 0, &[]);
+    assert_eq!(
+      timing(&copy).0,
+      0,
+      "{container}: the stream's start, as libavformat reads it"
+    );
+    // A second later: Vorbis's start at its first packet's, Opus's that and
+    // the pre-skip — a second; and the duration.
+    let (copy, _) = shifted(&format!("{container}-second"), rate, &[]);
+    let (start, duration) = timing(&copy);
+    assert_eq!(
+      start,
+      if container == "opus" {
+        rate
+      } else {
+        rate + first
+      },
+      "{container}: the stream's start, as libavformat reads it"
+    );
+    if container == "opus" {
+      // libavformat's duration of an Opus stream is its last position's
+      // whole time, the start not taken off: the file ends that start past
+      // the end of its samples — not at their end, a second sooner.
+      let (summed, last) = (ms_of(us(start) + us(duration)), ms_of(us(duration)));
+      assert_eq!(summed - last, 1000, "the premise: a second apart");
+      for (name, end, reported) in [("summed", summed, vec![]), ("last", last, vec![1])] {
+        let name = format!("{container}-{name}");
+        let (copy, report) = shifted(
+          &name,
+          rate,
+          &[chapter(0, 0, 100, "A"), chapter(1, 100, end, "B")],
+        );
+        assert_eq!(timing(&copy), (start, duration), "{name}: the premise");
+        assert_eq!(ms_of(file_end(&copy)), summed, "{name}: FFmpeg's sum");
+        assert_eq!(spans(&report), reported, "{name}");
+        let read = chapters_read(&copy);
+        assert!(
+          read.contains(&(Some("B".into()), 100, summed)),
+          "{name}: {read:?}"
+        );
+      }
+      continue;
+    }
+    // The first start after that whose sum and whole round apart.
+    let shift = (0..rate)
+      .find(|&k| {
+        let s = start + k;
+        ms_of(us(s) + us(duration)) != ms_of(us(s + duration))
+      })
+      .expect("a start whose end rounds apart");
+    let (s, d) = (start + shift, duration);
+    let (summed, once) = (ms_of(us(s) + us(d)), ms_of(us(s + d)));
+    for (name, end, reported) in [("summed", summed, vec![]), ("once", once, vec![1])] {
+      let name = format!("{container}-{name}");
+      let (copy, report) = shifted(
+        &name,
+        rate + shift,
+        &[chapter(0, 0, 1000, "A"), chapter(1, 1000, end, "B")],
+      );
+      assert_eq!(timing(&copy), (s, d), "{name}: the premise");
+      assert_eq!(ms_of(file_end(&copy)), summed, "{name}: FFmpeg's sum");
+      assert_eq!(spans(&report), reported, "{name}: {s} {d}");
+      let read = chapters_read(&copy);
+      assert!(
+        read.contains(&(Some("B".into()), 1000, summed)),
+        "{name}: {read:?}"
+      );
+    }
+
+    // Before zero: libavformat starts the Vorbis stream at zero, its
+    // duration from there. Of the streams of the source's first packets
+    // restamped to start before zero — no further than the first packet's
+    // samples, which end where its page's position states — the first
+    // whose end summed from zero and summed from its start round apart.
+    let read = ffmpeg_reads(&source).streams[0].packets.clone();
+    let samples =
+      |Instant(n, d): Instant| i64::try_from(n * i128::from(rate) / d).expect("samples");
+    let ends: Vec<i64> = read
+      .iter()
+      .map(|p| samples(p.pts.expect("a time")) + samples(p.duration.expect("a duration")) - first)
+      .collect();
+    let earliest = samples(read[0].duration.expect("a duration"));
+    let (upto, s, last) = (read.len() / 2..=read.len())
+      .rev()
+      .flat_map(|upto| (1..=earliest).map(move |before| (upto, -before)))
+      .map(|(upto, s)| (upto, s, s + ends[upto - 1]))
+      .find(|&(_, s, last)| ms_of(us(last)) != ms_of(us(s) + us(last - s)))
+      .expect("a start before zero whose end sums apart");
+    let (read_end, before) = (ms_of(us(last)), ms_of(us(s) + us(last - s)));
+    for (name, end, reported) in [("zero", read_end, vec![]), ("before-zero", before, vec![1])] {
+      let name = format!("{container}-{name}");
+      let (copy, report) = shifted_upto(
+        &name,
+        s - first,
+        &[chapter(0, 0, 100, "A"), chapter(1, 100, end, "B")],
+        upto,
+      );
+      assert_eq!(timing(&copy), (0, last), "{name}: the premise, {s} {upto}");
+      assert_eq!(ms_of(file_end(&copy)), read_end, "{name}: FFmpeg's sum");
+      assert_eq!(spans(&report), reported, "{name}: {s} {last}");
+      let read_back = chapters_read(&copy);
+      assert!(
+        read_back.contains(&(Some("B".into()), 100, read_end)),
+        "{name}: {read_back:?}"
+      );
+    }
+  }
+
+  // libopus's packets restamped 3 ms before each 20 ms, held to the
+  // finish (O25, O27): the stream's start is the first packet held's,
+  // 144 samples before zero — 168 with the pre-skip, which libavformat
+  // reads — and the file ends that past the last position.
+  let libopus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opus/libopus-312.mkv");
+  let n = read_source(&libopus).2.len();
+  let held = |name: &str, chapters: &[Chapter<Ffmpeg>]| {
+    let copy = at(&corpus, &format!("o29-held-{name}.opus"));
+    let report = written_changed_with(&libopus, "opus", &copy, chapters, |nth, p| {
+      let duration = (nth + 1 != n).then(|| ms(20));
+      let trim = (nth == 0).then_some(None);
+      restamped(p, Some(ms(20 * nth as i64 - 3)), Some(duration), trim)
+    })
+    .unwrap_or_else(|(nth, error)| panic!("{name}: refused at {nth}: {error:?}"));
+    (copy, report)
+  };
+  let (plain, _) = held("plain", &[]);
+  let end = ms_of(file_end(&plain));
+  let (copy, report) = held(
+    "chapters",
+    &[chapter(0, 0, 100, "A"), chapter(1, 100, end, "B")],
+  );
+  assert_eq!(spans(&report), [] as [usize; 0], "held");
+  assert!(
+    chapters_read(&copy).contains(&(Some("B".into()), 100, end)),
+    "held: {:?}",
+    chapters_read(&copy)
+  );
+
+  // VP8 at 30000/1001 frames a second, its every frame 30 later — 1001
+  // ms, on its clock: libavformat starts the stream there, its duration
+  // the last position's time less that start (`oggparsevp8.c` 126–129),
+  // the file ending at the last frame's end.
+  if has_vp8() {
+    let mkv = at(&corpus, "o29-vp8.mkv");
+    ffmpeg(&[
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc=size=64x48:rate=30000/1001:duration=1",
+      "-c:v",
+      "libvpx",
+      "-b:v",
+      "200k",
+      text(&mkv),
+    ]);
+    let later = |name: &str, chapters: &[Chapter<Ffmpeg>]| {
+      let copy = at(&corpus, &format!("o29-vp8-{name}.ogv"));
+      let (table, _, timed) = read_source(&mkv);
+      let (mut muxer, _) = FfmpegOwnedMuxer::open(
+        File::create(&copy).expect("create"),
+        ContainerName::new("ogv"),
+        table,
+        chapters,
+        PacketLimits::default(),
+      )
+      .expect("the table is one the container holds");
+      for packet in timed {
+        let DemuxedPacket::Video(p) = packet else {
+          panic!("a video source")
+        };
+        muxer
+          .write_video(nudged_frame(p, 1001))
+          .unwrap_or_else(|error| panic!("{name}: {:?}", error.map_packet(drop)));
+      }
+      let (_, report) = muxer.finish_into_sink().expect("finished");
+      (copy, report)
+    };
+    let (plain, _) = later("plain", &[]);
+    let input = ffmpeg_next::format::input(&plain).expect("libavformat opens it");
+    let stream = input.streams().next().expect("a stream");
+    assert_eq!(
+      (stream.start_time(), stream.time_base()),
+      (30, ffmpeg_next::Rational::new(1001, 30_000)),
+      "the premise: the first frame 30 frames later"
+    );
+    let end = ms_of(file_end(&plain));
+    assert_eq!(
+      end, 2002,
+      "the premise: two seconds of frames' time, ending at the last's end"
+    );
+    let (copy, report) = later(
+      "chapters",
+      &[chapter(0, 0, 100, "A"), chapter(1, 100, end, "B")],
+    );
+    assert_eq!(spans(&report), [] as [usize; 0], "vp8");
+    assert!(
+      chapters_read(&copy).contains(&(Some("B".into()), 100, end)),
+      "vp8: {:?}",
+      chapters_read(&copy)
+    );
+  }
+
+  // Controls: each codec, its last chapter at the end libavformat reads.
+  for (source, container) in [
+    (encoded_ms_mkv(&corpus, "flac", "o29-flac.mkv"), "oga"),
+    (theora_fixture(), "ogv"),
+    (vp8_vorbis_ogv(&corpus), "ogv"),
+    (vorbis, "ogg"),
+    (opus, "opus"),
+  ] {
+    let name = source
+      .file_stem()
+      .expect("a name")
+      .to_string_lossy()
+      .into_owned();
+    let plain = at(&corpus, &format!("o29-{name}-plain.{container}"));
+    remux(&source, container, &plain, &Wiring::default());
+    let end = ms_of(file_end(&plain));
+    let table = vec![chapter(0, 0, 100, "A"), chapter(1, 100, end, "B")];
+    let copy = at(&corpus, &format!("o29-{name}-chapters.{container}"));
+    let report = remux(
+      &source,
+      container,
+      &copy,
+      &Wiring {
+        chapters: Some({
+          let table = table.clone();
+          Box::new(move |chapters| *chapters = table.clone())
+        }),
+        ..Wiring::default()
+      },
+    );
+    assert_eq!(spans(&report), [] as [usize; 0], "{name}");
+    assert!(
+      chapters_read(&copy).contains(&(Some("B".into()), 100, end)),
+      "{name}: {:?}",
+      chapters_read(&copy)
+    );
+  }
 }

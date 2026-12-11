@@ -44,7 +44,10 @@ crate moves only when it changes.
   as FFmpeg's `-c copy` rescales it, is written at the count, as its
   samples, mid-stream or at the end, and reported once a track with the
   largest move, in the stream's samples (`Uncarried::TimesMoved`, new;
-  MPEG audio's alike, kept apart from `Rewrite::Timeline`); a time
+  MPEG audio's times and durations alike, kept apart from
+  `Rewrite::Timeline` and `Rewrite::Durations`) — one that lands on the
+  count's own sample, of a clock finer than the samples, agrees and
+  moves nothing; a time
   further off is refused by name
   (oggoat's `Gap` or `Overlap`, or `FfmpegMuxRefusal::ClockInexact`, new,
   of a time on no tick of the stream's clock), a video frame's off its
@@ -52,13 +55,16 @@ crate moves only when it changes.
   tick short of its samples, no skip side data stating it as a trim, is
   refused at its packet (`OggPacketRule::DurationDisagrees`), but a
   stream's first's, which the writer judges by its place, whatever the
-  clock; a packet the stream cannot place is refused by the rule its
+  clock; side data that discards all of a packet's samples discards
+  them, as FFmpeg's decoders take it, and one past them none; a packet the stream cannot place is refused by the rule its
   place breaks before its duration is judged (a cut FLAC stream,
   `FlacStartsElsewhere`); a stream a reader numbers otherwise
   than the table is reported (`Uncarried::StreamOrder`, new); each
   chapter's end is read back as FFmpeg's `compute_chapters_end` reads it
-  — the next start by start, the last the file's end as each stream's
-  last position reads back — and every chapter whose span so differs
+  — the next start by start, the last the file's end as FFmpeg sums it,
+  each stream's start and its duration — its last position's time, less
+  that start where the mapping's reader takes it off, Opus's not —
+  rounded to the microsecond apart — and every chapter whose span so differs
   from the table's is reported at `finish` (`Uncarried::ChapterSpan`),
   the libopus fixture committed with how it was made; a track's coded side data —
   replay gain among it — is reported by kind, not written

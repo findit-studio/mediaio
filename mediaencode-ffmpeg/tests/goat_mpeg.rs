@@ -1939,6 +1939,20 @@ fn write_in_millis(
   target: &Path,
   nudges: &[(usize, i64)],
 ) -> (MuxReport, Vec<InMillis>) {
+  let nudges: Vec<_> = nudges.iter().map(|&(at, by)| (at, by, 0)).collect();
+  write_in(source, target, millis(), &nudges)
+}
+
+/// [`write_in_millis`] in ticks of `clock`, each frame `nudges` names
+/// `(frame, start, duration)` with its time moved by `start` ticks and
+/// its duration by `duration`: the report, and each frame's times as
+/// written, in those ticks.
+fn write_in(
+  source: &Path,
+  target: &Path,
+  clock: Timebase,
+  nudges: &[(usize, i64, i64)],
+) -> (MuxReport, Vec<InMillis>) {
   use mediaencode::mediaspine::mediatime::Rounding;
   let (table, _, audio) = read_source(source);
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
@@ -1953,22 +1967,22 @@ fn write_in_millis(
   let mut written = Vec::new();
   for (nth, packet) in audio.into_iter().enumerate() {
     let (track, p) = packet.into_parts();
-    let by = nudges
+    let (by, stretched) = nudges
       .iter()
-      .find(|&&(at, _)| at == nth)
-      .map_or(0, |&(_, by)| by);
-    let in_ms = |time: Option<Timestamp>, by: i64| {
+      .find(|&&(at, ..)| at == nth)
+      .map_or((0, 0), |&(_, by, stretched)| (by, stretched));
+    let in_ticks = |time: Option<Timestamp>, by: i64| {
       time.map(|time| {
-        let ms = time
-          .checked_rescale_with(millis(), Rounding::Nearest)
-          .expect("a millisecond");
-        Timestamp::new(ms.pts() + by, millis())
+        let ticks = time
+          .checked_rescale_with(clock, Rounding::Nearest)
+          .expect("a tick");
+        Timestamp::new(ticks.pts() + by, clock)
       })
     };
     let (pts, dts, duration) = (
-      in_ms(p.pts(), by),
-      in_ms(p.dts(), by),
-      in_ms(p.duration(), 0),
+      in_ticks(p.pts(), by),
+      in_ticks(p.dts(), by),
+      in_ticks(p.duration(), stretched),
     );
     let trim = p
       .extra()
@@ -2002,9 +2016,19 @@ fn write_in_millis(
 /// frame from zero at 44.1 kHz: its time's nearest sample — half away
 /// from zero — less the samples before it.
 fn moved_from(written: &[InMillis], nth: usize) -> i64 {
-  let ms = written[nth].0.expect("a time");
-  let samples = (2 * ms * 441 + 10 * ms.signum()) / 20;
-  samples - 1152 * i64::try_from(nth).expect("a place")
+  moved_in(written, nth, 1000)
+}
+
+/// [`moved_from`] of times in ticks of `1/per_second`.
+fn moved_in(written: &[InMillis], nth: usize, per_second: i64) -> i64 {
+  nearest_sample(written[nth].0.expect("a time"), per_second)
+    - 1152 * i64::try_from(nth).expect("a place")
+}
+
+/// `ticks` of `1/per_second` at the nearest sample of 44.1 kHz, half away
+/// from zero.
+fn nearest_sample(ticks: i64, per_second: i64) -> i64 {
+  (2 * ticks * 44_100 + per_second * ticks.signum()) / (2 * per_second)
 }
 
 /// The moves of times reported ([`Uncarried::TimesMoved`]), each in
@@ -2040,7 +2064,9 @@ fn moves(report: &MuxReport) -> Vec<i64> {
 /// by name ([`Rewrite::Timeline`]); one a millisecond off, within a tick,
 /// reported as a move ([`Uncarried::TimesMoved`]) with its sample's
 /// distance from the count, the furthest of two kept whichever comes
-/// first; the law's own judge, a millisecond off, caught. And a source of FFmpeg's own whose
+/// first, the first of two as far, before or after a frame off its place, the frames written as
+/// they are; the law's own judge, a millisecond off, caught. And a
+/// source of FFmpeg's own whose
 /// times FFmpeg's MP3 reader does not read back: LAME's MP3 encoded into
 /// Matroska, its first frame at -25 ms — before zero, by the encoder's
 /// delay — which the MP3 reader reads at zero, its delay a skip:
@@ -2054,16 +2080,7 @@ fn m10_a_millisecond_clock_over_44100_is_written_by_the_samples() {
   if !tools("libmp3lame") {
     return;
   }
-  let source = at(&corpus, "m10-source.mp3");
-  ffmpeg(&[
-    "-f",
-    "lavfi",
-    "-i",
-    "sine=frequency=330:sample_rate=44100:duration=1.21",
-    "-c:a",
-    "libmp3lame",
-    text(&source),
-  ]);
+  let source = m10_source(&corpus);
   let copy = at(&corpus, "m10.mp3");
   let (report, written) = write_in_millis(&source, &copy, &[]);
   assert!(report.is_empty(), "{report:?}");
@@ -2107,20 +2124,62 @@ fn m10_a_millisecond_clock_over_44100_is_written_by_the_samples() {
       "{by}: {report:?}"
     );
   }
-  // The furthest move kept, whichever comes first: frame 12 a
-  // millisecond late, frame 20 one early, further from its count.
-  let (_, written) = write_in_millis(&source, &at(&corpus, "m10-two.mp3"), &[(12, 1), (20, -1)]);
-  let (near, far) = (moved_from(&written, 12), moved_from(&written, 20));
+  // The furthest move kept, whichever comes first: of frames 12 and 20,
+  // one a millisecond late and the other one early, the furthest from
+  // its count is frame 12 early and frame 20 early.
+  let control = std::fs::read(&copy).expect("the copy");
+  let (_, nudged) = write_in_millis(&source, &at(&corpus, "m10-two.mp3"), &[(12, 1), (20, -1)]);
+  let (later_12, earlier_20) = (moved_from(&nudged, 12), moved_from(&nudged, 20));
+  let (_, nudged) = write_in_millis(&source, &at(&corpus, "m10-two.mp3"), &[(12, -1), (20, 1)]);
+  let (earlier_12, later_20) = (moved_from(&nudged, 12), moved_from(&nudged, 20));
   assert!(
-    far.unsigned_abs() > near.unsigned_abs(),
-    "the premise: {near} {far}"
+    earlier_12.unsigned_abs() > later_20.unsigned_abs()
+      && earlier_20.unsigned_abs() > later_12.unsigned_abs(),
+    "the premise: frame 12 {earlier_12} {later_12}, frame 20 {earlier_20} {later_20}"
   );
+  // Two as far, a frame a millisecond late and a later one a millisecond
+  // early: the first kept, whichever way it went.
   for (name, nudges) in [
-    ("m10-near-first", [(12, 1), (20, -1)]),
-    ("m10-far-first", [(20, -1), (12, 1)]),
+    ("m10-tied", [(4, 1), (37, -1)]),
+    ("m10-tied-swapped", [(4, -1), (45, 1)]),
   ] {
-    let (report, _) = write_in_millis(&source, &at(&corpus, &format!("{name}.mp3")), &nudges);
-    assert_eq!(moves(&report), [far], "{name}: {report:?}");
+    let (report, written) = write_in_millis(&source, &at(&corpus, &format!("{name}.mp3")), &nudges);
+    let (first, later) = (
+      moved_from(&written, nudges[0].0),
+      moved_from(&written, nudges[1].0),
+    );
+    assert!(
+      first == -later && first != 0,
+      "the premise: {name} {first} {later}"
+    );
+    assert_eq!(moves(&report), [first], "{name}: {report:?}");
+  }
+  // Then, with a frame off its place before or after them — further than
+  // a tick, reported as such — the moves of the others still reported.
+  for (name, nudges, rewritten, furthest) in [
+    ("m10-far-first", vec![(12, -1), (20, 1)], vec![], earlier_12),
+    ("m10-far-last", vec![(12, 1), (20, -1)], vec![], earlier_20),
+    (
+      "m10-off-then-moved",
+      vec![(5, -5), (12, 1)],
+      vec![Rewrite::Timeline],
+      later_12,
+    ),
+    (
+      "m10-moved-then-off",
+      vec![(12, -1), (30, 5)],
+      vec![Rewrite::Timeline],
+      earlier_12,
+    ),
+  ] {
+    let copy = at(&corpus, &format!("{name}.mp3"));
+    let (report, _) = write_in_millis(&source, &copy, &nudges);
+    assert_eq!(rewrites(&report), rewritten, "{name}: {report:?}");
+    assert_eq!(moves(&report), [furthest], "{name}: {report:?}");
+    assert!(
+      std::fs::read(&copy).expect("the copy") == control,
+      "{name}: the frames written as they are"
+    );
   }
 
   // Control, of FFmpeg's own: MP3 encoded into Matroska, read from -25 ms.
@@ -3353,4 +3412,190 @@ fn m17_the_report_is_what_ffmpeg_reads_back_otherwise() {
   assert_eq!(first(&copy).0, Some(Instant(0, 1)));
   assert_eq!(first(&copy).1.map(|(skip, _)| skip), Some(1105));
   assert_eq!(mpg123::reads(&copy).length, 57_330, "every sample encoded");
+}
+
+/// LAME's MP3 of 1.21 s of a sine at 44.1 kHz.
+fn m10_source(corpus: &Corpus) -> PathBuf {
+  let source = at(corpus, "m10-source.mp3");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=1.21",
+    "-c:a",
+    "libmp3lame",
+    text(&source),
+  ]);
+  source
+}
+
+/// **M18 — a duration within a tick of its frame's samples is written as
+/// them, a move.** LAME's MP3 (M10's), its times and durations in
+/// milliseconds: frame 12's duration a millisecond long or short — within
+/// a tick of the track's clock of its 1152 samples, as FFmpeg's stream
+/// copy rounds one — is written as the frame is, the bytes those of the
+/// stream unmoved, and reported in the stream's one line of moves
+/// ([`Uncarried::TimesMoved`]): the duration's nearest sample less 1152,
+/// not as a duration not kept. The last frame, its side data discarding
+/// 830 of its samples: a duration of the 322 it keeps agrees, one a
+/// millisecond off them a move of them, and one a millisecond off the
+/// whole frame's a move of that. With a time's move a millisecond the
+/// other way, the furthest of the two; of one frame's time and duration
+/// moved as far, the time's.
+///
+/// Controls: two milliseconds long or short — further than a tick —
+/// reported as a duration not kept ([`Rewrite::Durations`]), and no
+/// move.
+#[test]
+fn m18_a_duration_within_a_tick_is_written_by_its_samples() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = m10_source(&corpus);
+  let copy = at(&corpus, "m18.mp3");
+  let (report, written) = write_in_millis(&source, &copy, &[]);
+  assert!(report.is_empty(), "{report:?}");
+  let control = std::fs::read(&copy).expect("the copy");
+  // A frame's duration a millisecond long or short — within a tick of its
+  // 1152 samples — written as its samples, a move, as its time's is: of
+  // the frame's samples, its duration's nearest sample less 1152; two
+  // milliseconds off reported as a duration not kept.
+  let nearest_ms = |ms: i64| nearest_sample(ms, 1000);
+  let stated = written[12].1.expect("a duration");
+  assert_eq!(stated, 26, "the premise: 1152 samples at the millisecond");
+  for by in [1, -1] {
+    let copy = at(&corpus, &format!("m18-duration{by}.mp3"));
+    let nudges: Vec<_> = [(12, 0, by)].into();
+    let (report, _) = write_in(&source, &copy, millis(), &nudges);
+    assert_eq!(rewrites(&report), [], "{by}: {report:?}");
+    assert_eq!(
+      moves(&report),
+      [nearest_ms(stated + by) - 1152],
+      "{by}: {report:?}"
+    );
+    assert!(
+      std::fs::read(&copy).expect("the copy") == control,
+      "{by}: the frames written as they are"
+    );
+  }
+  for by in [2, -2] {
+    let nudges: Vec<_> = [(12, 0, by)].into();
+    let (report, _) = write_in(
+      &source,
+      &at(&corpus, &format!("m18-duration{by}.mp3")),
+      millis(),
+      &nudges,
+    );
+    assert_eq!(rewrites(&report), [Rewrite::Durations], "{by}: {report:?}");
+    assert_eq!(moves(&report), [], "{by}: {report:?}");
+  }
+  // The last frame, its side data discarding 830 of its samples beside a
+  // duration of the whole: a duration of the 322 it keeps agrees, and one
+  // a millisecond off them is a move of those.
+  let last = written.len() - 1;
+  let (Some(whole), Some((_, discard))) = (written[last].1, written[last].2) else {
+    panic!(
+      "the premise: a last frame that discards, {:?}",
+      written[last]
+    );
+  };
+  let kept = 1152 - i64::from(discard);
+  assert_eq!((whole, kept), (26, 322), "the premise");
+  for (ms, moved) in [
+    (7, None),
+    (8, Some(nearest_ms(8) - kept)),
+    (6, Some(nearest_ms(6) - kept)),
+    (27, Some(nearest_ms(27) - 1152)),
+  ] {
+    let copy = at(&corpus, &format!("m18-last-{ms}.mp3"));
+    let (report, _) = write_in(&source, &copy, millis(), &[(last, 0, ms - whole)]);
+    assert_eq!(rewrites(&report), [], "{ms}: {report:?}");
+    assert_eq!(moves(&report), Vec::from_iter(moved), "{ms}: {report:?}");
+    assert!(
+      std::fs::read(&copy).expect("the copy") == control,
+      "{ms}: the frames written as they are"
+    );
+  }
+
+  // A frame's time and its duration moved as far, 49 samples each way:
+  // the time's kept, as it comes first.
+  let (report, nudged) = write_in(
+    &source,
+    &at(&corpus, "m18-tied.mp3"),
+    millis(),
+    &[(40, 1, -1)],
+  );
+  let (time, duration) = (moved_from(&nudged, 40), nearest_ms(stated - 1) - 1152);
+  assert!(
+    time == -duration && time != 0,
+    "the premise: {time} {duration}"
+  );
+  assert_eq!(moves(&report), [time], "{report:?}");
+
+  // And the move of a time and of a duration together, the furthest.
+  let (report, _) = write_in(
+    &source,
+    &at(&corpus, "m18-both.mp3"),
+    millis(),
+    &[(12, 1, 0), (20, 0, -1)],
+  );
+  assert_eq!(
+    moves(&report),
+    [nearest_ms(stated - 1) - 1152],
+    "{report:?}"
+  );
+}
+
+/// **M19 — a time a tick off, on a clock finer than a sample, that lands
+/// on the count's own sample agrees.** LAME's MP3 (M10's), its every time
+/// and duration in ticks of 90 kHz — MPEG-TS's clock, half a sample a
+/// tick: written whole, nothing reported. Frame 1 a tick late or early,
+/// and frame 12 a tick late, each land on the sample the count does: a
+/// reader of the samples reads it back as the count, so it agrees — no
+/// move reported ([`Uncarried::TimesMoved`]), nothing else either.
+///
+/// Frame 12's duration a tick long or short lands on its own 1152 samples:
+/// nothing reported.
+///
+/// Control: frame 12 a tick early lands on the sample before the count's
+/// — a move of one sample, reported.
+#[test]
+fn m19_a_tick_finer_than_a_sample_that_lands_on_the_count_agrees() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let source = m10_source(&corpus);
+  // A clock finer than a sample — MPEG-TS's 90 kHz: a time a tick off
+  // that lands on the sample the count does reads back as the count, so
+  // it agrees, and no move is reported; one that lands on the next is.
+  let ts = Timebase::new(1, core::num::NonZeroI32::new(90_000).expect("a rate"));
+  let (report, _) = write_in(&source, &at(&corpus, "m19-90k.mp3"), ts, &[]);
+  assert!(report.is_empty(), "{report:?}");
+  // A duration a tick long or short lands on the frame's own 1152.
+  for by in [1, -1] {
+    let copy = at(&corpus, &format!("m19-90k-duration{by:+}.mp3"));
+    let (report, written) = write_in(&source, &copy, ts, &[(12, 0, by)]);
+    let stated = written[12].1.expect("a duration");
+    assert_eq!(
+      nearest_sample(stated, 90_000),
+      1152,
+      "the premise: {stated}"
+    );
+    assert!(report.is_empty(), "{by:+}: {report:?}");
+  }
+  for (nth, by) in [(1, 1), (1, -1), (12, 1), (12, -1)] {
+    let copy = at(&corpus, &format!("m19-90k-{nth}{by:+}.mp3"));
+    let (report, written) = write_in(&source, &copy, ts, &[(nth, by, 0)]);
+    let moved = moved_in(&written, nth, 90_000);
+    let expected: Vec<i64> = (moved != 0).then_some(moved).into_iter().collect();
+    assert_eq!(moves(&report), expected, "{nth} {by:+}: {report:?}");
+    assert_eq!(rewrites(&report), [], "{nth} {by:+}: {report:?}");
+    if (nth, by) == (12, -1) {
+      assert_eq!(moved, -1, "the premise: the sample before the count");
+    } else {
+      assert_eq!(moved, 0, "the premise: the count's own sample");
+    }
+  }
 }
