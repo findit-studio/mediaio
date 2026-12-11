@@ -29,7 +29,8 @@ use mediaencode::{
 };
 use mediaencode_ffmpeg::{
   CodedSideDataReadBack, ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MuxOpenError,
-  MuxReport, OggLoss, OggOpenRule, OggPacketRule, OggRule, OutputError, Uncarried,
+  MuxReport, MuxStage, OggEndRule, OggHeaderRule, OggLoss, OggOpenRule, OggPacketRule, OggRule,
+  OutputError, Uncarried,
 };
 use mediaio_ffmpeg::{CodecTicket, FfmpegBytes, PacketLimits};
 use smol_bytes::Utf8Bytes;
@@ -2965,11 +2966,14 @@ fn reparamed(
 /// nothing is written.** Over the Theora fixture's one track: described
 /// as data while its ticket is video ([`MuxOpenError::MediaTypeMismatch`]);
 /// of a kind no backend named ([`MuxOpenError::UnknownTrackKind`]); and a
-/// frame rate of `2^31` frames a second, which no clock of 32-bit terms
-/// counts ([`MuxOpenError::ConfigurationInvalid`]).
+/// frame rate of `2^31` frames a second, which reduces to no clock of
+/// 32-bit terms, refused by oggoat by name
+/// ([`OggHeaderRule::FrameRateUnrepresentable`]).
 ///
-/// Controls: the table as read opens; and a frame rate of `2^31 - 1`
-/// frames, the most a clock counts, opens.
+/// Controls: the table as read opens; a frame rate of `2^31 - 1`
+/// frames, the most a clock counts, opens; and one of `2^31 + 2` frames
+/// every 2 seconds, past 31 bits and reducing within them, opens (O34
+/// writes it).
 #[test]
 fn o19_a_table_ogg_cannot_open_is_refused_by_name() {
   use mediaencode::mediaspine::demuxer::{DataTrackParams, TrackParams, UnknownTrackParams};
@@ -2989,31 +2993,15 @@ fn o19_a_table_ogg_cannot_open_is_refused_by_name() {
     .map(drop);
     (opened, std::fs::metadata(&target).expect("the file").len())
   };
-  // The identification header's frame rate, `FRN` frames every `FRD`
-  // seconds, set to `frames` frames.
-  let rated = |frames: u32| {
-    move |table: &mut Table| {
-      let mut extradata = match table[0].extradata() {
-        Some(bytes) => bytes.as_ref().to_vec(),
-        None => table[0].side_data().extradata().to_vec(),
-      };
-      let at = extradata
-        .windows(7)
-        .position(|window| window == b"\x80theora")
-        .expect("the identification header");
-      extradata[at + 22..at + 26].copy_from_slice(&frames.to_be_bytes());
-      extradata[at + 26..at + 30].copy_from_slice(&1u32.to_be_bytes());
-      table[0].set_extradata(Some(
-        FfmpegBytes::try_copy_from_slice(&extradata).expect("a copy"),
-      ));
-    }
-  };
+  let rated = theora_rated;
 
   // Controls.
   let (opened, _) = open("o19.ogv", &|_| {});
   opened.expect("the table as read opens");
-  let (opened, _) = open("o19-most.ogv", &rated(i32::MAX as u32));
+  let (opened, _) = open("o19-most.ogv", &rated(i32::MAX as u32, 1));
   opened.expect("a clock of 2^31 - 1 ticks a second opens");
+  let (opened, _) = open("o19-reduced.ogv", &rated((1 << 31) + 2, 2));
+  opened.expect("a clock past 31 bits that reduces within them opens");
 
   let (refused, bytes) = open("o19-data.ogv", &|table| {
     let row = table.remove(0);
@@ -3043,11 +3031,17 @@ fn o19_a_table_ogg_cannot_open_is_refused_by_name() {
   );
   assert_eq!(bytes, 0, "nothing written");
 
-  let (refused, bytes) = open("o19-rate.ogv", &rated(1 << 31));
+  let (refused, bytes) = open("o19-rate.ogv", &rated(1 << 31, 1));
   assert!(
     matches!(
       refused,
-      Err(MuxOpenError::ConfigurationInvalid { track, .. }) if track.get() == 0
+      Err(MuxOpenError::Ogg {
+        track: Some(track),
+        rule: OggOpenRule::Header(OggHeaderRule::FrameRateUnrepresentable {
+          numerator: 2_147_483_648,
+          denominator: 1,
+        }),
+      }) if track.get() == 0
     ),
     "{refused:?}"
   );
@@ -3459,7 +3453,27 @@ fn written_from_nudged(
     MuxError<mediaencode_ffmpeg::MuxFault, FfmpegMuxRefusal, ()>,
   ),
 > {
-  let (table, _, timed) = read_source(source);
+  written_from_table(source, container, target, from, nudges, &|_| {})
+}
+
+/// [`written_from_nudged`], the table changed by `change` before the
+/// open.
+fn written_from_table(
+  source: &Path,
+  container: &str,
+  target: &Path,
+  from: usize,
+  nudges: &[(usize, i64)],
+  change: &dyn Fn(&mut Table),
+) -> Result<
+  MuxReport,
+  (
+    usize,
+    MuxError<mediaencode_ffmpeg::MuxFault, FfmpegMuxRefusal, ()>,
+  ),
+> {
+  let (mut table, _, timed) = read_source(source);
+  change(&mut table);
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
     File::create(target).expect("create"),
     ContainerName::new(container),
@@ -4222,7 +4236,10 @@ fn o23_a_duration_within_a_tick_is_written_by_its_samples() {
     let copy = at(&corpus, &name);
     let offered = offered_ms(&cut);
     let (_, last_ms) = *offered.last().expect("packets");
-    let report = written_from(&cut, "oga", &copy, 0, None)
+    // FFmpeg's cut keeps the whole stream's STREAMINFO, which a stream
+    // cut short is refused at the finish for (O33): restated to a length
+    // not known.
+    let report = written_from_table(&cut, "oga", &copy, 0, &[], &flac_restated(0, false))
       .unwrap_or_else(|(nth, error)| panic!("{name}: packet {nth}: {error:?}"));
     let read = ffmpeg_reads(&copy);
     let packets = &read.streams[0].packets;
@@ -4929,6 +4946,8 @@ fn o27_the_furthest_move_wherever_it_was_made() {
 /// the 10th cut to nothing: the 11th refused, naming the 10th, its
 /// packets held written up to it.
 ///
+/// The packet cut to nothing is reported ([`OggLoss::CutToNoSample`]).
+///
 /// Control: a discard of one past the block, read by no decoder: written
 /// whole, as FFmpeg reads the source.
 #[test]
@@ -4956,7 +4975,8 @@ fn o28_a_discard_of_all_its_samples_presents_none() {
       }
     };
     let control_path = at(&corpus, &format!("o28-{name}-control.{container}"));
-    written_changed(&source, container, &control_path, |_, p| p).expect("control");
+    let control_report =
+      written_changed(&source, container, &control_path, |_, p| p).expect("control");
     let control = ffmpeg_reads(&control_path).streams[0].packets.clone();
     assert_eq!(
       control[n - 2].duration,
@@ -4969,8 +4989,21 @@ fn o28_a_discard_of_all_its_samples_presents_none() {
     assert_eq!(per, rate, "{name}: in samples");
 
     let copy = at(&corpus, &format!("o28-{name}-last.{container}"));
-    written_changed(&source, container, &copy, whole(n - 1, block))
+    let report = written_changed(&source, container, &copy, whole(n - 1, block))
       .unwrap_or_else(|(nth, error)| panic!("{name}: refused at {nth}: {error:?}"));
+    // oggoat reports the packet cut to nothing, and the duration
+    // libavformat hands it over with.
+    let cut = Uncarried::Ogg {
+      track: TrackIndex::new(0),
+      loss: OggLoss::CutToNoSample,
+    };
+    assert!(
+      !control_report.uncarried().contains(&cut),
+      "{name}: the control: {control_report:?}"
+    );
+    let mut expected_report = control_report.uncarried().to_vec();
+    expected_report.push(cut);
+    assert_eq!(report.uncarried(), expected_report, "{name}: reported");
     let read = ffmpeg_reads(&copy).streams[0].packets.clone();
     assert_eq!(read.len(), n, "{name}: every packet");
     // Vorbis's reader gives it none; Opus's, by its own convention, one
@@ -5965,4 +5998,304 @@ fn o32_opus_from_mpegts_is_written_from_its_first_packets_nearest_sample() {
       "mpegts {nth}: within a tick of its time in the TS file"
     );
   }
+}
+
+/// The Theora track's identification header restated to `frames` frames
+/// every `seconds` seconds (`FRN`, `FRD`).
+fn theora_rated(frames: u32, seconds: u32) -> impl Fn(&mut Table) {
+  move |table: &mut Table| {
+    let mut extradata = match table[0].extradata() {
+      Some(bytes) => bytes.as_ref().to_vec(),
+      None => table[0].side_data().extradata().to_vec(),
+    };
+    let at = theora_rate_at(&extradata);
+    extradata[at..at + 4].copy_from_slice(&frames.to_be_bytes());
+    extradata[at + 4..at + 8].copy_from_slice(&seconds.to_be_bytes());
+    table[0].set_extradata(Some(
+      FfmpegBytes::try_copy_from_slice(&extradata).expect("a copy"),
+    ));
+  }
+}
+
+/// Where the frame rate of the first Theora identification header in
+/// `bytes` lies: its `FRN`, then its `FRD`.
+fn theora_rate_at(bytes: &[u8]) -> usize {
+  bytes
+    .windows(7)
+    .position(|window| window == b"\x80theora")
+    .expect("the identification header")
+    + 22
+}
+
+/// The FLAC track's STREAMINFO restated to `total` samples — zero, a
+/// length not known — its MD5 zeroed, which states it is not known,
+/// unless `keep_md5`: as oggoat's `flac::StreamInfo::with_total_samples`
+/// restates a block.
+fn flac_restated(total: u64, keep_md5: bool) -> impl Fn(&mut Table) {
+  move |table: &mut Table| {
+    let mut extradata = match table[0].extradata() {
+      Some(bytes) => bytes.as_ref().to_vec(),
+      None => table[0].side_data().extradata().to_vec(),
+    };
+    let block = flac_block(&mut extradata);
+    // The 36 bits of the total: the low nibble of byte 13, then 14–17.
+    block[13] = (block[13] & 0xf0) | ((total >> 32) & 0x0f) as u8;
+    block[14..18].copy_from_slice(&(total as u32).to_be_bytes());
+    if !keep_md5 {
+      block[18..34].fill(0);
+    }
+    table[0].set_extradata(Some(
+      FfmpegBytes::try_copy_from_slice(&extradata).expect("a copy"),
+    ));
+  }
+}
+
+/// The STREAMINFO block of a FLAC extradata: bare, or behind `fLaC` and
+/// its block header.
+fn flac_block(extradata: &mut [u8]) -> &mut [u8] {
+  let at = if extradata.starts_with(b"fLaC") { 8 } else { 0 };
+  &mut extradata[at..at + 34]
+}
+
+/// The samples the STREAMINFO of `source`'s first track states, and
+/// whether it states an MD5.
+fn flac_stated(source: &Path) -> (u64, bool) {
+  let (table, _, _) = read_source(source);
+  let mut extradata = match table[0].extradata() {
+    Some(bytes) => bytes.as_ref().to_vec(),
+    None => table[0].side_data().extradata().to_vec(),
+  };
+  let block = flac_block(&mut extradata);
+  let total = (u64::from(block[13] & 0x0f) << 32)
+    | u64::from(u32::from_be_bytes(
+      block[14..18].try_into().expect("4 bytes"),
+    ));
+  (total, block[18..34].iter().any(|&byte| byte != 0))
+}
+
+/// **O33 — a FLAC stream is held to the samples its STREAMINFO states.**
+/// The block is written as the extradata hands it over, on any sink
+/// (see `goat/ogg.rs`, "A FLAC stream's length"): 20 s of FLAC from
+/// FFmpeg's encoder in Matroska, its block stating its 882 000 samples
+/// and their MD5.
+///
+/// - As handed over: written whole, nothing reported; FFmpeg's reader
+///   ends the stream at 882 000 samples, and decodes them.
+/// - The block restated a sample short: the last frame, which ends past
+///   it, refused at that frame by name
+///   ([`OggPacketRule::FlacPastTotal`]).
+/// - Restated a sample long, and FFmpeg's own cut of the stream
+///   (`-ss 7.77 -c copy`, which keeps the whole stream's block): refused
+///   at the finish by name ([`OggEndRule::FlacShortOfTotal`]), naming
+///   the samples written — those FFmpeg decodes of the cut.
+/// - Restated to a length not known and no MD5: the cut written whole,
+///   nothing reported, read back to its own end; with the MD5 kept,
+///   written as handed over and reported
+///   ([`OggLoss::FlacMd5WithoutTotal`]).
+#[test]
+fn o33_a_flac_stream_is_held_to_its_streaminfo_total() {
+  let Some(corpus) = Corpus::new() else { return };
+  let long = at(&corpus, "o33.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=20",
+    "-c:a",
+    "flac",
+    "-ac",
+    "2",
+    text(&long),
+  ]);
+  assert_eq!(
+    flac_stated(&long),
+    (882_000, true),
+    "the premise: the block states the stream's samples and their MD5"
+  );
+  let frames = offered_ms(&long).len();
+  let finish_refusal = |refused: &(
+    usize,
+    MuxError<mediaencode_ffmpeg::MuxFault, FfmpegMuxRefusal, ()>,
+  )| match refused {
+    (usize::MAX, MuxError::Fault(fault)) if fault.stage() == MuxStage::Trailer => fault.refusal(),
+    _ => None,
+  };
+
+  // As handed over.
+  let copy = at(&corpus, "o33.oga");
+  let report = written_from(&long, "oga", &copy, 0, None)
+    .unwrap_or_else(|(nth, error)| panic!("as handed over: packet {nth}: {error:?}"));
+  assert!(report.is_empty(), "as handed over: {report:?}");
+  let (base, _, packets) = libav_stream(&copy);
+  assert_eq!(base, (1, 44_100), "as handed over: the stream's clock");
+  let &(pts, duration) = packets.last().expect("packets");
+  assert_eq!(pts + duration, 882_000, "as handed over: the end");
+  assert_eq!(samples_decoded(&copy), 882_000, "as handed over: decoded");
+
+  // A sample short.
+  let refused = written_from_table(
+    &long,
+    "oga",
+    &at(&corpus, "o33-short.oga"),
+    0,
+    &[],
+    &flac_restated(881_999, false),
+  )
+  .expect_err("a block a sample short");
+  assert!(
+    matches!(
+      refused,
+      (
+        nth,
+        MuxError::Backend {
+          refusal: FfmpegMuxRefusal::Ogg {
+            track: Some(track),
+            rule: OggRule::Packet(OggPacketRule::FlacPastTotal {
+              end: 882_000,
+              total: 881_999,
+            }),
+          },
+          ..
+        },
+      ) if nth == frames - 1 && track.get() == 0
+    ),
+    "{refused:?}"
+  );
+
+  // A sample long.
+  let refused = written_from_table(
+    &long,
+    "oga",
+    &at(&corpus, "o33-long.oga"),
+    0,
+    &[],
+    &flac_restated(882_001, false),
+  )
+  .expect_err("a block a sample long");
+  assert_eq!(
+    finish_refusal(&refused),
+    Some(FfmpegMuxRefusal::Ogg {
+      track: Some(TrackIndex::new(0)),
+      rule: OggRule::TrackEnd(OggEndRule::FlacShortOfTotal {
+        written: 882_000,
+        total: 882_001,
+      }),
+    }),
+    "{refused:?}"
+  );
+
+  // FFmpeg's cut.
+  let cut = at(&corpus, "o33-ss7.77.mkv");
+  ffmpeg(&["-ss", "7.77", "-i", text(&long), "-c", "copy", text(&cut)]);
+  assert_eq!(
+    flac_stated(&cut),
+    (882_000, true),
+    "the premise: the cut keeps the whole stream's block"
+  );
+  let held = samples_decoded(&cut) as u64;
+  assert!(held < 882_000, "the premise: the cut holds {held} samples");
+  let refused =
+    written_from(&cut, "oga", &at(&corpus, "o33-ss7.77.oga"), 0, None).expect_err("FFmpeg's cut");
+  assert_eq!(
+    finish_refusal(&refused),
+    Some(FfmpegMuxRefusal::Ogg {
+      track: Some(TrackIndex::new(0)),
+      rule: OggRule::TrackEnd(OggEndRule::FlacShortOfTotal {
+        written: held,
+        total: 882_000,
+      }),
+    }),
+    "{refused:?}"
+  );
+
+  // Restated to a length not known: no MD5, then the MD5 kept.
+  let copy = at(&corpus, "o33-ss7.77-unknown.oga");
+  let report = written_from_table(&cut, "oga", &copy, 0, &[], &flac_restated(0, false))
+    .unwrap_or_else(|(nth, error)| panic!("not known: packet {nth}: {error:?}"));
+  // The cut's last frame states a duration a millisecond off its
+  // samples (O23): that move alone.
+  assert!(
+    matches!(report.uncarried(), [Uncarried::TimesMoved { .. }]),
+    "not known: {report:?}"
+  );
+  let unknown = report;
+  let (_, _, packets) = libav_stream(&copy);
+  let &(pts, duration) = packets.last().expect("packets");
+  assert_eq!(pts + duration, held as i64, "not known: the cut's own end");
+  assert_eq!(samples_decoded(&copy) as u64, held, "not known: decoded");
+  let report = written_from_table(
+    &cut,
+    "oga",
+    &at(&corpus, "o33-ss7.77-md5.oga"),
+    0,
+    &[],
+    &flac_restated(0, true),
+  )
+  .unwrap_or_else(|(nth, error)| panic!("an MD5 kept: packet {nth}: {error:?}"));
+  let (open, rest) = report.uncarried().split_at(1);
+  assert_eq!(
+    open,
+    [Uncarried::Ogg {
+      track: TrackIndex::new(0),
+      loss: OggLoss::FlacMd5WithoutTotal,
+    }],
+    "an MD5 kept: {report:?}"
+  );
+  assert_eq!(rest, unknown.uncarried(), "an MD5 kept: the rest");
+}
+
+/// **O34 — a Theora frame rate past 31 bits that reduces within them is
+/// written reduced.** The Theora fixture's identification header
+/// restated to 2 400 000 000 frames every 100 100 000 seconds — its own
+/// 24000/1001, its terms past the 2^31 - 1 FFmpeg keeps a time base in:
+/// written, the header stating 24000/1001, reported
+/// ([`OggLoss::TheoraFrameRateReduced`]); every reader reads the source's
+/// frames, at the source's times, FFmpeg in a time base of 1001/24000.
+/// The frames' clock is the rate reduced: unreduced, it is past an `i32`,
+/// and the track would be refused at open.
+#[test]
+fn o34_a_theora_rate_past_31_bits_is_written_reduced() {
+  let dir = tempfile::tempdir().expect("a directory");
+  let source = theora_fixture();
+  let bytes = std::fs::read(&source).expect("the source");
+  let at = theora_rate_at(&bytes);
+  assert_eq!(
+    (&bytes[at..at + 4], &bytes[at + 4..at + 8]),
+    (&24_000u32.to_be_bytes()[..], &1001u32.to_be_bytes()[..]),
+    "the premise: 24000/1001"
+  );
+  let copy = dir.path().join("o34.ogv");
+  let report = remux(
+    &source,
+    "ogv",
+    &copy,
+    &Wiring {
+      table: Some(Box::new(theora_rated(2_400_000_000, 100_100_000))),
+      ..Wiring::default()
+    },
+  );
+  let track = TrackIndex::new(0);
+  assert_eq!(
+    report.uncarried(),
+    [
+      Uncarried::Ogg {
+        track,
+        loss: OggLoss::EncoderComment { bytes: 62 },
+      },
+      Uncarried::Ogg {
+        track,
+        loss: OggLoss::TheoraFrameRateReduced,
+      },
+    ],
+  );
+  let written = std::fs::read(&copy).expect("the copy");
+  let at = theora_rate_at(&written);
+  assert_eq!(
+    (&written[at..at + 4], &written[at + 4..at + 8]),
+    (&24_000u32.to_be_bytes()[..], &1001u32.to_be_bytes()[..]),
+    "written reduced"
+  );
+  every_reader(&source, &copy, &[]).expect("every reader reads the source");
+  let (base, _, _) = libav_stream(&copy);
+  assert_eq!(base, (1001, 24_000), "FFmpeg's clock");
 }

@@ -16,9 +16,9 @@ pub use mux::{
   FfmpegMuxRefusal, FfmpegMuxer, FfmpegOwnedMuxer, Found, GoatWriter, Id3v1Field, Id3v2Place,
   Id3v2Rule, LameRule, LayoutReadBack, MpegChannelMode, MpegFrameRule, MpegHeaderRule, MpegLayer,
   MpegLoss, MpegOpenRule, MpegReader, MpegRule, MuxFault, MuxOpenError, MuxOptions, MuxReport,
-  MuxStage, OggCommentRule, OggEndRule, OggHeaderRule, OggLoss, OggOpenRule, OggPacketRule,
-  OggPageRule, OggRule, PayloadRule, Rewrite, SideDataFate, Uncarried, Unfollowed, Unnamed, Why,
-  WriteBtrt, WrittenOtherwise, WrittenPart,
+  MuxStage, OggCommentAt, OggCommentLoss, OggCommentRule, OggEndRule, OggHeaderRule, OggLoss,
+  OggOpenRule, OggPacketRule, OggPageRule, OggReader, OggRule, PayloadRule, Rewrite, SideDataFate,
+  Uncarried, Unfollowed, Unnamed, Why, WriteBtrt, WrittenOtherwise, WrittenPart,
 };
 // What a fault and a refusal name, from the base's muxing context. That
 // module is hidden from the base's documentation, but these four are this

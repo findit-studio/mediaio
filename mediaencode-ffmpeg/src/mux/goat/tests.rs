@@ -18,7 +18,7 @@ use super::*;
 fn an_unnamed_variant_keeps_the_writer_its_type_and_its_text() {
   let ogg = GoatWriter::Oggoat;
   let mpeg = GoatWriter::Mpegoat;
-  let cases: [(Said, GoatWriter, &str, String); 15] = [
+  let cases: [(Said, GoatWriter, &str, String); 17] = [
     {
       let said = oggoat::mapping::HeaderRefusal::VorbisSetup;
       (
@@ -116,6 +116,24 @@ fn an_unnamed_variant_keeps_the_writer_its_type_and_its_text() {
         Said::MpegLame(said),
         mpeg,
         "mpegoat::xing::LameRefusal",
+        said.to_string(),
+      )
+    },
+    {
+      let said = oggoat::comment::CommentLoss::Semicolon;
+      (
+        Said::OggCommentLoss(said),
+        ogg,
+        "oggoat::comment::CommentLoss",
+        format!("{said:?}"),
+      )
+    },
+    {
+      let said = oggoat::mux::Reader::Vorbisfile;
+      (
+        Said::OggReader(said),
+        ogg,
+        "oggoat::mux::Reader",
         said.to_string(),
       )
     },

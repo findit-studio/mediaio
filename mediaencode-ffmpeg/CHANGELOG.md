@@ -65,7 +65,24 @@ crate moves only when it changes.
   and a packet after it is refused naming the packet that ended it and
   the samples its discard cut (`OggRule::EndedByCut`, new); a packet the stream cannot place is refused by the rule its
   place breaks before its duration is judged (a cut FLAC stream,
-  `FlacStartsElsewhere`); a stream a reader numbers otherwise
+  `FlacStartsElsewhere`); a FLAC stream is held to the samples its
+  STREAMINFO states, the block written as handed over on any sink — a
+  frame past them refused at that frame (`OggPacketRule::FlacPastTotal`),
+  a stream short of them at `finish` (`OggEndRule::FlacShortOfTotal`), as
+  FFmpeg's own `-ss` copy of a Matroska FLAC stream is, its block the
+  whole stream's; a caller hands exactly the frames the block states, or
+  the block restated; a Theora frame rate past 31 bits that reduces
+  within them is counted reduced, as oggoat writes it; chapters defined
+  otherwise by two tracks' comments are refused at open
+  (`OggOpenRule::ChapterConflict`), and each comment field FFmpeg's
+  reader does not keep as written is reported (`OggLoss::CommentField`,
+  with `OggCommentAt`, `OggCommentLoss`), as are a later Opus or Vorbis
+  track no single-stream reader opens (`OggLoss::NotFirstOfCodec`,
+  `OggReader`), an Opus family opusfile refuses, a Vorbis first packet
+  FFmpeg reads as lasting otherwise, and a last packet cut to no sample
+  (`OggLoss::CutToNoSample`), with every other line and refusal oggoat
+  names — the gap refusals now naming the tick a frame bridges them at;
+  a stream a reader numbers otherwise
   than the table is reported (`Uncarried::StreamOrder`, new); each
   chapter's end is read back as FFmpeg's `compute_chapters_end` reads it
   — the next start by start, the last the file's end as FFmpeg sums it,

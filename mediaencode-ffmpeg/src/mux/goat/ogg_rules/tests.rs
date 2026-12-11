@@ -3,7 +3,11 @@
 //! own, so two fields swapped in a mapping read back swapped.
 
 use mediaencode::mediaspine::demuxer::TrackIndex;
-use oggoat::page::{GranulePosition, Serial};
+use oggoat::{
+  comment::{CommentAt, CommentLoss},
+  mux::Reader,
+  page::{GranulePosition, Serial},
+};
 
 use super::*;
 
@@ -105,6 +109,24 @@ fn header_refusals_map_by_name() {
           denominator: 16,
         },
       ),
+      (
+        W::FlacTotalTooLarge { total: 17 },
+        O::FlacTotalTooLarge { total: 17 },
+      ),
+      (
+        W::FrameRateUnrepresentable {
+          numerator: 18,
+          denominator: 19,
+        },
+        O::FrameRateUnrepresentable {
+          numerator: 18,
+          denominator: 19,
+        },
+      ),
+      (
+        W::Vp8AspectOverZero { numerator: 20 },
+        O::Vp8AspectOverZero { numerator: 20 },
+      ),
     ],
     O::of,
   );
@@ -143,13 +165,15 @@ fn comment_refusals_map_by_name() {
         },
       ),
       (
-        W::ChapterField {
-          index: 7,
-          number: 8,
+        W::ChapterConflict {
+          number: -7,
+          at: CommentAt::Field(8),
+          kept: CommentAt::Chapter(11),
         },
-        O::ChapterField {
-          index: 7,
-          number: 8,
+        O::ChapterConflict {
+          number: -7,
+          at: OggCommentAt::Field(8),
+          kept: OggCommentAt::Chapter(11),
         },
       ),
       (
@@ -207,6 +231,24 @@ fn open_refusals_map_by_name_with_their_tracks() {
     (
       W::OutOfMemory { bytes: 6 },
       (None, O::OutOfMemory { bytes: 6 }),
+    ),
+    (
+      W::ChapterConflict {
+        number: 7,
+        track: 8,
+        at: CommentAt::Chapter(9),
+        kept_track: 10,
+        kept: CommentAt::Field(11),
+      },
+      (
+        Some(8),
+        O::ChapterConflict {
+          number: 7,
+          at: OggCommentAt::Chapter(9),
+          kept_track: TrackIndex::new(110),
+          kept: OggCommentAt::Field(11),
+        },
+      ),
     ),
   ];
   for (writer, ours) in cases {
@@ -325,20 +367,47 @@ fn packet_refusals_map_by_name() {
         O::FrameLastsNothing { pts: 21 },
       ),
       (
-        W::GapAfterFirstFrame { pts: 22 },
-        O::GapAfterFirstFrame { pts: 22 },
+        W::GapAfterFirstFrame {
+          pts: 22,
+          bridge: 122,
+        },
+        O::GapAfterFirstFrame {
+          pts: 22,
+          bridge: 122,
+        },
       ),
-      (W::GapAfterGap { pts: 23 }, O::GapAfterGap { pts: 23 }),
+      (
+        W::GapAfterGap {
+          pts: 23,
+          bridge: 123,
+        },
+        O::GapAfterGap {
+          pts: 23,
+          bridge: 123,
+        },
+      ),
       (
         W::GapFrameTooLarge {
           pts: 24,
           bytes: 25,
           most: 26,
+          bridge: 124,
         },
         O::GapFrameTooLarge {
           pts: 24,
           bytes: 25,
           most: 26,
+          bridge: 124,
+        },
+      ),
+      (
+        W::FlacPastTotal {
+          end: 133,
+          total: 134,
+        },
+        O::FlacPastTotal {
+          end: 133,
+          total: 134,
         },
       ),
       (
@@ -350,8 +419,28 @@ fn packet_refusals_map_by_name() {
         O::VorbisShortBlockAtZero { pts: 28 },
       ),
       (W::Vp8KeyInRun { pts: 29 }, O::Vp8KeyInRun { pts: 29 }),
-      (W::Vp8RunTooLong { pts: 30 }, O::Vp8RunTooLong { pts: 30 }),
-      (W::Vp8GapAfterRun { pts: 31 }, O::Vp8GapAfterRun { pts: 31 }),
+      (
+        W::Vp8RunPastPage {
+          pts: 30,
+          bytes: 130,
+          most: 230,
+        },
+        O::Vp8RunPastPage {
+          pts: 30,
+          bytes: 130,
+          most: 230,
+        },
+      ),
+      (
+        W::Vp8GapAfterRun {
+          pts: 31,
+          bridge: 131,
+        },
+        O::Vp8GapAfterRun {
+          pts: 31,
+          bridge: 131,
+        },
+      ),
       (W::Vp8Empty, O::Vp8Empty),
       (W::Vp8FrameCount { end: 32 }, O::Vp8FrameCount { end: 32 }),
     ],
@@ -376,6 +465,16 @@ fn end_and_page_refusals_map_by_name() {
       (
         EndRefusal::OpusEmpty { pre_skip: 3 },
         OggEndRule::OpusEmpty { pre_skip: 3 },
+      ),
+      (
+        EndRefusal::FlacShortOfTotal {
+          written: 4,
+          total: 5,
+        },
+        OggEndRule::FlacShortOfTotal {
+          written: 4,
+          total: 5,
+        },
       ),
     ],
     OggEndRule::of,
@@ -488,8 +587,87 @@ fn losses_map_by_name_with_their_tracks() {
       (Some(9), O::VorbisOnePacket),
     ),
     (W::PagesLate { track: 10 }, (Some(10), O::PagesLate)),
+    (
+      W::FlacMd5WithoutTotal { track: 11 },
+      (Some(11), O::FlacMd5WithoutTotal),
+    ),
+    (
+      W::VorbisFirstDuration { track: 12 },
+      (Some(12), O::VorbisFirstDuration),
+    ),
+    (
+      W::TheoraFrameRateReduced { track: 13 },
+      (Some(13), O::TheoraFrameRateReduced),
+    ),
+    (
+      W::OpusFamily {
+        track: 14,
+        family: 255,
+      },
+      (Some(14), O::OpusFamily { family: 255 }),
+    ),
+    (
+      W::NotFirstOfCodec {
+        track: 15,
+        reader: Reader::Opusfile,
+      },
+      (
+        Some(15),
+        O::NotFirstOfCodec {
+          reader: OggReader::Opusfile,
+        },
+      ),
+    ),
+    (
+      W::NotFirstOfCodec {
+        track: 16,
+        reader: Reader::Vorbisfile,
+      },
+      (
+        Some(16),
+        O::NotFirstOfCodec {
+          reader: OggReader::Vorbisfile,
+        },
+      ),
+    ),
+    (W::CutToNoSample { track: 17 }, (Some(17), O::CutToNoSample)),
   ];
   for (writer, ours) in cases {
     assert_eq!(O::of(writer), ours);
   }
+  // Every place and every loss of a comment's field, each carried.
+  let places = [
+    (CommentAt::Field(18), OggCommentAt::Field(18)),
+    (CommentAt::Chapter(19), OggCommentAt::Chapter(19)),
+  ];
+  let losses = [
+    (CommentLoss::Empty, OggCommentLoss::Empty),
+    (
+      CommentLoss::Merged { with: 20 },
+      OggCommentLoss::Merged { with: 20 },
+    ),
+    (CommentLoss::Semicolon, OggCommentLoss::Semicolon),
+    (CommentLoss::Picture, OggCommentLoss::Picture),
+  ];
+  for (track, (at, ours_at)) in places.into_iter().enumerate() {
+    for (loss, ours_loss) in losses {
+      assert_eq!(
+        O::of(W::CommentField { track, at, loss }),
+        (
+          Some(track),
+          O::CommentField {
+            at: ours_at,
+            loss: ours_loss,
+          },
+        ),
+      );
+    }
+  }
+  assert_eq!(OggCommentAt::Field(1).to_string(), "field 1");
+  assert_eq!(
+    OggCommentAt::Chapter(2).to_string(),
+    "chapter 2 of the list"
+  );
+  assert_eq!(OggReader::Opusfile.to_string(), "opusfile");
+  assert_eq!(OggReader::Vorbisfile.to_string(), "libvorbisfile");
 }

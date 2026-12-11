@@ -211,8 +211,8 @@ pub use mpeg_rules::{
   MpegLayer, MpegLoss, MpegOpenRule, MpegReader, MpegRule,
 };
 pub use ogg_rules::{
-  OggCommentRule, OggEndRule, OggHeaderRule, OggLoss, OggOpenRule, OggPacketRule, OggPageRule,
-  OggRule,
+  OggCommentAt, OggCommentLoss, OggCommentRule, OggEndRule, OggHeaderRule, OggLoss, OggOpenRule,
+  OggPacketRule, OggPageRule, OggReader, OggRule,
 };
 
 /// The writer a refusal or a loss this release has no name for came from
@@ -261,6 +261,8 @@ pub(crate) enum Said {
   OggPage(oggoat::page::PageRefusal),
   OggCall(oggoat::mux::MuxRefusal),
   OggLoss(oggoat::mux::Uncarried),
+  OggCommentLoss(oggoat::comment::CommentLoss),
+  OggReader(oggoat::mux::Reader),
   MpegHeader(mpegoat::HeaderRefusal),
   MpegFrame(mpegoat::FrameRefusal),
   MpegLame(mpegoat::LameRefusal),
@@ -286,7 +288,9 @@ impl Unnamed {
       | Said::OggEnd(_)
       | Said::OggPage(_)
       | Said::OggCall(_)
-      | Said::OggLoss(_) => GoatWriter::Oggoat,
+      | Said::OggLoss(_)
+      | Said::OggCommentLoss(_)
+      | Said::OggReader(_) => GoatWriter::Oggoat,
       Said::MpegHeader(_)
       | Said::MpegFrame(_)
       | Said::MpegLame(_)
@@ -309,6 +313,8 @@ impl Unnamed {
       Said::OggPage(_) => "oggoat::page::PageRefusal",
       Said::OggCall(_) => "oggoat::mux::MuxRefusal",
       Said::OggLoss(_) => "oggoat::mux::Uncarried",
+      Said::OggCommentLoss(_) => "oggoat::comment::CommentLoss",
+      Said::OggReader(_) => "oggoat::mux::Reader",
       Said::MpegHeader(_) => "mpegoat::header::HeaderRefusal",
       Said::MpegFrame(_) => "mpegoat::writer::FrameRefusal",
       Said::MpegLame(_) => "mpegoat::xing::LameRefusal",
@@ -332,7 +338,8 @@ impl fmt::Debug for Unnamed {
 
 impl fmt::Display for Unnamed {
   /// The writer, its type, and the value's own text: its `Display`, or of
-  /// a type of none — oggoat's report entry — its `Debug`.
+  /// a type of none — oggoat's report entry, a comment's loss — its
+  /// `Debug`.
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "{} {}: ", self.writer(), self.kind())?;
     match &self.said {
@@ -344,6 +351,8 @@ impl fmt::Display for Unnamed {
       Said::OggPage(said) => write!(f, "{said}"),
       Said::OggCall(said) => write!(f, "{said}"),
       Said::OggLoss(said) => write!(f, "{said:?}"),
+      Said::OggCommentLoss(said) => write!(f, "{said:?}"),
+      Said::OggReader(said) => write!(f, "{said}"),
       Said::MpegHeader(said) => write!(f, "{said}"),
       Said::MpegFrame(said) => write!(f, "{said}"),
       Said::MpegLame(said) => write!(f, "{said}"),

@@ -3,9 +3,9 @@
 //! the writer said it ([`Unnamed`]; see [the module](super)).
 
 use oggoat::{
-  comment::CommentRefusal,
+  comment::{CommentAt, CommentLoss, CommentRefusal},
   mapping::{EndRefusal, HeaderRefusal, PacketRefusal},
-  mux::{MuxOpenError, MuxRefusal, Uncarried},
+  mux::{MuxOpenError, MuxRefusal, Reader, Uncarried},
   page::PageRefusal,
 };
 
@@ -76,6 +76,25 @@ pub enum OggHeaderRule {
     /// The block's bytes.
     bytes: usize,
   },
+  /// A FLAC total of samples restated past the 36 bits a STREAMINFO
+  /// block states it in.
+  #[error("{total} samples are past the 36 bits a FLAC STREAMINFO block states them in")]
+  FlacTotalTooLarge {
+    /// The samples restated.
+    total: u64,
+  },
+  /// A Theora or VP8 frame rate whose terms, reduced, are not both within
+  /// 2³¹ − 1: FFmpeg's reader keeps a time base in signed 32-bit terms,
+  /// and would read another clock.
+  #[error(
+    "a frame rate of {numerator}/{denominator}, which reduces to no terms within 2^31 - 1: FFmpeg's reader keeps a time base in signed 32-bit terms"
+  )]
+  FrameRateUnrepresentable {
+    /// The frames.
+    numerator: u32,
+    /// The seconds they take.
+    denominator: u32,
+  },
   /// A Theora identification header no reader opens.
   #[error("the Theora identification header is not one a reader opens")]
   TheoraIdentification,
@@ -115,6 +134,15 @@ pub enum OggHeaderRule {
     /// Its denominator.
     denominator: u32,
   },
+  /// A VP8 aspect ratio of a numerator over a denominator of zero, which
+  /// FFmpeg's reader takes for a ratio not known: the numerator is lost.
+  #[error(
+    "a VP8 aspect ratio of {numerator}:0 states no ratio: FFmpeg's reader takes it for one not known"
+  )]
+  Vp8AspectOverZero {
+    /// Its numerator.
+    numerator: u32,
+  },
   /// A refusal a later oggoat names that this release does not.
   #[error("{0}")]
   Unnamed(Unnamed),
@@ -145,6 +173,14 @@ impl OggHeaderRule {
       HeaderRefusal::VorbisSetup => Self::VorbisSetup,
       HeaderRefusal::FlacStreamInfo => Self::FlacStreamInfo,
       HeaderRefusal::FlacCommentTooLong { bytes } => Self::FlacCommentTooLong { bytes },
+      HeaderRefusal::FlacTotalTooLarge { total } => Self::FlacTotalTooLarge { total },
+      HeaderRefusal::FrameRateUnrepresentable {
+        numerator,
+        denominator,
+      } => Self::FrameRateUnrepresentable {
+        numerator,
+        denominator,
+      },
       HeaderRefusal::TheoraIdentification => Self::TheoraIdentification,
       HeaderRefusal::TheoraHeaderTooLong { bytes } => Self::TheoraHeaderTooLong { bytes },
       HeaderRefusal::TheoraSetup => Self::TheoraSetup,
@@ -163,6 +199,7 @@ impl OggHeaderRule {
         numerator,
         denominator,
       },
+      HeaderRefusal::Vp8AspectOverZero { numerator } => Self::Vp8AspectOverZero { numerator },
       other => Self::Unnamed(Unnamed::new(Said::OggHeader(other))),
     }
   }
@@ -204,13 +241,16 @@ pub enum OggCommentRule {
     /// Its start.
     start_ms: u64,
   },
-  /// A field named as a chapter's.
-  #[error("field {index}'s name is chapter {number}'s, which a chapter states")]
-  ChapterField {
-    /// The field's place.
-    index: usize,
-    /// The chapter's number.
-    number: u16,
+  /// A chapter defined twice, of which FFmpeg's reader keeps one
+  /// definition: the other states another start, or another title.
+  #[error("chapter {number} as {at} defines it is not as {kept} does, which FFmpeg's reader keeps")]
+  ChapterConflict {
+    /// The chapter's number, as FFmpeg's reader reads it: -99 to 999.
+    number: i16,
+    /// The definition the reader does not keep.
+    at: OggCommentAt,
+    /// The definition it keeps.
+    kept: OggCommentAt,
   },
   /// A buffer too small for the comment.
   #[error("the comment is {needed} bytes, the buffer {bytes}")]
@@ -234,9 +274,113 @@ impl OggCommentRule {
       CommentRefusal::ChapterNumber { number } => Self::ChapterNumber { number },
       CommentRefusal::ChapterOrder { index, number } => Self::ChapterOrder { index, number },
       CommentRefusal::ChapterStart { number, start_ms } => Self::ChapterStart { number, start_ms },
-      CommentRefusal::ChapterField { index, number } => Self::ChapterField { index, number },
+      CommentRefusal::ChapterConflict { number, at, kept } => Self::ChapterConflict {
+        number,
+        at: OggCommentAt::of(at),
+        kept: OggCommentAt::of(kept),
+      },
       CommentRefusal::BufferTooSmall { needed, bytes } => Self::BufferTooSmall { needed, bytes },
       other => Self::Unnamed(Unnamed::new(Said::OggComment(other))),
+    }
+  }
+}
+
+/// A place in a track's comment: oggoat's `comment::CommentAt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OggCommentAt {
+  /// The field at this place in the comment's fields: the track's tags.
+  Field(usize),
+  /// The chapter at this place in the comment's chapters: its start, or
+  /// its title.
+  Chapter(usize),
+}
+
+impl OggCommentAt {
+  const fn of(at: CommentAt) -> Self {
+    match at {
+      CommentAt::Field(index) => Self::Field(index),
+      CommentAt::Chapter(index) => Self::Chapter(index),
+    }
+  }
+}
+
+impl core::fmt::Display for OggCommentAt {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Field(index) => write!(f, "field {index}"),
+      Self::Chapter(index) => write!(f, "chapter {index} of the list"),
+    }
+  }
+}
+
+/// What FFmpeg's reader does not keep of a comment's field as it is
+/// written; the field is written whole: oggoat's `comment::CommentLoss`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OggCommentLoss {
+  /// The value is empty, and the reader passes the field over: a field's,
+  /// or a chapter's title.
+  Empty,
+  /// The reader reads the field under one name with the field at `with`,
+  /// and joins their values or lists them under that name: the two are
+  /// no longer told apart.
+  Merged {
+    /// The first other field of that name, by its place.
+    with: usize,
+  },
+  /// The value holds a `;`, which the reader joins merged values with:
+  /// the field reads as two would.
+  Semicolon,
+  /// A `METADATA_BLOCK_PICTURE` FFmpeg's reader drops, or reads another
+  /// type or a shorter description of.
+  Picture,
+  /// A loss a later oggoat names that this release does not.
+  Unnamed(Unnamed),
+}
+
+impl OggCommentLoss {
+  #[cfg_attr(goat_exhaustive, deny(non_exhaustive_omitted_patterns))]
+  fn of(loss: CommentLoss) -> Self {
+    match loss {
+      CommentLoss::Empty => Self::Empty,
+      CommentLoss::Merged { with } => Self::Merged { with },
+      CommentLoss::Semicolon => Self::Semicolon,
+      CommentLoss::Picture => Self::Picture,
+      other => Self::Unnamed(Unnamed::new(Said::OggCommentLoss(other))),
+    }
+  }
+}
+
+/// A library that reads one codec's Ogg streams and opens the file's
+/// first stream of that codec alone: oggoat's `mux::Reader`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OggReader {
+  /// opusfile.
+  Opusfile,
+  /// libvorbisfile.
+  Vorbisfile,
+  /// A reader a later oggoat names that this release does not.
+  Unnamed(Unnamed),
+}
+
+impl OggReader {
+  #[cfg_attr(goat_exhaustive, deny(non_exhaustive_omitted_patterns))]
+  fn of(reader: Reader) -> Self {
+    match reader {
+      Reader::Opusfile => Self::Opusfile,
+      Reader::Vorbisfile => Self::Vorbisfile,
+      other => Self::Unnamed(Unnamed::new(Said::OggReader(other))),
+    }
+  }
+}
+
+impl core::fmt::Display for OggReader {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Opusfile => f.write_str("opusfile"),
+      Self::Vorbisfile => f.write_str("libvorbisfile"),
+      Self::Unnamed(unnamed) => write!(f, "{unnamed}"),
     }
   }
 }
@@ -261,6 +405,24 @@ pub enum OggOpenRule {
   /// The track's comment.
   #[error("the comment: {0}")]
   Comment(OggCommentRule),
+  /// A chapter this track's comment defines otherwise than an earlier
+  /// track's does: FFmpeg's reader reads every stream's comment into one
+  /// table of chapters for the file, one of each number, and keeps the
+  /// other definition. A definition the same as the other's is no
+  /// conflict.
+  #[error(
+    "chapter {number}: the track's {at} defines it otherwise than track {}'s {kept}, which FFmpeg's reader keeps", .kept_track.get()
+  )]
+  ChapterConflict {
+    /// The chapter's number, as FFmpeg's reader reads it: -99 to 999.
+    number: i16,
+    /// The definition the reader does not keep, in this track's comment.
+    at: OggCommentAt,
+    /// The track of the definition the reader keeps.
+    kept_track: mediaencode::mediaspine::demuxer::TrackIndex,
+    /// Its place in that track's comment.
+    kept: OggCommentAt,
+  },
   /// The track's headers.
   #[error("the headers: {0}")]
   Header(OggHeaderRule),
@@ -300,6 +462,21 @@ impl OggOpenRule {
       MuxOpenError::Comment { track, refusal } => {
         (Some(track), Self::Comment(OggCommentRule::of(refusal)))
       }
+      MuxOpenError::ChapterConflict {
+        number,
+        track,
+        at,
+        kept_track,
+        kept,
+      } => (
+        Some(track),
+        Self::ChapterConflict {
+          number,
+          at: OggCommentAt::of(at),
+          kept_track: first(kept_track),
+          kept: OggCommentAt::of(kept),
+        },
+      ),
       MuxOpenError::Header { track, refusal } => {
         (Some(track), Self::Header(OggHeaderRule::of(refusal)))
       }
@@ -421,19 +598,31 @@ pub enum OggPacketRule {
     pts: i64,
   },
   /// A frame after a gap behind the stream's first frame.
-  #[error("a frame at {pts} ticks after a gap behind the stream's first frame")]
+  #[error(
+    "a frame at {pts} ticks after a gap behind the stream's first frame; a frame at {bridge} ticks is to be written first"
+  )]
   GapAfterFirstFrame {
     /// Its time.
     pts: i64,
+    /// The tick a frame is in step at, with no gap before it: one written
+    /// there first lets this one follow.
+    bridge: i64,
   },
   /// A frame after a gap right after another after a gap.
-  #[error("a frame at {pts} ticks after a gap, right after another frame after a gap")]
+  #[error(
+    "a frame at {pts} ticks after a gap, right after another frame after a gap; a frame at {bridge} ticks is to be written first"
+  )]
   GapAfterGap {
     /// Its time.
     pts: i64,
+    /// The tick after the frame before this one: a frame written there
+    /// first lets this one follow.
+    bridge: i64,
   },
   /// A frame after a gap too large to end on the page before.
-  #[error("a frame of {bytes} bytes at {pts} ticks after a gap: {most} at most")]
+  #[error(
+    "a frame of {bytes} bytes at {pts} ticks after a gap: {most} at most; a frame at {bridge} ticks, which takes the gap, is to be written first"
+  )]
   GapFrameTooLarge {
     /// Its time.
     pts: i64,
@@ -441,12 +630,28 @@ pub enum OggPacketRule {
     bytes: usize,
     /// The most.
     most: usize,
+    /// The tick before this frame's: a frame written there takes the gap.
+    bridge: i64,
   },
   /// A FLAC stream that begins elsewhere than at zero.
   #[error("a FLAC stream's first frame at {pts} ticks: FFmpeg's reader would time it at zero")]
   FlacStartsElsewhere {
     /// Its time.
     pts: i64,
+  },
+  /// A FLAC frame that ends past the samples the stream's STREAMINFO
+  /// states it holds: a reader would take the stream's length from the
+  /// block and decode more. The block is written as handed over; a caller
+  /// that writes more samples restates its total, and zeroes its MD5
+  /// unless it is of exactly the samples written.
+  #[error(
+    "a FLAC frame ends at {end} samples, past the {total} the stream's STREAMINFO states it holds"
+  )]
+  FlacPastTotal {
+    /// Where the frame ends.
+    end: i64,
+    /// The samples the STREAMINFO states.
+    total: u64,
   },
   /// A short Vorbis block right after a long one that ends at zero.
   #[error("a short Vorbis block at {pts} right after a long one that ends at zero")]
@@ -460,17 +665,30 @@ pub enum OggPacketRule {
     /// Its time.
     pts: i64,
   },
-  /// A fifth invisible VP8 frame in a row.
-  #[error("a fifth invisible VP8 frame in a row at {pts} ticks")]
-  Vp8RunTooLong {
+  /// A VP8 frame that does not fit the page of the run of invisible
+  /// frames before it, from the run's second, which no page may end on.
+  #[error(
+    "a VP8 frame of {bytes} bytes at {pts} ticks does not fit the page of the run of invisible frames before it: {most} bytes fit"
+  )]
+  Vp8RunPastPage {
     /// Its time.
     pts: i64,
+    /// Its bytes.
+    bytes: usize,
+    /// The most that fits: zero where the run leaves the page no lacing
+    /// value.
+    most: usize,
   },
   /// A VP8 frame after a gap right after a frame shown after a run.
-  #[error("a VP8 frame at {pts} ticks after a gap, right after a frame shown after a run")]
+  #[error(
+    "a VP8 frame at {pts} ticks after a gap, right after a frame shown after a run; a frame at {bridge} ticks is to be written first"
+  )]
   Vp8GapAfterRun {
     /// Its time.
     pts: i64,
+    /// The tick after the frame before this one: a frame written there
+    /// first lets this one follow.
+    bridge: i64,
   },
   /// An empty VP8 packet.
   #[error("the VP8 packet is empty")]
@@ -515,14 +733,25 @@ impl OggPacketRule {
       R::KeyFrameDistance { frames, most } => Self::KeyFrameDistance { frames, most },
       R::FrameRepeated { pts } => Self::FrameRepeated { pts },
       R::FrameLastsNothing { pts } => Self::FrameLastsNothing { pts },
-      R::GapAfterFirstFrame { pts } => Self::GapAfterFirstFrame { pts },
-      R::GapAfterGap { pts } => Self::GapAfterGap { pts },
-      R::GapFrameTooLarge { pts, bytes, most } => Self::GapFrameTooLarge { pts, bytes, most },
+      R::GapAfterFirstFrame { pts, bridge } => Self::GapAfterFirstFrame { pts, bridge },
+      R::GapAfterGap { pts, bridge } => Self::GapAfterGap { pts, bridge },
+      R::GapFrameTooLarge {
+        pts,
+        bytes,
+        most,
+        bridge,
+      } => Self::GapFrameTooLarge {
+        pts,
+        bytes,
+        most,
+        bridge,
+      },
       R::FlacStartsElsewhere { pts } => Self::FlacStartsElsewhere { pts },
+      R::FlacPastTotal { end, total } => Self::FlacPastTotal { end, total },
       R::VorbisShortBlockAtZero { pts } => Self::VorbisShortBlockAtZero { pts },
       R::Vp8KeyInRun { pts } => Self::Vp8KeyInRun { pts },
-      R::Vp8RunTooLong { pts } => Self::Vp8RunTooLong { pts },
-      R::Vp8GapAfterRun { pts } => Self::Vp8GapAfterRun { pts },
+      R::Vp8RunPastPage { pts, bytes, most } => Self::Vp8RunPastPage { pts, bytes, most },
+      R::Vp8GapAfterRun { pts, bridge } => Self::Vp8GapAfterRun { pts, bridge },
       R::Vp8Empty => Self::Vp8Empty,
       R::Vp8FrameCount { end } => Self::Vp8FrameCount { end },
       other => Self::Unnamed(Unnamed::new(Said::OggPacket(other))),
@@ -550,6 +779,19 @@ pub enum OggEndRule {
     /// The pre-skip.
     pre_skip: u16,
   },
+  /// A FLAC stream of fewer samples than its STREAMINFO states: a reader
+  /// would take its length from the block and decode fewer, and libFLAC
+  /// fails the block's MD5. The track stays open: write it the rest of
+  /// the stream's frames, or open the muxer with the block restated.
+  #[error(
+    "a FLAC stream of {written} samples, where its STREAMINFO states {total}: a reader would take its length from the one and play the other"
+  )]
+  FlacShortOfTotal {
+    /// The samples through the stream's last frame's end.
+    written: u64,
+    /// The samples the STREAMINFO states.
+    total: u64,
+  },
   /// A refusal a later oggoat names that this release does not.
   #[error("{0}")]
   Unnamed(Unnamed),
@@ -563,6 +805,7 @@ impl OggEndRule {
         Self::OpusBelowPreSkip { samples, pre_skip }
       }
       EndRefusal::OpusEmpty { pre_skip } => Self::OpusEmpty { pre_skip },
+      EndRefusal::FlacShortOfTotal { written, total } => Self::FlacShortOfTotal { written, total },
       other => Self::Unnamed(Unnamed::new(Said::OggEnd(other))),
     }
   }
@@ -762,14 +1005,53 @@ pub enum OggLoss {
   /// other than a tick: a reader reads each frame as lasting to the next.
   /// Reported at the first.
   FrameDurations,
+  /// A FLAC STREAMINFO block that states an MD5 of the samples and no
+  /// total of them: libFLAC checks the MD5 against the samples it
+  /// decodes. The block is written as handed over. Known at open.
+  FlacMd5WithoutTotal,
   /// A comment value that holds a NUL, which FFmpeg's reader cuts there.
   CommentNul,
+  /// A place of the track's comment that FFmpeg's reader does not keep as
+  /// it is written, and what it loses there. The field is written whole.
+  /// One for each such place and each thing lost there. Known at open.
+  CommentField {
+    /// The field, or the chapter whose title it is.
+    at: OggCommentAt,
+    /// What the reader loses of it.
+    loss: OggCommentLoss,
+  },
   /// A track that ended with no packet, among others that have one.
   /// Reported at its end.
   NoPackets,
   /// A Vorbis track of one packet, which plays nothing. Reported at its
   /// end.
   VorbisOnePacket,
+  /// A Vorbis track whose first packet lasts other than FFmpeg's reader
+  /// reads it: its demuxer hands the packet over ending where stated and
+  /// lasting what it reads; every reader plays the samples offered.
+  /// Reported when the packet is written.
+  VorbisFirstDuration,
+  /// A Theora track whose frame rate's terms are past 2³¹ − 1 and reduce
+  /// within it: written reduced, the same clock. Known at open.
+  TheoraFrameRateReduced,
+  /// The file's first Opus track, of a channel mapping family opusfile
+  /// does not open — one other than 0 or 1: opusfile refuses the file;
+  /// FFmpeg's reader reads it. Known at open.
+  OpusFamily {
+    /// The family.
+    family: u8,
+  },
+  /// An Opus or a Vorbis track after the file's first of its codec, which
+  /// `reader` never opens; FFmpeg's reader reads it. Known at open.
+  NotFirstOfCodec {
+    /// The reader that never opens it.
+    reader: OggReader,
+  },
+  /// An Opus or a Vorbis track's last packet cut to no sample: no reader
+  /// plays its samples, and FFmpeg's demuxer hands it over lasting other
+  /// than the zero stated — an Opus packet one sample, a Vorbis packet a
+  /// duration not known. Reported when the packet is written.
+  CutToNoSample,
   /// A track's pages that lie late behind the other tracks'. Reported at
   /// the first.
   PagesLate,
@@ -786,9 +1068,27 @@ impl OggLoss {
       Uncarried::FlacBlocks { track, bytes } => (Some(track), Self::FlacBlocks { bytes }),
       Uncarried::InvisibleFrameTimes { track } => (Some(track), Self::InvisibleFrameTimes),
       Uncarried::FrameDurations { track } => (Some(track), Self::FrameDurations),
+      Uncarried::FlacMd5WithoutTotal { track } => (Some(track), Self::FlacMd5WithoutTotal),
       Uncarried::CommentNul { track } => (Some(track), Self::CommentNul),
+      Uncarried::CommentField { track, at, loss } => (
+        Some(track),
+        Self::CommentField {
+          at: OggCommentAt::of(at),
+          loss: OggCommentLoss::of(loss),
+        },
+      ),
       Uncarried::NoPackets { track } => (Some(track), Self::NoPackets),
       Uncarried::VorbisOnePacket { track } => (Some(track), Self::VorbisOnePacket),
+      Uncarried::VorbisFirstDuration { track } => (Some(track), Self::VorbisFirstDuration),
+      Uncarried::TheoraFrameRateReduced { track } => (Some(track), Self::TheoraFrameRateReduced),
+      Uncarried::OpusFamily { track, family } => (Some(track), Self::OpusFamily { family }),
+      Uncarried::NotFirstOfCodec { track, reader } => (
+        Some(track),
+        Self::NotFirstOfCodec {
+          reader: OggReader::of(reader),
+        },
+      ),
+      Uncarried::CutToNoSample { track } => (Some(track), Self::CutToNoSample),
       Uncarried::PagesLate { track } => (Some(track), Self::PagesLate),
       other => (None, Self::Unnamed(Unnamed::new(Said::OggLoss(other)))),
     }

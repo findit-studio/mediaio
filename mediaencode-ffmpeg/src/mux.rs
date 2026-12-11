@@ -1646,8 +1646,9 @@ use audit::{
 pub use audit::{Counts, Found, Unfollowed, Why, WrittenOtherwise, WrittenPart};
 pub use goat::{
   GoatWriter, Id3v1Field, Id3v2Place, Id3v2Rule, LameRule, MpegChannelMode, MpegFrameRule,
-  MpegHeaderRule, MpegLayer, MpegLoss, MpegOpenRule, MpegReader, MpegRule, OggCommentRule,
-  OggEndRule, OggHeaderRule, OggLoss, OggOpenRule, OggPacketRule, OggPageRule, OggRule, Unnamed,
+  MpegHeaderRule, MpegLayer, MpegLoss, MpegOpenRule, MpegReader, MpegRule, OggCommentAt,
+  OggCommentLoss, OggCommentRule, OggEndRule, OggHeaderRule, OggLoss, OggOpenRule, OggPacketRule,
+  OggPageRule, OggReader, OggRule, Unnamed,
 };
 use records::{Units, Writer, Wrote};
 

@@ -83,6 +83,25 @@
 //! as [`OggPacketRule::FlacStartsElsewhere`](super::OggPacketRule::FlacStartsElsewhere)
 //! — before its duration is judged. Any other kind of packet side data is not
 //! written, reported once a track and kind ([`Uncarried::SideData`]).
+//!
+//! # A FLAC stream's length
+//!
+//! A FLAC track's STREAMINFO block is written as its extradata hands it
+//! over, whatever the sink: the block states the stream's samples, and
+//! an MD5 of them, before any frame is written, and the stream is held to
+//! them. A frame that ends past the samples it states is refused at that
+//! frame ([`OggPacketRule::FlacPastTotal`](super::OggPacketRule::FlacPastTotal)),
+//! and a stream that ends short of them at the finish
+//! ([`OggEndRule::FlacShortOfTotal`](super::OggEndRule::FlacShortOfTotal)):
+//! a reader would take the stream's length from the block and decode
+//! another, and libFLAC fails the MD5 of samples the stream does not
+//! hold. The caller hands exactly the frames the block states — or a
+//! block restated before the open: a total of zero, a length not known,
+//! with the MD5 zeroed, which states it is not known (RFC 9639, section
+//! 8.2). A block of an MD5 and no total is written as handed over, and
+//! reported ([`OggLoss::FlacMd5WithoutTotal`]).
+//! A stream FFmpeg cuts from Matroska by copying (`-ss`, `-c copy`) keeps
+//! the block of the whole stream, and is refused at the finish.
 
 use std::io::{Seek, Write};
 
@@ -1880,11 +1899,21 @@ fn base64_into(out: &mut String, bytes: impl Iterator<Item = u8>) {
   }
 }
 
-/// The clock oggoat counts a stream in, as a time base; `None` past an
-/// `i32`.
+/// The clock oggoat counts a stream in, as a time base, its terms
+/// reduced: a Theora header may state them past an `i32` where they
+/// reduce within one, and oggoat writes it reduced
+/// (`Uncarried::TheoraFrameRateReduced`) — it hands the terms over as
+/// stated. `None` where they reduce to none within an `i32`, or count no
+/// tick.
 fn clock_of(rate: oggoat::mapping::TickRate) -> Option<Timebase> {
-  let seconds = i32::try_from(rate.seconds).ok()?;
-  let ticks = core::num::NonZeroI32::new(i32::try_from(rate.ticks).ok()?)?;
+  let (mut a, mut b) = (rate.ticks, rate.seconds);
+  while b != 0 {
+    (a, b) = (b, a % b);
+  }
+  // `a` is the terms' greatest divisor; zero where both are.
+  let (ticks, seconds) = (rate.ticks.checked_div(a)?, rate.seconds.checked_div(a)?);
+  let seconds = i32::try_from(seconds).ok()?;
+  let ticks = core::num::NonZeroI32::new(i32::try_from(ticks).ok()?)?;
   Some(Timebase::new(seconds, ticks))
 }
 
@@ -1924,6 +1953,11 @@ fn ogg_codec<'a, D: AsRef<[u8]>>(
   } else if codec == CodecId::VORBIS {
     Codec::Vorbis(vorbis::Headers::from_extradata(extradata).map_err(header)?)
   } else if codec == CodecId::FLAC {
+    // The block as handed over, the stream held to its total
+    // ([the module](self#a-flac-streams-length)). A sink that seeks would
+    // open with it restated to a total not known and its first page
+    // restated at the finish to the samples written — oggoat's to write,
+    // when it does.
     Codec::Flac(flac::StreamInfo::from_extradata(extradata).map_err(header)?)
   } else if codec == THEORA {
     Codec::Theora(theora::Headers::from_extradata(extradata).map_err(header)?)
