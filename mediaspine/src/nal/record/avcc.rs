@@ -22,10 +22,26 @@ const SPS_EXTENSION_MOST: usize = 255;
 const PLAIN_PROFILES: [u8; 3] = [66, 77, 88];
 
 /// The profiles whose SPS writes `chroma_format_idc` and the bit depths, as
-/// `ff_avc_decode_sps` lists them (`avc.c` 226–230). H.264 names profile
-/// 135 among them too (7.3.2.1.1); FFmpeg's writer does not, and writes its
-/// record as 4:2:0 at 8 bits, as this does.
-const HIGH_PROFILES: [u8; 12] = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134];
+/// H.264 lists them (7.3.2.1.1): `ff_avc_decode_sps`'s (`avc.c` 226–230),
+/// and 135, which FFmpeg's writer leaves out and writes the record of as
+/// 4:2:0 at 8 bits, whatever the SPS says — a row of [the module](super)'s
+/// table.
+const HIGH_PROFILES: [u8; 13] = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
+
+/// The header of a unit the record keeps (H.264, 7.3.1), its byte
+/// `first`, as 7.4.1 requires it: a `forbidden_zero_bit` of 0, which
+/// FFmpeg's parser drops a unit of (`h2645_parse.c` 452–453), and a
+/// `nal_ref_idc` not 0, as of every SPS, PPS and SPS extension. Its field,
+/// where it is not.
+const fn header(first: u8) -> Result<(), Field> {
+  if first & 0x80 != 0 {
+    Err(Field::ForbiddenZeroBit)
+  } else if first & 0x60 == 0 {
+    Err(Field::NalRefIdc)
+  } else {
+    Ok(())
+  }
+}
 
 /// The kind of unit the record keeps `unit` as, by its first byte's
 /// `nal_unit_type`; `None` for a unit it leaves out, an empty one among
@@ -63,7 +79,9 @@ struct Format {
 ///
 /// Units of any other type are left out. The chroma format and the bit
 /// depths are read of the first SPS alone, and only of a profile whose SPS
-/// writes them: of any other they are 4:2:0 at 8 bits (`avc.c` 226–258).
+/// writes them (H.264, 7.3.2.1.1): of any other they are 4:2:0 at 8 bits
+/// (`avc.c` 226–258). Profile 135 is among the first, as H.264 lists it,
+/// where FFmpeg's writer counts it among the second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Avcc<'a> {
   config: &'a [u8],
@@ -84,7 +102,9 @@ impl<'a> Avcc<'a> {
   /// ([`RecordError::NotAnnexB`]); one of no SPS or no PPS
   /// ([`RecordError::Missing`]); one of more than 31 SPSs, 255 PPSs or 255
   /// SPS extensions ([`RecordError::TooMany`]); a unit of those kinds of
-  /// more than 65 535 bytes ([`RecordError::UnitTooLong`]); a first SPS
+  /// more than 65 535 bytes ([`RecordError::UnitTooLong`]), or whose header
+  /// H.264 does not allow — a `forbidden_zero_bit` of 1, a `nal_ref_idc` of
+  /// 0 ([`RecordError::Invalid`]); a first SPS
   /// that ends before its level, or before the chroma format and bit depths
   /// its profile writes ([`RecordError::Truncated`]), or whose chroma
   /// format is past 3 or bit depth past 14 ([`RecordError::Invalid`]).
@@ -95,6 +115,9 @@ impl<'a> Avcc<'a> {
     let (mut sps, mut pps, mut extensions) = (Group::default(), Group::default(), Group::default());
     let mut first: Option<&[u8]> = None;
     for unit in annexb::units(config) {
+      if let (Some(kind), Some(&first)) = (kind(unit), unit.first()) {
+        header(first).map_err(|field| RecordError::Invalid { kind, field })?;
+      }
       match kind(unit) {
         Some(UnitKind::Sps) => {
           sps.add(unit, UnitKind::Sps, SPS_MOST)?;

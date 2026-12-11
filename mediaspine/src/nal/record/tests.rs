@@ -510,12 +510,23 @@ const KINDS: [Kind; 5] = [
   Kind::Vvcc { complete: false },
 ];
 
+/// FFmpeg's record of a vector, as this writes it: but for a `vvcC` of a
+/// profile, tier and level, whose `constant_frame_rate` FFmpeg writes 1 and
+/// this 0 ([the module](super)'s table) — the third byte's bits 3 and 2.
+fn as_written(kind: Kind, mut record: Vec<u8>) -> Vec<u8> {
+  if matches!(kind, Kind::Vvcc { .. }) && record[0] & 1 == 1 {
+    assert_eq!(record[2] >> 2 & 3, 1, "FFmpeg's constant frame rate");
+    record[2] &= !0x0C;
+  }
+  record
+}
+
 #[test]
 fn every_record_is_the_one_ffmpeg_writes() {
   for &(name, kind, config, record) in VECTORS {
     assert_eq!(
       kind.record(&hex(config)),
-      Ok(hex(record)),
+      Ok(as_written(kind, hex(record))),
       "{name}, {kind:?}"
     );
   }
@@ -693,14 +704,20 @@ fn avcc_reads_the_first_sps_alone() {
 }
 
 /// A profile whose SPS writes no chroma format ends its record at its PPSs,
-/// and holds no SPS extension; one FFmpeg's writer does not list among
-/// those that write it — 135 — is written 4:2:0 at eight bits.
+/// and holds no SPS extension; one whose SPS writes it holds its format —
+/// 135 among them, as H.264 lists it (7.3.2.1.1), where FFmpeg's writer
+/// does not, and writes 4:2:0 at eight bits: 4:2:2, ten bits and nine here.
+/// One that writes no other profile's format is written 4:2:0 at eight
+/// bits.
 #[test]
 fn avcc_writes_the_format_its_profile_writes() {
   let plain = annex_b(&[&avc_sps(66, 0, 0, 0), AVC_PPS, &[0x6D, 0xAA]]);
   let record = Kind::Avcc.record(&plain).expect("a record");
   assert_eq!(record.last(), AVC_PPS.last(), "ended at its PPS");
-  let unlisted = annex_b(&[&[0x67, 135, 0, 31, 0xFF, 0xFF], AVC_PPS]);
+  let listed = annex_b(&[&avc_sps(135, 2, 2, 1), AVC_PPS]);
+  let record = Kind::Avcc.record(&listed).expect("a record");
+  assert_eq!(record[record.len() - 4..], [0xFE, 0xFA, 0xF9, 0]);
+  let unlisted = annex_b(&[&[0x67, 99, 0, 31, 0xFF, 0xFF], AVC_PPS]);
   let record = Kind::Avcc.record(&unlisted).expect("a record");
   assert_eq!(record[record.len() - 4..], [0xFD, 0xF8, 0xF8, 0]);
 }
@@ -786,9 +803,13 @@ fn avcc_refuses_by_name() {
   );
 
   // An SPS that ends before its level, and one before the format its
-  // profile writes.
+  // profile writes: of profile 135 the review's, which ends at its level.
   assert_eq!(refusal(&[&[0x67, 66, 0], AVC_PPS]), E::Truncated(Sps));
   assert_eq!(refusal(&[&[0x67, 100, 0, 31], AVC_PPS]), E::Truncated(Sps));
+  assert_eq!(
+    Kind::Avcc.refusal(&hex("0000016787001f0000016880")),
+    E::Truncated(Sps)
+  );
   assert_eq!(
     refusal(&[&[0x67, 100, 0, 31, 0x80], AVC_PPS]),
     E::Truncated(Sps)
@@ -816,6 +837,54 @@ fn avcc_refuses_by_name() {
     refusal(&[&[0x67, 100, 0, 31, 0, 0, 0, 0, 0x80], AVC_PPS]),
     invalid(Field::ExpGolomb)
   );
+}
+
+/// Each kept unit's header as H.264 requires it (7.4.1): a
+/// `forbidden_zero_bit` of 0 and, of a parameter set, a `nal_ref_idc` not
+/// 0 — a field each, and each refused by its name; a unit the record
+/// leaves out is not read.
+#[test]
+fn avcc_refuses_a_header_by_its_field() {
+  let sps = avc_sps(66, 0, 0, 0);
+  let with = |unit: &[u8], first: u8| {
+    let mut unit = unit.to_vec();
+    unit[0] = first;
+    unit
+  };
+  let extension: &[u8] = &[0x6D, 0xAA];
+  let high = avc_sps(100, 1, 0, 0);
+  for (kind, units, at) in [
+    (UnitKind::Sps, [&sps[..], AVC_PPS], 0),
+    (UnitKind::Pps, [&sps[..], AVC_PPS], 1),
+    (UnitKind::SpsExtension, [&high[..], extension], 1),
+  ] {
+    let refused = |first: u8| {
+      let mut units: Vec<Vec<u8>> = units.iter().map(|unit| unit.to_vec()).collect();
+      units[at] = with(&units[at], first);
+      let mut all: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+      all.push(AVC_PPS);
+      Kind::Avcc.record(&annex_b(&all))
+    };
+    let kept = units[at][0] & 0x1F;
+    let field = |field| Err(RecordError::Invalid { kind, field });
+    assert_eq!(
+      refused(0x80 | 0x60 | kept),
+      field(Field::ForbiddenZeroBit),
+      "{kind}"
+    );
+    assert_eq!(refused(kept), field(Field::NalRefIdc), "{kind}");
+    for nal_ref_idc in 1..=3 {
+      assert!(refused(nal_ref_idc << 5 | kept).is_ok(), "{kind}");
+    }
+  }
+  // An SEI unit of each, which the record leaves out.
+  for first in [0x86, 0x06] {
+    assert!(
+      Kind::Avcc
+        .record(&annex_b(&[&sps, &[first, 0x05, 0x80], AVC_PPS]))
+        .is_ok()
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,7 +1176,8 @@ fn hvcc_takes_the_standards_most_long_term_pictures() {
 /// past the 4095 the standard allows (H.265, E.3.1): FFmpeg's writer takes
 /// it for within the field (`MAX_SPATIAL_SEGMENTATION`, `hevc.c` 32),
 /// writes its low twelve bits, 0, and keeps the parallelism type it writes
-/// only of a segmentation (983–988); the record writes neither.
+/// only of a segmentation (983–988); the record writes neither, and says
+/// so ([`Hvcc::segmentation_dropped`]) — of the least past the field alone.
 #[test]
 fn hvcc_folds_the_segmentation_and_the_parallelism() {
   let record = |segmentations: &[Option<u32>], pps: &[(bool, bool)]| {
@@ -1145,6 +1215,35 @@ fn hvcc_folds_the_segmentation_and_the_parallelism() {
   assert_eq!(record(&[None], &[(true, false)]), (0, 0));
   assert_eq!(record(&[Some(4096)], &[(true, false)]), (0, 0));
   assert_eq!(record(&[Some(0)], &[(true, false)]), (0, 0));
+
+  let dropped = |segmentations: &[Option<u32>]| {
+    let mut units = vec![hevc_vps(0), hevc_pps(true, false)];
+    units.extend(segmentations.iter().map(|&segmentation| {
+      HevcSps {
+        segmentation,
+        ..HevcSps::PLAIN
+      }
+      .unit()
+    }));
+    let units: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+    let config = annex_b(&units);
+    Hvcc::of(&config, true)
+      .expect("a record")
+      .segmentation_dropped()
+  };
+  assert!(dropped(&[Some(4096)]));
+  assert!(dropped(&[Some(4096), None]));
+  assert!(dropped(&[Some(5000), Some(4096)]));
+  // The least within the field, or none declared: nothing dropped.
+  for segmentations in [
+    &[Some(4096), Some(4095)][..],
+    &[Some(4096), Some(0)],
+    &[Some(4095)],
+    &[Some(0)],
+    &[None],
+  ] {
+    assert!(!dropped(segmentations), "{segmentations:?}");
+  }
 }
 
 /// **Every profile, tier and level's flags are folded, as FFmpeg folds
@@ -1412,6 +1511,71 @@ fn hvcc_refuses_by_name() {
   );
 }
 
+/// Each kept unit's header as H.265 requires it (7.4.2.2) — a
+/// `forbidden_zero_bit` of 0; a `nuh_layer_id` short of the reserved 63; a
+/// `nuh_temporal_id_plus1` not 0, and of a VPS and an SPS 1 — a field each,
+/// refused by its name, before a layer above the base is; a PPS and an SEI
+/// unit may be of a higher sub-layer. The review's `bad-tid` configuration,
+/// x265's of its SPS's `nuh_temporal_id_plus1` 0, is the SPS's here.
+#[test]
+fn hvcc_refuses_a_header_by_its_field() {
+  use UnitKind::{Pps, PrefixSei, Sps, SuffixSei, Vps};
+  let units = [
+    hevc_vps(0),
+    HevcSps::PLAIN.unit(),
+    hevc_pps(false, false),
+    vec![0x4E, 0x01, 0x05, 0x01, 0xAA, 0x80],
+    vec![0x50, 0x01, 0x05, 0x01, 0xAA, 0x80],
+  ];
+  for (at, kind) in [Vps, Sps, Pps, PrefixSei, SuffixSei]
+    .into_iter()
+    .enumerate()
+  {
+    let with = |first: u8, second: u8| {
+      let mut units = units.clone();
+      units[at][0] = first;
+      units[at][1] = second;
+      let units: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+      Kind::Hvcc { complete: true }.record(&annex_b(&units))
+    };
+    let (first, second) = (units[at][0], units[at][1]);
+    let field = |field| Err(RecordError::Invalid { kind, field });
+    assert_eq!(
+      with(first | 0x80, second),
+      field(Field::ForbiddenZeroBit),
+      "{kind}"
+    );
+    assert_eq!(
+      with(first | 1, second | 0xF8),
+      field(Field::LayerId),
+      "{kind}"
+    );
+    assert_eq!(
+      with(first, second & 0xF8),
+      field(Field::TemporalId),
+      "{kind}"
+    );
+    // Of a layer above the base, the field first.
+    assert_eq!(
+      with(first | 1, second & 0xF8),
+      field(Field::TemporalId),
+      "{kind}"
+    );
+    assert_eq!(
+      with(first, second | 0x08),
+      Err(RecordError::UpperLayer(kind)),
+      "{kind}"
+    );
+    let higher = with(first, second & 0xF8 | 2);
+    if at < 2 {
+      assert_eq!(higher, field(Field::TemporalId), "{kind}");
+    } else {
+      assert!(higher.is_ok(), "{kind}");
+    }
+    assert!(with(first, second).is_ok(), "{kind}");
+  }
+}
+
 /// The bit depths the record writes are the last SPS's, in three bits each:
 /// sixteen bits there is past them, and sixteen bits before it is not.
 #[test]
@@ -1605,7 +1769,11 @@ impl VvcSps {
     syntax = match self.subpictures {
       None => syntax.u(0, 1),
       // One subpicture: no layout, an id of one bit, no mapping.
-      Some(subpictures) => syntax.u(1, 1).ue(subpictures).ue(0).u(0, 1),
+      Some(0) => syntax.u(1, 1).ue(0).ue(0).u(0, 1),
+      // More, each independent and of one size — the picture's one coding
+      // tree block, so of no position written — of ids of ten bits, no
+      // mapping.
+      Some(subpictures) => syntax.u(1, 1).ue(subpictures).u(1, 1).u(1, 1).ue(9).u(0, 1),
     };
     unit(&vvc_header(15), syntax.ue(self.depth).u(0, 8))
   }
@@ -1694,8 +1862,9 @@ fn vvcc_holds_the_picture_and_the_bit_depth_to_their_fields() {
     ..profiled
   });
   let record = vvcc_of(&[&most, VVC_PPS]).expect("a record");
-  // One sub-layer, a constant frame rate, 4:2:0; then the bit depth.
-  assert_eq!(record[..4], [0xFF, 0x00, 0x15, 7 << 5 | 0x1F]);
+  // One sub-layer, a frame rate not known constant, 4:2:0; then the bit
+  // depth.
+  assert_eq!(record[..4], [0xFF, 0x00, 0x11, 7 << 5 | 0x1F]);
   // A byte of constraint information; Main 10, level 3.1, frame only; no
   // sub-profile; the picture; no frame rate.
   assert_eq!(
@@ -1716,7 +1885,7 @@ fn vvcc_reads_a_one_layer_vps_as_the_standard_writes_it() {
   let record = vvcc_of(&[&vvc_vps(&[Some(35), None, Some(19)]), &sps, VVC_PPS]).expect("a record");
   // Four sub-layers; a byte of constraint information; the profile and
   // tier, the level, the flags.
-  assert_eq!(record[..7], [0xFF, 0x00, 0x45, 2 << 5 | 0x1F, 1, 2, 51]);
+  assert_eq!(record[..7], [0xFF, 0x00, 0x41, 2 << 5 | 0x1F, 1, 2, 51]);
   assert_eq!(record[7], 0x80);
   // The lower sub-layers' level flags, the highest's at bit 7 and on down,
   // and the levels from the highest written down.
@@ -1918,7 +2087,8 @@ fn vvcc_writes_the_sub_layers_level_flags_as_ffmpegs_readers_read_them() {
 /// and of one, the record holds as many as the most — the last one's, and
 /// past its count the zeros its own array holds there. The record is the
 /// one libavformat 63.1.102 (FFmpeg 9.0.2) writes of the configuration
-/// under MP4's `vvc1` and `vvi1` (`ff_isom_write_vvcc` through `movenc`).
+/// under MP4's `vvc1` and `vvi1` (`ff_isom_write_vvcc` through `movenc`),
+/// but its `constant_frame_rate`, 0 here and 1 there (the third byte).
 ///
 /// PLANT: the fewest sub-profiles kept (review 1's P15): one.
 #[test]
@@ -1939,12 +2109,12 @@ fn vvcc_holds_the_most_sub_profiles_as_ffmpeg_folds_them() {
   for (complete, record) in [
     (
       true,
-      "ff00155f01023380023333333300000000004000400000028f000200160079000d0233800211111111222222\
+      "ff00115f01023380023333333300000000004000400000028f000200160079000d0233800211111111222222\
        2200820411804000120079000d02338001333333330082041180409000010003008180",
     ),
     (
       false,
-      "ff00155f01023380023333333300000000004000400000020f000200160079000d0233800211111111222222\
+      "ff00115f01023380023333333300000000004000400000020f000200160079000d0233800211111111222222\
        2200820411804000120079000d02338001333333330082041180401000010003008180",
     ),
   ] {
@@ -1964,9 +2134,8 @@ fn vvcc_holds_the_most_sub_profiles_as_ffmpeg_folds_them() {
 /// `gci_num_additional_bits` and the bits it counts — then zeros to the
 /// byte; and the fields past it, to the arrays, are those of the record of
 /// the same stream with no general constraint information, moved. Of
-/// several profiles, tiers and
-/// levels, the last one's, and a byte of the two flags where the last
-/// writes none (`vvcc_update_ptl`, `vvc.c` 133–141).
+/// several profiles, tiers and levels: [the fold's own
+/// law](vvcc_folds_the_general_constraint_information_as_14496_15_folds_it).
 ///
 /// PLANT: FFmpeg's nine bytes (`vvc.c` 194–202, 717–738); the count a byte
 /// short; the additional bits dropped.
@@ -2006,23 +2175,96 @@ fn vvcc_writes_the_general_constraint_information_as_14496_15_lays_it_out() {
       "{what}: the fields past it"
     );
   }
+}
 
-  // The last profile, tier and level's: a VPS's of none and an SPS's of
-  // one, in either order.
-  let gci = GCIS[3];
-  let field = gci.syntax(Syntax::default().u(1, 1).u(0, 1)).bytes();
-  let vps = vvc_vps(&[]);
-  let sps = VvcSps {
-    profile: true,
-    gci: Some(gci),
-    ..VvcSps::PLAIN
+/// **The general constraint information is folded as 14496-15 folds it**
+/// (11.2.4.2.3): of a VPS's and an SPS's profiles, tiers and levels, each
+/// constraint bit is the record's where both set it, and one that writes
+/// none sets none — so that the record is the same in either order, which
+/// FFmpeg's writer's is not, keeping the last one's (`vvcc_update_ptl`,
+/// `vvc.c` 133–141). Of two that write it: the 71 bits both set, the
+/// fewer additional bits, and of those the ones both set. The review's
+/// `review_gci_intersection` — a VPS's of no constraint and an SPS's of
+/// the first bit, in either order — makes the record of no constraint.
+///
+/// PLANT: the last one's (the law this replaces): the orders differ, and
+/// the review's makes the first bit the record's of one order.
+#[test]
+fn vvcc_folds_the_general_constraint_information_as_14496_15_folds_it() {
+  let record = |vps: Option<Gci>, sps: Option<Gci>, vps_first: bool| {
+    let vps = vvc_vps_of(&[], vps, &[]);
+    let sps = VvcSps {
+      profile: true,
+      gci: sps,
+      ..VvcSps::PLAIN
+    }
+    .unit();
+    let units: [&[u8]; 3] = if vps_first {
+      [&vps, &sps, VVC_PPS]
+    } else {
+      [&sps, &vps, VVC_PPS]
+    };
+    vvcc_of(&units).expect("a record")
+  };
+  // The field, from its count: of the fold `gci`, or of none.
+  let field = |gci: Option<Gci>| match gci {
+    Some(gci) => {
+      let bytes = gci.syntax(Syntax::default().u(1, 1).u(0, 1)).bytes();
+      [&[bytes.len() as u8, 2, 51][..], &bytes].concat()
+    }
+    None => vec![1, 2, 51, 0x80],
+  };
+  let gcis = core::iter::once(None).chain(GCIS.iter().copied().map(Some));
+  for vps in gcis.clone() {
+    for sps in gcis.clone() {
+      let what = format!("{vps:?}, {sps:?}");
+      let folded = match (vps, sps) {
+        (Some(vps), Some(sps)) => Some(Gci {
+          constraints: vps.constraints & sps.constraints,
+          // The additional bits are each set alike, of both.
+          additional: vps.additional.min(sps.additional),
+        }),
+        _ => None,
+      };
+      let made = record(vps, sps, true);
+      assert_eq!(made, record(vps, sps, false), "{what}: either order");
+      let field = field(folded);
+      assert_eq!(made[4..4 + field.len()], field, "{what}");
+    }
   }
-  .unit();
-  let record = vvcc_of(&[&vps, &sps, VVC_PPS]).expect("a record");
-  assert_eq!(record[4..7], [12, 2, 51]);
-  assert_eq!(record[7..19], field);
-  let record = vvcc_of(&[&sps, &vps, VVC_PPS]).expect("a record");
-  assert_eq!(record[4..8], [1, 2, 51, 0x80]);
+  // The review's: no constraint, and the first bit, in either order.
+  let none = Gci {
+    constraints: 0,
+    additional: 0,
+  };
+  let first = Gci {
+    constraints: 1 << 70,
+    additional: 0,
+  };
+  for vps_first in [true, false] {
+    for (vps, sps) in [(none, first), (first, none)] {
+      let made = record(Some(vps), Some(sps), vps_first);
+      // Past the count, the profile and tier, the level: the two flags,
+      // gci_present_flag 1, and the first constraint bit 0.
+      assert_eq!(made[7] >> 4 & 3, 0b10, "{vps:?}, {sps:?}, {vps_first}");
+    }
+  }
+  // Of two that set other bits, and other additional bits: the bits both
+  // set, of the fewer.
+  let one = Gci {
+    constraints: 0x7F_FFFF_FFFF_FFFF_FFFF,
+    additional: 13,
+  };
+  let other = Gci {
+    constraints: 0x40_0000_0000_0000_0001,
+    additional: 255,
+  };
+  let made = record(Some(one), Some(other), false);
+  let field = field(Some(Gci {
+    constraints: 0x40_0000_0000_0000_0001,
+    additional: 13,
+  }));
+  assert_eq!(made[4..4 + field.len()], field);
 }
 
 /// **Read past in place, by FFmpeg's readers and GPAC's**, each of which
@@ -2112,15 +2354,14 @@ fn vvcc_general_constraint_information_is_read_past_in_place() {
 }
 
 /// A VVC VPS of two layers, each its own output layer set, of two
-/// sub-layers, and of two profiles, tiers and levels of the lowest
-/// sub-layer alone (H.266, 7.3.2.3): the first [`vvc_ptl`]'s of `gci` and
-/// `sub_profiles`; the second the same where `stated`, else of its level
-/// and two flags alone (`vps_pt_present_flag` 0).
-fn vvc_vps_of_two(gci: Option<Gci>, sub_profiles: &[u32], stated: bool) -> Vec<u8> {
+/// sub-layers, and of two profiles, tiers and levels (H.266, 7.3.2.3): the
+/// first's `vps_ptl_max_tid` 0, the second's `max_tid`, and each of
+/// [`vvc_ptl`]'s of no constraint information.
+fn vvc_vps_of_two(max_tid: u64) -> Vec<u8> {
   // Its id, its layers and sub-layers less one;
   // `vps_default_ptl_dpb_hrd_max_tid_flag` 0, the layers all independent;
   // their ids; each an output layer set; two profiles, tiers and levels,
-  // each of `vps_ptl_max_tid` 0, the second's `vps_pt_present_flag` before.
+  // the second's `vps_pt_present_flag` 1 before its `vps_ptl_max_tid`.
   let syntax = Syntax::default()
     .u(1, 4)
     .u(1, 6)
@@ -2132,60 +2373,54 @@ fn vvc_vps_of_two(gci: Option<Gci>, sub_profiles: &[u32], stated: bool) -> Vec<u
     .u(1, 1)
     .u(1, 8)
     .u(0, 3)
-    .u(u64::from(stated), 1)
-    .u(0, 3)
+    .u(1, 1)
+    .u(max_tid, 3)
     .aligned();
-  let syntax = vvc_ptl(syntax, gci, &[], sub_profiles);
-  let syntax = if stated {
-    vvc_ptl(syntax, gci, &[], sub_profiles)
-  } else {
-    // Level 3.1, frame only, not multilayer; no sub-layer's level.
-    syntax.u(51, 8).u(1, 1).u(0, 1).aligned()
-  };
+  let syntax = vvc_ptl(syntax, None, &[], &[]);
+  let syntax = vvc_ptl(syntax, None, &[None; 2][..max_tid.min(2) as usize], &[]);
   unit(&vvc_header(14), syntax.u(0, 8))
 }
 
-/// **A VPS's profile, tier and level that writes no profile and tier is
-/// the one before it's** (H.266, 7.4.3.3: of `vps_pt_present_flag` 0, its
-/// profile, tier and general constraint information are inferred to be
-/// the one before it's; its sub-profiles are written with them alone,
-/// 7.3.3.1; review 2, 15). A VPS of two, the second of no profile and tier,
-/// makes the record of the VPS whose second states the first's — of no
-/// constraint information and of none, each of `GCIS`, of no sub-profile
-/// and of two — but for the VPS its array holds: its fields before the
-/// arrays one, where FFmpeg's writer folds the second as of no constraint
-/// information and of sub-profiles of 0 (`vvc.c` 133–140, 168–174).
-///
-/// PLANT: the structure folded as FFmpeg folds it — the record's constraint
-/// information none, its sub-profiles 0.
+/// **A VPS of more than one layer is refused by name**
+/// ([`RecordError::Multilayer`]): the record's output layer set, and the
+/// chroma format, bit depth, picture size and sub-layers of it, are
+/// derived of no multilayer encoder's or decoder's stream here. Read to its
+/// `vps_ptl_max_tid`s first, each refused past the VPS's
+/// `vps_max_sublayers_minus1` ([`Field::PtlMaxTid`], H.266, 7.4.3.3;
+/// `cbs_h266_syntax_template.c` 801), as the review's `ptl.py` VPS is — of
+/// two layers, two sub-layers, and a `vps_ptl_max_tid` of 2.
 #[test]
-fn vvcc_a_vps_profile_tier_level_of_no_profile_is_the_one_before_its() {
+fn vvcc_refuses_a_vps_of_more_than_one_layer_by_name() {
   let sps = VvcSps::PLAIN.unit();
-  let gcis = core::iter::once(None).chain(GCIS.iter().copied().map(Some));
-  for gci in gcis {
-    for sub_profiles in [&[][..], &[7, 0x8000_0001]] {
-      // The record's fields before its arrays: of an array a unit, each
-      // its type's byte, its count's two and its length's two.
-      let fields = |stated| {
-        let vps = vvc_vps_of_two(gci, sub_profiles, stated);
-        let units: [&[u8]; 3] = [&vps, &sps, VVC_PPS];
-        let mut record = vvcc_of(&units).expect("a record");
-        let arrays: usize = 1 + units.iter().map(|unit| 5 + unit.len()).sum::<usize>();
-        record.truncate(record.len() - arrays);
-        record
-      };
-      assert_eq!(
-        fields(false),
-        fields(true),
-        "{gci:?}, sub-profiles {sub_profiles:?}"
-      );
-    }
+  for max_tid in [0, 1] {
+    assert_eq!(
+      vvcc_of(&[&vvc_vps_of_two(max_tid), &sps, VVC_PPS]),
+      Err(RecordError::Multilayer(UnitKind::Vps)),
+      "{max_tid}"
+    );
   }
+  let past = Err(RecordError::Invalid {
+    kind: UnitKind::Vps,
+    field: Field::PtlMaxTid,
+  });
+  for max_tid in 2..=7 {
+    assert_eq!(
+      vvcc_of(&[&vvc_vps_of_two(max_tid), &sps, VVC_PPS]),
+      past,
+      "{max_tid}"
+    );
+  }
+  assert_eq!(
+    vvcc_of(&[&hex("0071104a003004022080000080"), &sps, VVC_PPS]),
+    past
+  );
+  // One layer is taken.
+  assert!(vvcc_of(&[&vvc_vps(&[None]), &sps, VVC_PPS]).is_ok());
 }
 
 /// **The largest frame of a `vvcC`** — general constraint information of
 /// 255 additional bits, 43 bytes of it; six sub-layers' levels; 255
-/// sub-profiles; an array of each of the six kinds — is 1 101 bytes, and
+/// sub-profiles; an array of each of the seven kinds — is 1 102 bytes, and
 /// `same_record` frames it whole.
 ///
 /// PLANT: `same_record`'s frame a byte short: it panics.
@@ -2195,24 +2430,25 @@ fn vvcc_frames_its_largest_record_whole() {
   let vps = vvc_vps_of(&[Some(16); 6], Some(GCIS[4]), &sub_profiles);
   let other = |kind| unit(&vvc_header(kind), Syntax::default().u(0x55, 8));
   let units = [
+    other(13),
     other(12),
     vps,
     VvcSps::PLAIN.unit(),
     VVC_PPS.to_vec(),
+    other(17),
     other(23),
-    other(24),
   ];
   let config = annex_b(&units.iter().map(Vec::as_slice).collect::<Vec<_>>());
   let record = Vvcc::of(&config, true).expect("a record");
   let held: usize = units.iter().map(|unit| 2 + unit.len()).sum();
-  assert_eq!(record.len() - held, 1101, "the frame");
+  assert_eq!(record.len() - held, 1102, "the frame");
   assert!(record.same_record(&Vvcc::of(&config, true).expect("a record")));
 }
 
 #[test]
 fn vvcc_refuses_by_name() {
   use RecordError as E;
-  use UnitKind::{Opi, Pps, PrefixSei, Sps, Vps};
+  use UnitKind::{Dci, Opi, Pps, PrefixSei, Sps, Vps};
   let sps = VvcSps::PLAIN.unit();
   let vps = vvc_vps(&[]);
   assert!(vvcc_of(&[&vps, &sps, VVC_PPS]).is_ok());
@@ -2227,7 +2463,9 @@ fn vvcc_refuses_by_name() {
   );
 
   let opi = vvc_header(12);
+  let dci = vvc_header(13);
   for (unit, others, kind, most) in [
+    (&dci[..], [&sps[..], VVC_PPS], Dci, 1),
     (&opi[..], [&sps[..], VVC_PPS], Opi, 1),
     (&vps[..], [&sps[..], VVC_PPS], Vps, 16),
     (&sps[..], [&vps[..], VVC_PPS], Sps, 16),
@@ -2285,17 +2523,18 @@ fn vvcc_refuses_by_name() {
     },
     Field::Subpictures,
   );
-  assert!(
-    vvcc_of(&[
+  // The fewest and the most H.266 allows (7.4.3.4, Table A.1).
+  for subpictures in [0, 1, 999] {
+    let made = vvcc_of(&[
       &VvcSps {
-        subpictures: Some(0),
+        subpictures: Some(subpictures),
         ..plain
       }
       .unit(),
-      VVC_PPS
-    ])
-    .is_ok()
-  );
+      VVC_PPS,
+    ]);
+    assert!(made.is_ok(), "{subpictures}: {made:?}");
+  }
   // Eight sub-layers of a VPS: the three bits after its id and its layers.
   let mut eight = vps.clone();
   eight[3] |= 0x38;
@@ -2308,16 +2547,25 @@ fn vvcc_refuses_by_name() {
   );
 }
 
-/// A complete record declares its parameter sets' arrays complete, and no
-/// other; the operating point information's array holds no count.
+/// **Every kind 14496-15 allows `vvcC`'s arrays** (11.2.4.2.3) — DCI,
+/// OPI, VPS, SPS, PPS, prefix APS, prefix SEI — is held, in the order it
+/// recommends, whatever the configuration's; a complete record declares
+/// the arrays of DCI, VPS, SPS and PPS units complete, as it requires of
+/// `vvc1`, and no other; the DCI's and the operating point information's
+/// arrays hold no count (11.2.4.2.2). FFmpeg's writer drops the DCI and
+/// the APS (`vvc.c` 914–916).
+///
+/// PLANT: the DCI or the APS left out; the DCI's array counted; the DCI's
+/// not declared complete.
 #[test]
 fn vvcc_declares_its_parameter_sets_arrays_complete() {
   let sps = VvcSps::PLAIN.unit();
   let vps = vvc_vps(&[]);
   let opi = [0, 12 << 3 | 1, 0x80];
+  let dci = [0, 13 << 3 | 1, 0x00, 0x80];
+  let aps = [0, 17 << 3 | 1, 0x55, 0x80];
   let sei = [0, 23 << 3 | 1, 0x80];
-  let suffix = [0, 24 << 3 | 1, 0x80];
-  let config = annex_b(&[&suffix, &sei, VVC_PPS, &sps, &vps, &opi]);
+  let config = annex_b(&[&sei, &aps, VVC_PPS, &sps, &dci, &vps, &opi]);
   let arrays = |complete: bool| {
     let record = Kind::Vvcc { complete }.record(&config).expect("a record");
     // Past the first byte and the profile, tier and level the VPS writes,
@@ -2330,7 +2578,7 @@ fn vvcc_declares_its_parameter_sets_arrays_complete() {
       let kind = record[at];
       kinds.push(kind);
       at += 1;
-      let units = if kind & 0x1F == 12 {
+      let units = if matches!(kind & 0x1F, 12 | 13) {
         1
       } else {
         at += 2;
@@ -2343,8 +2591,111 @@ fn vvcc_declares_its_parameter_sets_arrays_complete() {
     assert_eq!(at, record.len(), "the arrays fill the record");
     kinds
   };
-  assert_eq!(arrays(true), [12, 0x80 | 14, 0x80 | 15, 0x80 | 16, 23, 24]);
-  assert_eq!(arrays(false), [12, 14, 15, 16, 23, 24]);
+  assert_eq!(
+    arrays(true),
+    [0x80 | 13, 12, 0x80 | 14, 0x80 | 15, 0x80 | 16, 17, 23]
+  );
+  assert_eq!(arrays(false), [13, 12, 14, 15, 16, 17, 23]);
+}
+
+/// **No unit is left out unsaid** (14496-15, 11.2.4.2.3): a unit of a type
+/// no array holds and of a decoding process is refused by its type
+/// ([`RecordError::UnitType`]) — a VCL unit, a picture header, a suffix
+/// APS, a suffix SEI unit, which FFmpeg's writer keeps in an array no
+/// array may be, a reserved or unspecified type — and one of none — an
+/// access unit delimiter, an end of sequence or of bitstream, filler data
+/// — is left out, and said so ([`Vvcc::dropped_units`]); its record the
+/// record of the configuration without it. A unit that ends inside its
+/// header is refused ([`RecordError::Headerless`]).
+///
+/// PLANT: a suffix SEI unit kept, or left out unsaid; an access unit
+/// delimiter refused, or left out unsaid.
+#[test]
+fn vvcc_leaves_out_no_unit_unsaid() {
+  let sps = VvcSps::PLAIN.unit();
+  let plain = annex_b(&[&sps, VVC_PPS]);
+  let record = Vvcc::of(&plain, true).expect("a record");
+  assert!(!record.dropped_units());
+  for kind in [20, 21, 22, 25] {
+    let with = annex_b(&[
+      &unit(&vvc_header(kind), Syntax::default().u(0x50, 8)),
+      &sps,
+      VVC_PPS,
+    ]);
+    let made = Vvcc::of(&with, true).expect("a record");
+    assert!(made.dropped_units(), "{kind}");
+    assert!(made.same_record(&record), "{kind}");
+    assert_eq!(made.len(), record.len(), "{kind}");
+  }
+  let kept = [12, 13, 14, 15, 16, 17, 23];
+  for kind in (0..32).filter(|kind| !kept.contains(kind) && ![20, 21, 22, 25].contains(kind)) {
+    let with = annex_b(&[
+      &sps,
+      VVC_PPS,
+      &unit(&vvc_header(kind), Syntax::default().u(0x50, 8)),
+    ]);
+    assert_eq!(
+      Kind::Vvcc { complete: true }.record(&with),
+      Err(RecordError::UnitType(kind)),
+      "{kind}"
+    );
+  }
+  assert_eq!(
+    Kind::Vvcc { complete: false }.record(&annex_b(&[&sps, &[0x08], VVC_PPS])),
+    Err(RecordError::Headerless)
+  );
+  // An empty unit, between two start codes, is no unit.
+  assert!(
+    Kind::Vvcc { complete: false }
+      .record(&annex_b(&[&sps, &[], VVC_PPS]))
+      .is_ok()
+  );
+}
+
+/// Each kept unit's header as H.266 requires it (7.4.2.2) — a
+/// `forbidden_zero_bit` and a `nuh_reserved_zero_bit` of 0; a
+/// `nuh_layer_id` of at most 55; a `nuh_temporal_id_plus1` not 0, and of a
+/// DCI, an operating point information unit, a VPS and an SPS 1 — a field
+/// each, refused by its name; a PPS, an APS and an SEI unit may be of a
+/// higher sub-layer, and any of a layer above the first.
+#[test]
+fn vvcc_refuses_a_header_by_its_field() {
+  use UnitKind::{Dci, Opi, Pps, PrefixAps, PrefixSei, Sps, Vps};
+  let units = [
+    vec![0, 13 << 3 | 1, 0x00, 0x80],
+    vec![0, 12 << 3 | 1, 0x80],
+    vvc_vps(&[]),
+    VvcSps::PLAIN.unit(),
+    VVC_PPS.to_vec(),
+    vec![0, 17 << 3 | 1, 0x55, 0x80],
+    vec![0, 23 << 3 | 1, 0x80],
+  ];
+  for (at, kind) in [Dci, Opi, Vps, Sps, Pps, PrefixAps, PrefixSei]
+    .into_iter()
+    .enumerate()
+  {
+    let with = |first: u8, second: u8| {
+      let mut units = units.clone();
+      units[at][0] = first;
+      units[at][1] = second;
+      let units: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+      vvcc_of(&units)
+    };
+    let second = units[at][1];
+    let field = |field| Err(RecordError::Invalid { kind, field });
+    assert_eq!(with(0x80, second), field(Field::ForbiddenZeroBit), "{kind}");
+    assert_eq!(with(0x40, second), field(Field::ReservedZeroBit), "{kind}");
+    assert_eq!(with(56, second), field(Field::LayerId), "{kind}");
+    assert_eq!(with(63, second), field(Field::LayerId), "{kind}");
+    assert!(with(55, second).is_ok(), "{kind}");
+    assert_eq!(with(0, second & 0xF8), field(Field::TemporalId), "{kind}");
+    let higher = with(0, second & 0xF8 | 2);
+    if at <= 3 {
+      assert_eq!(higher, field(Field::TemporalId), "{kind}");
+    } else {
+      assert!(higher.is_ok(), "{kind}");
+    }
+  }
 }
 
 /// Each refusal says what it refuses.
@@ -2397,6 +2748,30 @@ fn a_refusal_is_displayed_by_its_name() {
     (
       RecordError::UpperLayer(UnitKind::SuffixSei),
       "a suffix SEI unit of a layer above the base, which this record does not hold",
+    ),
+    (
+      RecordError::UnitType(24),
+      "the configuration holds a NAL unit of type 24, which the record holds no array of",
+    ),
+    (RecordError::Headerless, "a NAL unit ends inside its header"),
+    (
+      RecordError::Multilayer(UnitKind::Vps),
+      "a video parameter set of more than one layer, whose output layer sets this record does \
+       not derive",
+    ),
+    (
+      RecordError::Invalid {
+        kind: UnitKind::Dci,
+        field: Field::TemporalId,
+      },
+      "a decoding capability information unit holds a temporal id the standard does not allow",
+    ),
+    (
+      RecordError::Invalid {
+        kind: UnitKind::PrefixAps,
+        field: Field::ForbiddenZeroBit,
+      },
+      "a prefix adaptation parameter set holds a forbidden zero bit the standard does not allow",
     ),
   ] {
     assert_eq!(refusal.to_string(), text);

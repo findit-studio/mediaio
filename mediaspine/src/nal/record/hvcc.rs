@@ -37,11 +37,36 @@ const BIT_DEPTH_MOST: u8 = 7;
 /// E.3.1; `hevc.c` 32).
 const SPATIAL_SEGMENTATION_MOST: u32 = 4095;
 
+/// The `nuh_layer_id` H.265 reserves, which FFmpeg's CBS refuses and its
+/// parser drops (7.4.2.2; `cbs_h265_syntax_template.c` 44, `h2645_parse.c`
+/// 650–651).
+const LAYER_ID_RESERVED: u8 = 63;
+
 /// The array a unit is kept in, by its header's `nal_unit_type`; `None` for
 /// a unit the record leaves out, an empty one among them.
 fn array(unit: &[u8]) -> Option<usize> {
   let kind = (unit.first()? >> 1) & 0x3F;
   ARRAYS.iter().position(|&(kept, _)| kept == kind)
+}
+
+/// The header of a unit of the array `index` (H.265, 7.3.1.2), its two
+/// bytes `first` and `second`, as 7.4.2.2 requires it — a
+/// `forbidden_zero_bit` of 0, which FFmpeg's parser drops a unit of; a
+/// `nuh_layer_id` short of 63; a `nuh_temporal_id_plus1` not 0, which
+/// FFmpeg's parser drops, and of 1 — a TemporalId of 0 — for a VPS and an
+/// SPS — and its layer; or its field, where it is not.
+fn header(first: u8, second: u8, index: usize) -> Result<u8, Field> {
+  let layer = (first & 1) << 5 | second >> 3;
+  let temporal_id_plus1 = second & 0x07;
+  if first & 0x80 != 0 {
+    Err(Field::ForbiddenZeroBit)
+  } else if layer == LAYER_ID_RESERVED {
+    Err(Field::LayerId)
+  } else if temporal_id_plus1 == 0 || (temporal_id_plus1 != 1 && index < 2) {
+    Err(Field::TemporalId)
+  } else {
+    Ok(layer)
+  }
 }
 
 /// HEVC's `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15, 8.3.3.1), of
@@ -61,9 +86,11 @@ fn array(unit: &[u8]) -> Option<usize> {
 /// - **the chroma format, the bit depths and the temporal id nesting**: the
 ///   last SPS's; **the temporal layers**: the most any VPS or SPS declares;
 /// - **`min_spatial_segmentation_idc`**: the least any SPS's VUI declares,
-///   and 0 where none does; **the parallelism type**: the last PPS's —
-///   tiles 2, wavefronts 3, both 0, neither 1 — and 0 where no spatial
-///   segmentation is declared;
+///   and 0 where none does — or where the least is past the 0 to 4095
+///   H.265 allows, which is said
+///   ([`segmentation_dropped`](Self::segmentation_dropped)); **the
+///   parallelism type**: the last PPS's — tiles 2, wavefronts 3, both 0,
+///   neither 1 — and 0 where no spatial segmentation is written;
 /// - the average frame rate 0, the constant frame rate 0, and a length
 ///   size of four bytes.
 ///
@@ -89,9 +116,8 @@ pub struct Hvcc<'a> {
   /// The 48 constraint indicator flags.
   constraints: u64,
   level: u8,
-  /// The least `min_spatial_segmentation_idc` read; one past its most
-  /// until one is.
-  spatial_segmentation: u32,
+  /// The least `min_spatial_segmentation_idc` read, where one is.
+  spatial_segmentation: Option<u32>,
   parallelism: u8,
   chroma: u8,
   luma: u8,
@@ -111,7 +137,10 @@ impl<'a> Hvcc<'a> {
   /// ([`RecordError::UnitTooLong`]); more than 65 535 units of a kind, or,
   /// of a complete record, more than 16 VPSs, 16 SPSs or 64 PPSs
   /// ([`RecordError::TooMany`]); a complete record of no VPS, no SPS or no
-  /// PPS ([`RecordError::Missing`]); a kept unit of a layer above the base
+  /// PPS ([`RecordError::Missing`]); a kept unit whose header H.265 does not allow — a
+  /// `forbidden_zero_bit` of 1, the reserved `nuh_layer_id` 63, a
+  /// `nuh_temporal_id_plus1` of 0, a TemporalId past 0 of a VPS or an SPS
+  /// ([`RecordError::Invalid`]); a kept unit of a layer above the base
   /// ([`RecordError::UpperLayer`]); a parameter set that ends before the
   /// record's fields ([`RecordError::Truncated`]) or holds a value the
   /// standard does not allow on the way to them ([`RecordError::Invalid`]);
@@ -130,7 +159,7 @@ impl<'a> Hvcc<'a> {
       compatibility: u32::MAX,
       constraints: (1 << 48) - 1,
       level: 0,
-      spatial_segmentation: SPATIAL_SEGMENTATION_MOST + 1,
+      spatial_segmentation: None,
       parallelism: 0,
       chroma: 0,
       luma: 0,
@@ -148,7 +177,9 @@ impl<'a> Hvcc<'a> {
       let &[first, second, ref payload @ ..] = unit else {
         return Err(RecordError::Truncated(kind));
       };
-      if ((first & 1) << 5) | (second >> 3) != 0 {
+      let layer =
+        header(first, second, index).map_err(|field| RecordError::Invalid { kind, field })?;
+      if layer != 0 {
         return Err(RecordError::UpperLayer(kind));
       }
       record.groups[index].add(unit, kind, UNITS_MOST)?;
@@ -421,7 +452,12 @@ impl<'a> Hvcc<'a> {
       // motion_vectors_over_pic_boundaries_flag,
       // restricted_ref_pic_lists_flag.
       bits.skip(3)?;
-      self.spatial_segmentation = self.spatial_segmentation.min(bits.ue()?);
+      let read = bits.ue()?;
+      self.spatial_segmentation = Some(
+        self
+          .spatial_segmentation
+          .map_or(read, |least| least.min(read)),
+      );
     }
     Ok(())
   }
@@ -562,11 +598,21 @@ impl<'a> Hvcc<'a> {
   /// writes them: no segmentation declared, or one past the field, none,
   /// and no parallelism type of it (`hevc.c` 979–988).
   fn segmentation(&self) -> (u16, u8) {
-    if self.spatial_segmentation > SPATIAL_SEGMENTATION_MOST || self.spatial_segmentation == 0 {
-      (0, 0)
-    } else {
-      (self.spatial_segmentation as u16, self.parallelism)
+    match self.spatial_segmentation {
+      Some(least @ 1..=SPATIAL_SEGMENTATION_MOST) => (least as u16, self.parallelism),
+      _ => (0, 0),
     }
+  }
+
+  /// Whether the least `min_spatial_segmentation_idc` the SPSs declare is
+  /// past the 0 to 4095 H.265 allows (E.3.1) and the record's 12 bits —
+  /// 4096, which FFmpeg's writer takes for within them — and so written as
+  /// no segmentation, and of no parallelism type: for the caller to say
+  /// so.
+  pub fn segmentation_dropped(&self) -> bool {
+    self
+      .spatial_segmentation
+      .is_some_and(|least| least > SPATIAL_SEGMENTATION_MOST)
   }
 
   /// Whether `other` writes the record this does, byte for byte: of two
