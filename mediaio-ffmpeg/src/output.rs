@@ -1160,7 +1160,9 @@ impl<W> Output<W> {
 ///
 /// Refused by name as [`Output::open`] refuses it: a name libavformat does
 /// not know, a name holding a NUL, and a muxer that writes no byte stream
-/// of its own. Nothing is allocated: the name is copied onto the stack.
+/// of its own. The name is looked up from a copy on the stack, not
+/// allocated; a refusal holds the name it refuses, which is copied
+/// (`Utf8Bytes`, inline where it is short).
 pub fn resolve(container: &str) -> Result<&'static str, OutputError> {
   let oformat = guess(container)?;
   // SAFETY: `oformat` is the non-null static muxer `guess` found; its
@@ -1172,12 +1174,12 @@ pub fn resolve(container: &str) -> Result<&'static str, OutputError> {
 /// The longest container name looked up. `av_guess_format` matches a
 /// short name whole against each muxer's (`av_match_name`), and no
 /// muxer's is near it — `webm_dash_manifest`'s 18 bytes the longest of
-/// FFmpeg 8 — so a longer one names none, and is refused as unknown.
+/// FFmpeg 9.0.1 — so a longer one names none, and is refused as unknown.
 const CONTAINER_NAME_BYTES_MAX: usize = 63;
 
 /// The static muxer libavformat names `container`, of a byte stream:
 /// `av_guess_format` by the short name alone, the name copied onto the
-/// stack, NUL-terminated — nothing allocated.
+/// stack, NUL-terminated — the lookup allocating nothing.
 fn guess(container: &str) -> Result<NonNull<AVOutputFormat>, OutputError> {
   if container.as_bytes().contains(&0) {
     return Err(OutputError::Nul {
@@ -1187,16 +1189,23 @@ fn guess(container: &str) -> Result<NonNull<AVOutputFormat>, OutputError> {
   let unknown = || OutputError::UnknownContainer {
     name: Utf8Bytes::from(container),
   };
-  let mut name = [0u8; CONTAINER_NAME_BYTES_MAX + 1];
-  name
+  let mut buffer = [0u8; CONTAINER_NAME_BYTES_MAX + 1];
+  buffer
     .get_mut(..container.len())
     .filter(|_| container.len() <= CONTAINER_NAME_BYTES_MAX)
     .ok_or_else(unknown)?
     .copy_from_slice(container.as_bytes());
-  // SAFETY: `name` holds the name and at least one NUL after it, live
-  // for the call; the other two arguments may be null. libavformat
-  // answers a static muxer or null.
-  let oformat = unsafe { av_guess_format(name.as_ptr().cast(), ptr::null(), ptr::null()) };
+  // The terminator, held by the type the call takes: the buffer's first
+  // NUL ends the name it was copied, or the name is refused — never a
+  // read past the buffer, whatever the bound above.
+  let name = core::ffi::CStr::from_bytes_until_nul(&buffer)
+    .ok()
+    .filter(|name| name.to_bytes().len() == container.len())
+    .ok_or_else(unknown)?;
+  // SAFETY: `name` is a NUL-terminated string within `buffer`, live for
+  // the call; the other two arguments may be null. libavformat answers a
+  // static muxer or null.
+  let oformat = unsafe { av_guess_format(name.as_ptr(), ptr::null(), ptr::null()) };
   let Some(oformat) = NonNull::new(oformat.cast_mut()) else {
     return Err(unknown());
   };

@@ -3630,6 +3630,24 @@ pub enum Uncarried {
     /// What it lost.
     loss: MpegLoss,
   },
+  /// An audio track's packets written at its stream's running count of
+  /// samples where their times fit no one count, each within one tick of
+  /// the track's clock of it: Ogg places each Opus, Vorbis and FLAC packet
+  /// where the one before it ended, and a time FFmpeg's stream copy
+  /// rounded to the other side of the count (`av_rescale_delta`,
+  /// `libavutil/mathematics.c` 168–189 in FFmpeg 9.0.1) is read back a
+  /// tick from the time offered ([`goat::ogg`]). `largest` is the move
+  /// furthest from it, the time offered less the time read back, in the
+  /// track's clock. Reported once a track, at the first packet moved, the
+  /// line's `largest` kept the furthest as later packets are written; a
+  /// time further than a tick from the count is refused
+  /// ([`OggPacketRule::Gap`], [`OggPacketRule::Overlap`]).
+  TimesMoved {
+    /// The track.
+    track: TrackIndex,
+    /// The furthest move, the time offered less the time written.
+    largest: Timestamp,
+  },
   /// A track a reader numbers otherwise than the table: its stream is
   /// read back as the `read_as`-th. Ogg puts a Theora stream's first page
   /// before every other stream's, which readers number the streams by; a
@@ -11744,7 +11762,7 @@ enum MuxRoad<W, C: FfmpegCarrier> {
   /// libavformat: every container of table H but Ogg and MPEG audio.
   Lavf(Lavf<W, C>),
   /// Ogg, through oggoat (findit-studio/mediaio#97).
-  Ogg(goat::ogg::OggMuxer<W>),
+  Ogg(goat::ogg::OggMuxer<W, C::Buffer>),
   /// MPEG audio, through mpegoat (findit-studio/mediaio#98).
   Mpeg(goat::mpeg::MpegMuxer<W>),
 }
@@ -12088,7 +12106,7 @@ where
   ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, VideoTrackPacket<Ffmpeg, C::Buffer>>> {
     match &mut self.road {
       MuxRoad::Lavf(muxer) => muxer.write_video(packet),
-      MuxRoad::Ogg(muxer) => muxer.write_video::<C>(packet),
+      MuxRoad::Ogg(muxer) => muxer.write_video(packet),
       MuxRoad::Mpeg(muxer) => muxer.refuse_kind(packet.track(), TrackKind::Video, packet),
     }
   }
@@ -12099,7 +12117,7 @@ where
   ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, AudioTrackPacket<Ffmpeg, C::Buffer>>> {
     match &mut self.road {
       MuxRoad::Lavf(muxer) => muxer.write_audio(packet),
-      MuxRoad::Ogg(muxer) => muxer.write_audio::<C>(packet),
+      MuxRoad::Ogg(muxer) => muxer.write_audio(packet),
       MuxRoad::Mpeg(muxer) => muxer.write_audio::<C>(packet),
     }
   }

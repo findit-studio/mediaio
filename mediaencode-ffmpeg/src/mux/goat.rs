@@ -31,7 +31,9 @@
 //! **Allocation.** What a road holds is allocated at open, fallibly — the
 //! writer's buffers (oggoat's page buffer a track and its header
 //! packets) and this layer's tables, the report's room for what a packet
-//! and the end may add among them — and a failure is refused by name
+//! and the end may add and the room for the packets an Ogg audio stream
+//! holds until its anchor is chosen (`HOLD_PACKETS` a stream) among
+//! them — and a failure is refused by name
 //! ([`OggOpenRule::OutOfMemory`], [`MpegOpenRule::OutOfMemory`]); mpegoat
 //! itself allocates nothing, its writer — the Xing frame it reserves
 //! among it — a fixed buffer. A packet allocates nothing: what it
@@ -40,7 +42,7 @@
 //! — a failure refuses the packet by name
 //! ([`FfmpegMuxRefusal::OutOfMemory`]), handed back, nothing written. No
 //! byte of a packet is copied: a page's bytes are written from the packet
-//! itself. The finish asks for the room of its own lines the same way,
+//! itself, and a packet held keeps the caller's buffer, moved in. The finish asks for the room of its own lines the same way,
 //! where the writes left less ([`FfmpegMuxRefusal::OutOfMemory`] at
 //! [`MuxStage::Trailer`]); the container's name is resolved from the
 //! stack. Laws O20 and M16 fail each allocation an open, a write and a
@@ -116,31 +118,50 @@
 //! which no count of samples places — against the nearest tick of its
 //! stream's frame rate.
 //!
+//! The count is anchored at the stream's time origin — where its first
+//! sample is presented, before any the decoder drops: Opus's pre-skip
+//! (OpusHead, and the skip the first packet's side data states), an
+//! MPEG encoder's delay, the first Vorbis packet's own duration. A track
+//! whose tick is coarser than a sample states its first time to the
+//! tick, not to the sample, so the anchor is every count of samples the
+//! first time agrees with ([`Span`]), narrowed by each time after it:
+//! the stream's origin where the span holds it, else the count every
+//! time so far agrees with.
+//!
 //! A time that agrees is written at the count, and nothing is reported:
-//! a reader reads it back in the track's own tick. One that does not is
-//! never moved unsaid. Where the container carries the difference
-//! exactly, and FFmpeg reads the same times back, it is written; else it
-//! is refused by name, or — where the container states no time to refuse
-//! it by — reported by name. Each container decides by what FFmpeg reads
-//! back:
+//! a reader reads it back in the track's own tick. One within one tick
+//! of the track's clock of it ([`within_a_tick`]) — what FFmpeg's own
+//! `-c copy` writes, rescaling each time to the coarser tick with
+//! `av_rescale_delta` (libavutil/mathematics.c 168–189) — is written at
+//! the count and reported by name, once per track, with the largest
+//! move ([`Uncarried::TimesMoved`]). One
+//! further off is a gap or an overlap, and never moved unsaid. Where the
+//! container carries the difference exactly, and FFmpeg reads the same
+//! times back, it is written; else it is refused by name, or — where the
+//! container states no time to refuse it by — reported by name. Each
+//! container decides by what FFmpeg reads back:
 //!
 //! - **Ogg audio** carries no gap and no overlap: oggoat (at its pinned
 //!   revision) places each Opus, Vorbis and FLAC packet where the one
 //!   before ended (`mapping::follows`), as FFmpeg's reader times a page's
-//!   packets back from its position, one after the other. A time that
-//!   disagrees is refused by name — oggoat's
-//!   [`OggPacketRule::Gap`](super::OggPacketRule::Gap) or
+//!   packets back from its position, one after the other. A gap or an
+//!   overlap is refused by name — oggoat's
+//!   [`OggPacketRule::Gap`] or
 //!   [`Overlap`](super::OggPacketRule::Overlap), the count it expected and
 //!   the tick offered, where the offered time lands on a tick of the
-//!   stream's clock, else [`FfmpegMuxRefusal::ClockInexact`].
+//!   stream's clock, else [`FfmpegMuxRefusal::ClockInexact`]. While a
+//!   stream's anchor is still more than one count, its packets are held
+//!   — at most `HOLD_PACKETS` (64) per audio stream, room reserved, and
+//!   fallibly, at the open — and written once one anchor is chosen.
 //! - **Ogg video** carries a gap — a frame's position states its own
 //!   tick of the frame rate — so a frame is written at its time's nearest
 //!   tick where that agrees with it; one between two ticks is refused by
 //!   name ([`FfmpegMuxRefusal::ClockInexact`]), never rounded.
 //! - **MPEG audio** states no time a reader reads: a frame is read where
-//!   the samples before it end, whatever its time. A time that disagrees
-//!   is reported ([`Rewrite::Timeline`](super::Rewrite::Timeline)), and a
-//!   duration other than the frame's samples
+//!   the samples before it end, whatever its time, and FFmpeg presents
+//!   the first at zero. A time that disagrees with the frames' count from
+//!   zero is reported ([`Rewrite::Timeline`](super::Rewrite::Timeline)),
+//!   and a duration other than the frame's samples
 //!   ([`Rewrite::Durations`](super::Rewrite::Durations)).
 //!
 //! # File-level tags
@@ -412,33 +433,112 @@ pub(super) fn on_clock(at: Timestamp, clock: Timebase, kept: Option<i64>) -> Opt
   Some((near, agrees(near, clock, at)))
 }
 
-/// Where a stream's first packet starts, in ticks of `clock`, where no
-/// count of samples places it yet and its own time lands on no tick: the
-/// start whose end — `held` ticks later, the samples the packet holds,
-/// where its stated duration agrees with them — is its stated end, where
-/// that lands on a tick exactly. A first packet that starts before zero,
-/// as an encoder's does, ends at the stream's zero, which a Matroska
-/// millisecond counts exactly where the start lands between two samples:
-/// from there the count of samples runs as the source's times do. `None`
-/// where the start lands on a tick, or the end on none, or the packet's
-/// duration is not stated, its samples not known, or the two disagree —
-/// its start is then its own time's nearest tick.
-pub(super) fn first_start(
-  presented: Timestamp,
-  duration: Option<Timestamp>,
-  held: Option<i64>,
-  clock: Timebase,
-) -> Option<i64> {
-  let (duration, held) = (duration?, held?);
-  let base = presented.timebase();
-  if duration.timebase() != base
-    || base.checked_rescale_exact(presented.pts(), clock).is_some()
-    || !agrees(held, clock, duration)
-  {
-    return None;
+/// The run of ticks of a stream's clock a time of the track's agrees with
+/// ([`agrees`]): every tick from `lo` to `hi`, each counted at the
+/// nearest tick of the track's clock as the time. Where a track's tick is
+/// longer than a sample — a Matroska millisecond over 44.1 kHz — the run
+/// is the samples that millisecond rounds from; where it is shorter, one
+/// tick or none. A stream's anchor — where its count of samples starts —
+/// is judged by these runs: the anchors every packet's time agrees with,
+/// each run moved back by the samples before its packet, are the runs'
+/// meet ([`Span::meet`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Span {
+  /// The first tick of the run.
+  pub(super) lo: i64,
+  /// The last.
+  pub(super) hi: i64,
+}
+
+impl Span {
+  /// The ticks of `clock` that agree with `at`: found from the nearest,
+  /// out to each end by doubling and then halving, the rule itself
+  /// ([`agrees`]) judging every step — the ticks that round to one time
+  /// are a run, rounding being monotone. `None` where no tick agrees, or
+  /// none is near enough to count.
+  pub(super) fn of(at: Timestamp, clock: Timebase) -> Option<Self> {
+    let near = at
+      .timebase()
+      .checked_rescale_with(at.pts(), clock, Rounding::Nearest)?;
+    if !agrees(near, clock, at) {
+      return None;
+    }
+    let edge = |toward: i64| {
+      let mut good = near;
+      let mut step = 1i64;
+      let bad = loop {
+        let Some(tick) = step
+          .checked_mul(toward)
+          .and_then(|step| near.checked_add(step))
+        else {
+          return good;
+        };
+        if !agrees(tick, clock, at) {
+          break tick;
+        }
+        good = tick;
+        let Some(next) = step.checked_mul(2) else {
+          return good;
+        };
+        step = next;
+      };
+      let (mut good, mut bad) = (i128::from(good), i128::from(bad));
+      while (bad - good).abs() > 1 {
+        let mid = good + (bad - good) / 2;
+        // Between two ticks of an `i64`: an `i64`.
+        if agrees(mid as i64, clock, at) {
+          good = mid;
+        } else {
+          bad = mid;
+        }
+      }
+      good as i64
+    };
+    Some(Self {
+      lo: edge(-1),
+      hi: edge(1),
+    })
   }
-  let end = base.checked_rescale_exact(presented.pts().checked_add(duration.pts())?, clock)?;
-  end.checked_sub(held)
+
+  /// The run moved back by `by` ticks: the anchors a packet `by` ticks
+  /// after the anchor agrees with.
+  pub(super) fn back(self, by: i64) -> Option<Self> {
+    Some(Self {
+      lo: self.lo.checked_sub(by)?,
+      hi: self.hi.checked_sub(by)?,
+    })
+  }
+
+  /// The ticks both runs hold; `None` where they hold none in common.
+  pub(super) fn meet(self, other: Self) -> Option<Self> {
+    let (lo, hi) = (self.lo.max(other.lo), self.hi.min(other.hi));
+    (lo <= hi).then_some(Self { lo, hi })
+  }
+
+  /// Whether the run holds `tick`.
+  pub(super) const fn holds(self, tick: i64) -> bool {
+    self.lo <= tick && tick <= self.hi
+  }
+
+  /// `tick` where the run holds it, else the run's end nearest it.
+  pub(super) fn nearest(self, tick: i64) -> i64 {
+    tick.clamp(self.lo, self.hi)
+  }
+}
+
+/// How far `at`, a time of the track's clock, lies from `ticks` of
+/// `clock` counted at the nearest tick of the track's clock, in the
+/// track's ticks, where it is one tick or less: a time that does not
+/// agree with a count of samples, but rounds otherwise than to the
+/// nearest — FFmpeg's stream copy carries the times it shifts by
+/// `av_rescale_delta` (`libavutil/mathematics.c` 168–189 in FFmpeg
+/// 9.0.1), which keeps a count of samples of its own and takes each time
+/// from it, to either side of the time's own rounding. `None` where it
+/// lies further.
+pub(super) fn within_a_tick(ticks: i64, clock: Timebase, at: Timestamp) -> Option<i64> {
+  let read = clock.checked_rescale_with(ticks, at.timebase(), Rounding::Nearest)?;
+  let moved = at.pts().checked_sub(read)?;
+  (moved.abs() <= 1).then_some(moved)
 }
 
 /// [`on_clock`], where a time that does not agree is refused by name
@@ -462,6 +562,18 @@ pub(super) fn ticks_of(
       timestamp: at,
     })),
   }
+}
+
+/// The skip and the discard of skip-samples side data — two
+/// little-endian 32-bit counts, then two reasons — where it holds the
+/// ten bytes FFmpeg's writer reads (`mp3enc.c` 369 in FFmpeg 9.0.1).
+pub(super) fn skip_samples(data: &[u8]) -> Option<(u32, u32)> {
+  if data.len() < 10 {
+    return None;
+  }
+  let skip = u32::from_le_bytes(data[0..4].try_into().ok()?);
+  let discard = u32::from_le_bytes(data[4..8].try_into().ok()?);
+  Some((skip, discard))
 }
 
 /// Each kind of coded side data `ticket` declares of `track` — replay

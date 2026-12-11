@@ -2327,8 +2327,8 @@ fn coded_kinds(path: &Path) -> Vec<Vec<i32>> {
 /// report says so once ([`Uncarried::CodedSideData`],
 /// [`CodedSideDataReadBack::Lost`]).
 ///
-/// Control: the same stream of no gain — nothing of the kind declared,
-/// nothing reported.
+/// Controls: the same stream of no gain — nothing of the kind declared,
+/// nothing reported; its gain declared twice — one line, once a kind.
 #[test]
 fn m13_replay_gain_is_reported_not_written() {
   let Some(corpus) = Corpus::new() else { return };
@@ -2386,6 +2386,54 @@ fn m13_replay_gain_is_reported_not_written() {
     };
     assert_eq!(lines(&report), expected, "{gained}: {report:?}");
   }
+
+  // The gain declared twice, as an `AVCodecParameters` may hold it: one
+  // line, once a kind.
+  let source = at(&corpus, "m13-true-source.mp3");
+  let (mut table, _, audio) = read_source(&source);
+  let index = table[0].side_data().stream_index();
+  let mut parameters = table[0].side_data().rebuild().expect("the parameters");
+  // `av_packet_side_data_new` replaces an entry of a kind already held,
+  // so the second is laid by hand: the array grown by one, the entries
+  // moved over, a gain of eight zero bytes appended.
+  // SAFETY: `parameters` owns its `AVCodecParameters` and its array of
+  // coded side data, each allocated by libavutil; the new array and the
+  // new entry's bytes are libavutil's too, so the parameters' own free
+  // frees them, and the old array — its entries moved — is freed here.
+  unsafe {
+    use ffmpeg_next::ffi::{AVPacketSideData, AVPacketSideDataType, av_free, av_mallocz};
+    let par = parameters.as_mut_ptr();
+    let n = usize::try_from((*par).nb_coded_side_data).expect("a count");
+    let array = av_mallocz((n + 1) * size_of::<AVPacketSideData>()).cast::<AVPacketSideData>();
+    assert!(!array.is_null(), "the array");
+    core::ptr::copy_nonoverlapping((*par).coded_side_data, array, n);
+    let data = av_mallocz(8).cast::<u8>();
+    assert!(!data.is_null(), "the bytes");
+    array.add(n).write(AVPacketSideData {
+      data,
+      size: 8,
+      type_: AVPacketSideDataType::AV_PKT_DATA_REPLAYGAIN,
+    });
+    av_free((*par).coded_side_data.cast());
+    (*par).coded_side_data = array;
+    (*par).nb_coded_side_data += 1;
+  }
+  *table[0].side_data_mut() =
+    CodecTicket::mirror(&parameters, index, usize::MAX).expect("the ticket");
+  let declared: Vec<i32> = table[0]
+    .side_data()
+    .coded_side_data()
+    .iter()
+    .map(|entry| entry.kind())
+    .filter(|&kind| kind == gain)
+    .collect();
+  assert_eq!(declared, [gain, gain], "the premise: declared twice");
+  let report = written_mp3(table, audio, &at(&corpus, "m13-twice.mp3"));
+  assert_eq!(
+    lines(&report),
+    [(0, gain, CodedSideDataReadBack::Lost)],
+    "{report:?}"
+  );
 }
 
 /// One packet's duration and side data, edited before its write.
@@ -2892,4 +2940,357 @@ fn m16_a_failed_allocation_is_answered_by_name() {
     );
     assert_eq!(answered.len() as u64, counts[2], "each answered");
   }
+}
+
+/// The packets libmp3lame hands FFmpeg's application through
+/// `avcodec_receive_packet`: 1.3 s of a sine, 44.1 kHz mono, each its
+/// bytes, its time and duration in samples, and its side data's kinds
+/// and bytes, as the encoder states them.
+type Handed = (Vec<u8>, i64, i64, Vec<(i32, Vec<u8>)>);
+
+fn lame_hands_over() -> Vec<Handed> {
+  use ffmpeg_next::ffi::*;
+  let mut out = Vec::new();
+  // SAFETY: libavcodec's encoding API, each object allocated, checked,
+  // used within its own lifetime and freed here.
+  unsafe {
+    let codec = avcodec_find_encoder_by_name(c"libmp3lame".as_ptr());
+    assert!(!codec.is_null(), "libmp3lame");
+    let mut context = avcodec_alloc_context3(codec);
+    (*context).sample_rate = 44_100;
+    (*context).sample_fmt = AVSampleFormat::AV_SAMPLE_FMT_FLTP;
+    av_channel_layout_default(&mut (*context).ch_layout, 1);
+    (*context).bit_rate = 128_000;
+    (*context).time_base = AVRational {
+      num: 1,
+      den: 44_100,
+    };
+    assert_eq!(avcodec_open2(context, codec, core::ptr::null_mut()), 0);
+    let size = i64::from((*context).frame_size);
+    let mut frame = av_frame_alloc();
+    let mut packet = av_packet_alloc();
+    let collect = |out: &mut Vec<Handed>, context, packet: *mut AVPacket| {
+      while avcodec_receive_packet(context, packet) == 0 {
+        let bytes = std::slice::from_raw_parts((*packet).data, (*packet).size as usize).to_vec();
+        let sides = (0..(*packet).side_data_elems as usize)
+          .map(|nth| {
+            let side = &*(*packet).side_data.add(nth);
+            (
+              side.type_ as i32,
+              std::slice::from_raw_parts(side.data, side.size).to_vec(),
+            )
+          })
+          .collect();
+        out.push((bytes, (*packet).pts, (*packet).duration, sides));
+        av_packet_unref(packet);
+      }
+    };
+    let total = 57_330i64;
+    let mut next = 0;
+    while next < total {
+      let n = size.min(total - next);
+      (*frame).nb_samples = n as i32;
+      (*frame).format = AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+      (*frame).sample_rate = 44_100;
+      assert_eq!(
+        av_channel_layout_copy(&mut (*frame).ch_layout, &(*context).ch_layout),
+        0
+      );
+      assert_eq!(av_frame_get_buffer(frame, 0), 0);
+      let data = (*frame).data[0].cast::<f32>();
+      for i in 0..n {
+        let t = (next + i) as f32 / 44_100.0;
+        *data.add(i as usize) = 0.5 * (2.0 * core::f32::consts::PI * 330.0 * t).sin();
+      }
+      (*frame).pts = next;
+      assert_eq!(avcodec_send_frame(context, frame), 0);
+      collect(&mut out, context, packet);
+      av_frame_unref(frame);
+      next += n;
+    }
+    assert_eq!(avcodec_send_frame(context, core::ptr::null()), 0);
+    collect(&mut out, context, packet);
+    av_packet_free(&mut packet);
+    av_frame_free(&mut frame);
+    avcodec_free_context(&mut context);
+  }
+  out
+}
+
+/// `packets` written into `mp3` at `target` under `table`: the report.
+fn written_mp3(
+  table: Table,
+  packets: Vec<AudioTrackPacket<Ffmpeg, FfmpegBytes>>,
+  target: &Path,
+) -> MuxReport {
+  let (mut muxer, _) = FfmpegOwnedMuxer::open(
+    File::create(target).expect("create"),
+    ContainerName::new("mp3"),
+    table,
+    &[],
+    PacketLimits::default(),
+  )
+  .expect("open");
+  for packet in packets {
+    muxer
+      .write_audio(packet)
+      .map_err(|error| error.map_packet(drop))
+      .expect("written");
+  }
+  let (_, report) = muxer.finish_into_sink().expect("finished");
+  report
+}
+
+/// `p` at `pts` for `duration`, both in `base`, its side data `sides`.
+fn restamped(
+  p: AudioTrackPacket<Ffmpeg, FfmpegBytes>,
+  pts: Timestamp,
+  duration: Option<Timestamp>,
+  sides: Option<Vec<mediaio_ffmpeg::extras::SideDataEntry>>,
+) -> AudioTrackPacket<Ffmpeg, FfmpegBytes> {
+  let (track, p) = p.into_parts();
+  let flags = p.flags();
+  let (data, mut extra) = p.into_parts();
+  if let Some(sides) = sides {
+    extra.set_side_data(sides);
+  }
+  AudioTrackPacket::new(
+    track,
+    DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
+      .with_pts(Some(pts))
+      .with_dts(Some(pts))
+      .with_duration(duration)
+      .with_flags(flags),
+  )
+}
+
+/// The audio stream's `start_time` as libavformat hands it to the
+/// application, in its time base.
+fn start_time(path: &Path) -> (i64, (i32, i32)) {
+  let input = ffmpeg_next::format::input(path).expect("libavformat opens it");
+  let stream = input
+    .streams()
+    .best(ffmpeg_next::media::Type::Audio)
+    .expect("an audio stream");
+  let base = stream.time_base();
+  (stream.start_time(), (base.numerator(), base.denominator()))
+}
+
+/// **M17 — an MP3 stream's report is the difference between the times
+/// the source presents and those FFmpeg reads back.** FFmpeg's MP3 reader
+/// hands the application every frame at the samples before it, from
+/// zero, the first carrying skip-samples side data of the LAME tag's
+/// delay and the decoder's 529 (`mp3dec.c` 260–270, `demux.c` 1545–1556
+/// in FFmpeg 9.0.1), and the stream's `start_time` that skip
+/// (`mp3dec.c` 268–269, the 0 of 393 replaced). So the times read back
+/// are the source's only where its first packet is at zero, skipping as
+/// many: LAME's MP3 remuxed, nothing reported. Its frames each 1105
+/// samples earlier — the encoder's delay — with the first's skip-samples
+/// side data of 1105 and without (the reviewer's Q18 (c) and (b)): both
+/// written as the same bytes, the delay 1105, and both reported
+/// ([`Rewrite::Timeline`]): FFmpeg reads them back at zero, skipping
+/// 1105. LAME's MP3 encoded into Matroska, at -25 ms, with its skip and
+/// without (Q17): the anchor every frame's millisecond agrees with is
+/// -1105 samples, the delay written 1105 either way — the same bytes —
+/// and reported. And libmp3lame's own hand-over, through libavcodec's
+/// API: the first packet at -1105 samples skipping 1105 — Q18 (c), as
+/// the encoder states it — the last one's duration short by the discard
+/// its side data states: written with the delay 1105 and the padding,
+/// reported, FFmpeg reading back the first at zero skipping 1105, and
+/// libmpg123 decoding the 57330 samples encoded.
+///
+/// Controls: the remux, nothing reported; the Matroska source without
+/// its skip, whose first packet's nearest sample (-1103 of -25 ms) is not
+/// the anchor — the bytes the same as with it, the delay 1105.
+#[test]
+fn m17_the_report_is_what_ffmpeg_reads_back_otherwise() {
+  let Some(corpus) = Corpus::new() else { return };
+  if !tools("libmp3lame") {
+    return;
+  }
+  let skip = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+  let source = at(&corpus, "m17-source.mp3");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=1.3",
+    "-c:a",
+    "libmp3lame",
+    text(&source),
+  ]);
+  let first = |path: &Path| {
+    let read = ffmpeg_reads(path);
+    (read.frames[0].pts, read.frames[0].trim)
+  };
+
+  // The remux: the first frame at zero, skipping 1105 — nothing reported.
+  let (table, _, packets) = read_source(&source);
+  let report = written_mp3(table, packets, &at(&corpus, "m17-remux.mp3"));
+  assert_eq!(rewrites(&report), [], "{report:?}");
+  assert_eq!(first(&source), (Some(Instant(0, 1)), Some((1105, 0))));
+  assert_eq!(first(&at(&corpus, "m17-remux.mp3")), first(&source));
+  let (start, base) = start_time(&at(&corpus, "m17-remux.mp3"));
+  assert_eq!(
+    Instant(i128::from(start) * i128::from(base.0), i128::from(base.1)),
+    Instant(1105, 44_100),
+    "the start_time FFmpeg hands over: the skip"
+  );
+
+  // Q18: every frame 1105 samples earlier, with the skip and without.
+  let mut copies = Vec::new();
+  for keep in [true, false] {
+    let (table, _, packets) = read_source(&source);
+    let packets = packets
+      .into_iter()
+      .enumerate()
+      .map(|(nth, p)| {
+        let pts = p.packet().pts().expect("a time");
+        let base = pts.timebase();
+        let early = 1105 * i64::from(base.den().get()) / (i64::from(base.num()) * 44_100);
+        let sides = (nth == 0 && !keep).then(|| {
+          p.packet()
+            .extra()
+            .side_data()
+            .iter()
+            .filter(|entry| entry.kind() != skip)
+            .cloned()
+            .collect()
+        });
+        let duration = p.packet().duration();
+        restamped(p, Timestamp::new(pts.pts() - early, base), duration, sides)
+      })
+      .collect();
+    let copy = at(&corpus, &format!("m17-early-{keep}.mp3"));
+    let report = written_mp3(table, packets, &copy);
+    assert_eq!(rewrites(&report), [Rewrite::Timeline], "{keep}: {report:?}");
+    assert_eq!(
+      first(&copy),
+      (Some(Instant(0, 1)), Some((1105, 0))),
+      "{keep}"
+    );
+    copies.push(std::fs::read(&copy).expect("the copy"));
+  }
+  assert_eq!(copies[0], copies[1], "the same samples, the same bytes");
+
+  // Q17: Matroska, from -25 ms, with the skip and without.
+  let mkv = at(&corpus, "m17.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=1.3",
+    "-c:a",
+    "libmp3lame",
+    text(&mkv),
+  ]);
+  assert_eq!(
+    ffmpeg_reads(&mkv).frames[0].pts,
+    Some(Instant(-25, 1000)),
+    "the premise"
+  );
+  let mut copies = Vec::new();
+  for keep in [true, false] {
+    let (table, _, packets) = read_source(&mkv);
+    let packets = packets
+      .into_iter()
+      .enumerate()
+      .map(|(nth, p)| {
+        let (pts, duration) = (p.packet().pts().expect("a time"), p.packet().duration());
+        let sides = (nth == 0 && !keep).then(|| {
+          p.packet()
+            .extra()
+            .side_data()
+            .iter()
+            .filter(|entry| entry.kind() != skip)
+            .cloned()
+            .collect()
+        });
+        restamped(p, pts, duration, sides)
+      })
+      .collect();
+    let copy = at(&corpus, &format!("m17-mkv-{keep}.mp3"));
+    let report = written_mp3(table, packets, &copy);
+    assert_eq!(rewrites(&report), [Rewrite::Timeline], "{keep}: {report:?}");
+    assert_eq!(
+      first(&copy).1,
+      Some((
+        1105,
+        ffmpeg_reads(&copy).frames[0].trim.map_or(0, |(_, d)| d)
+      )),
+      "{keep}: the delay"
+    );
+    copies.push(std::fs::read(&copy).expect("the copy"));
+  }
+  assert_eq!(
+    copies[0], copies[1],
+    "the anchor every millisecond agrees with"
+  );
+  // The premise: -25 ms's nearest sample, -1103, is not the anchor.
+  assert_eq!((-25i64 * 44_100 * 2 - 1000).div_euclid(2000), -1103);
+
+  // libmp3lame's own hand-over.
+  let handed = lame_hands_over();
+  assert_eq!(
+    handed[0].1, -1105,
+    "the premise: the encoder's first packet"
+  );
+  let skips = |sides: &[(i32, Vec<u8>)]| {
+    sides
+      .iter()
+      .find(|(kind, _)| *kind == skip)
+      .map(|(_, data)| {
+        (
+          u32::from_le_bytes(data[0..4].try_into().expect("four bytes")),
+          u32::from_le_bytes(data[4..8].try_into().expect("four bytes")),
+        )
+      })
+  };
+  assert_eq!(
+    skips(&handed[0].3),
+    Some((1105, 0)),
+    "the premise: its skip"
+  );
+  let last = handed.last().expect("packets");
+  let discard = skips(&last.3).expect("the premise: its discard").1;
+  assert_eq!(
+    i64::from(discard) + last.2,
+    1152,
+    "the premise: the last trimmed"
+  );
+  let (table, _, template) = read_source(&source);
+  let template = template.into_iter().next().expect("a packet");
+  let samples = Timebase::new(1, core::num::NonZeroI32::new(44_100).expect("a rate"));
+  let packets = handed
+    .iter()
+    .map(|(bytes, pts, duration, sides)| {
+      let (track, p) = template.clone().into_parts();
+      let (_, extra) = p.into_parts();
+      let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(
+        FfmpegBytes::try_copy_from_slice(bytes).expect("a copy"),
+        extra,
+      );
+      let sides = sides
+        .iter()
+        .map(|(kind, data)| {
+          mediaio_ffmpeg::extras::SideDataEntry::new(
+            *kind,
+            FfmpegBytes::try_copy_from_slice(data).expect("a copy"),
+          )
+        })
+        .collect();
+      restamped(
+        AudioTrackPacket::new(track, p),
+        Timestamp::new(*pts, samples),
+        Some(Timestamp::new(*duration, samples)),
+        Some(sides),
+      )
+    })
+    .collect();
+  let copy = at(&corpus, "m17-encoder.mp3");
+  let report = written_mp3(table, packets, &copy);
+  assert_eq!(rewrites(&report), [Rewrite::Timeline], "{report:?}");
+  assert_eq!(first(&copy).0, Some(Instant(0, 1)));
+  assert_eq!(first(&copy).1.map(|(skip, _)| skip), Some(1105));
+  assert_eq!(mpg123::reads(&copy).length, 57_330, "every sample encoded");
 }

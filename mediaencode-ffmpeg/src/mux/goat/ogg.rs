@@ -22,11 +22,14 @@
 //! states — 0 to 999, each above the one before — which a reader reads
 //! back as the id; else by their places, each id reported
 //! ([`Uncarried::ChapterId`]). Ogg keeps no chapter's end: FFmpeg's
-//! reader ends each where the next by start begins — the first start
-//! after its own, whatever the table's order — and the last at the file's
-//! end. So a start no millisecond counts, an end other than that next
-//! start, a start another chapter shares (FFmpeg's sort orders the two
-//! as it may), and the last chapter's end every time, are reported
+//! reader ends each as `compute_chapters_end` (libavformat/demux.c
+//! 2250–2285) does — sorted by start, then id, each ends where the next
+//! start after its own begins, and the last at the file's end, the
+//! latest a stream's last position reads back (`ogg_get_length`,
+//! oggdec.c 653–720, through each mapping's own reading of a position),
+//! a chapter starting past it ending where it starts. So a start no
+//! millisecond counts is reported at the open, and, at the finish, every
+//! chapter whose span read back so differs from the table's
 //! ([`Uncarried::ChapterSpan`]).
 //!
 //! # Times
@@ -35,11 +38,18 @@
 //! the sample rate of Vorbis and FLAC, the frame rate of Theora and VP8 —
 //! which is not the track's, by the rule both roads share ([the clock
 //! rule](super#the-clock-rule)). An audio packet is placed where the one
-//! before it ended, the stream's running count of samples, and its time
-//! and duration are judged against that count and the samples it holds
-//! at the precision of the track's clock: one that agrees is written at
-//! the count, and nothing is reported; one that does not is refused by
-//! name — oggoat's [`OggPacketRule::Gap`](super::OggPacketRule::Gap) or
+//! before it ended, the stream's running count of samples, anchored at
+//! the stream's origin: minus Opus's pre-skip, or the skip the first
+//! packet's side data states; minus the first Vorbis packet's samples;
+//! zero for FLAC — else, where a track's tick is coarser than a sample,
+//! the count every time so far agrees with, the packets held until one
+//! count is left (`HOLD_PACKETS` at most, then the nearest). Its time and
+//! duration are judged against that count and the samples it holds at
+//! the precision of the track's clock: one that agrees is written at the
+//! count, and nothing is reported; one within a tick of the track's clock
+//! is written at the count and reported once a track, the largest move
+//! kept ([`Uncarried::TimesMoved`]); one further off is refused by name —
+//! oggoat's [`OggPacketRule::Gap`](super::OggPacketRule::Gap) or
 //! [`Overlap`](super::OggPacketRule::Overlap), as an Ogg audio stream
 //! carries neither, or [`FfmpegMuxRefusal::ClockInexact`] where the time
 //! lands on no tick of the stream's clock. A frame of video is written at
@@ -50,8 +60,12 @@
 //! `vp8_frame_rate`). A
 //! duration shorter than the samples a packet holds is an end trim — the
 //! duration skip-samples side data states, as FFmpeg's encoders and
-//! readers state it: the side data itself is not written, and is not
-//! lost. Any other kind of packet side data is not
+//! readers state it — or the block's whole samples beside it, as
+//! Matroska keeps them: the side data itself is not written, and is not
+//! lost. A shorter duration no side data states as a trim is refused at
+//! its packet ([`OggPacketRule::DurationDisagrees`](super::OggPacketRule::DurationDisagrees)),
+//! but a stream's first packet's (a Vorbis stream's first presents no
+//! sample). Any other kind of packet side data is not
 //! written, reported once a track and kind ([`Uncarried::SideData`]).
 
 use std::io::{Seek, Write};
@@ -70,21 +84,20 @@ use mediaencode::{
   },
 };
 use mediaio_ffmpeg::{
-  CarrierOps, CodecId, CodecTicket, Ffmpeg, FfmpegCarrier, extras::SideDataEntry,
-  extras::packet_side_data_name,
+  CodecId, CodecTicket, Ffmpeg, extras::SideDataEntry, extras::packet_side_data_name,
 };
 use oggoat::{
   comment::{Chapter as OggChapter, Comment},
   mapping::{Packet, Placed, flac, opus, theora, vorbis, vp8},
   mux::{Codec, Muxer as OggWriter, Options, Track},
-  page::Serial,
+  page::{SINGLE_PAGE_PACKET_BYTES_MAX, Serial},
 };
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Face, GoatSink, Offered, coded_side_data_lost, count, cover_mime, first_start,
+  Face, GoatSink, Offered, Span, agrees, coded_side_data_lost, count, cover_mime,
   ogg_rules::{OggLoss, OggOpenRule, OggRule},
-  on_clock, report_copy, ticks_of,
+  report_copy, skip_samples, ticks_of, within_a_tick,
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
@@ -144,15 +157,115 @@ struct Stream {
   /// The stream's clock.
   clock: Timebase,
   /// An audio stream's timeline, as the writer's own stands: what places
-  /// a packet, and counts its samples, before the writer is asked.
-  /// `None` of video.
+  /// a packet, and counts its samples, before the writer is asked — the
+  /// timeline before any packet while the stream's anchor is open or
+  /// pending. `None` of video.
   timeline: Option<Timeline>,
-  /// Where the last packet ended, in the stream's ticks: the running
-  /// count of an audio stream's samples. `None` before the first packet,
-  /// and of video.
+  /// Where the last packet written ended, in the stream's ticks: the
+  /// running count of an audio stream's samples. `None` before the first
+  /// packet written, and of video.
   end: Option<i64>,
+  /// Where an audio stream's count starts.
+  anchor: Anchor,
+  /// The report line of the times moved ([`Uncarried::TimesMoved`]), and
+  /// the largest move in it, in ticks of the track's clock.
+  moved: Option<(usize, i64)>,
+  /// How a reader reads the stream's last granule position as a time.
+  granule: GranuleRead,
   /// The packet side-data kinds reported.
   sides: u64,
+}
+
+/// Where an audio stream's count of samples starts: its first packet's
+/// tick — the anchor (see [the module](self), on the anchor).
+#[derive(Debug, Clone, Copy)]
+enum Anchor {
+  /// No packet yet.
+  Open,
+  /// Packets held, the anchor not yet settled.
+  Pending(Pending),
+  /// Settled: each packet is counted where the one before ended.
+  Counting,
+}
+
+/// An audio stream whose anchor is not settled: the anchors every packet
+/// held agrees with, and the one they are placed from.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+  /// The anchors every packet held agrees with: each packet's run of
+  /// ticks ([`Span::of`]), moved back by the samples before it, met.
+  span: Span,
+  /// The anchors a stream's own origin names, tried first: the samples the
+  /// first packet's side data skips before zero, and the codec's —
+  /// Opus's pre-skip before zero, a Vorbis first packet's end at zero,
+  /// FLAC's zero.
+  origins: [Option<i64>; 2],
+  /// The tick nearest the first packet's time.
+  near: i64,
+  /// The anchor the packets held are placed from: one of `span`.
+  chosen: i64,
+  /// The timeline after the packets held, placed from `chosen`.
+  timeline: Timeline,
+  /// Where the next packet starts, in ticks after the anchor.
+  next: i64,
+  /// The packets held.
+  held: usize,
+}
+
+/// How FFmpeg's reader reads a stream's last granule position as the
+/// time the stream ends (`ogg_get_length`, `libavformat/oggdec.c`
+/// 653–720 in FFmpeg 9.0.1, through the codec's `gptopts`).
+#[derive(Debug, Clone, Copy)]
+enum GranuleRead {
+  /// The position is the time: Opus (with its pre-skip), Vorbis, FLAC.
+  Plain,
+  /// Theora's: the key frame's count and the frames since it
+  /// (`theora_gptopts`, `oggparsetheora.c` 147–171), counted from one
+  /// before version 3.2.1.
+  Theora { shift: u8, from_one: bool },
+  /// VP8's: the frame's time, less one where an invisible frame states it
+  /// (`vp8_gptopts`, `oggparsevp8.c` 79–98).
+  Vp8,
+}
+
+impl GranuleRead {
+  /// The time, in the stream's ticks, a reader reads `position` as.
+  fn time(self, position: u64) -> i64 {
+    let ticks = match self {
+      Self::Plain => position,
+      Self::Theora { shift, from_one } => {
+        let key = position >> shift;
+        let since = position & ((1u64 << shift) - 1);
+        key + since + u64::from(!from_one)
+      }
+      Self::Vp8 => (position >> 32) - u64::from((position >> 30) & 3 == 0),
+    };
+    i64::try_from(ticks).unwrap_or(i64::MAX)
+  }
+}
+
+/// A packet held while its stream's anchor is pending: its bytes, and its
+/// place after the anchor.
+struct HeldPacket<B> {
+  track: TrackIndex,
+  data: B,
+  /// Where it starts, in ticks after the anchor.
+  offset: i64,
+  /// Its duration as written, in ticks.
+  duration: Option<u64>,
+}
+
+/// The most packets an audio stream's anchor holds back while it is
+/// pending (see [the module](self), on the anchor): their room is
+/// reserved at open, fallibly, so holding one allocates nothing.
+pub(in crate::mux) const HOLD_PACKETS: usize = 64;
+
+/// What became of a packet the road took.
+enum Step {
+  /// Written.
+  Written,
+  /// Held, at its place after its stream's anchor.
+  Held { offset: i64, duration: Option<u64> },
 }
 
 /// An audio stream's timeline: oggoat's own rule, which the writer runs
@@ -160,7 +273,8 @@ struct Stream {
 /// where the stream places a packet and the samples it holds.
 #[derive(Debug, Clone, Copy)]
 enum Timeline {
-  Opus(opus::Timeline),
+  /// Opus's, and its header's pre-skip.
+  Opus(opus::Timeline, u16),
   Vorbis(vorbis::Timeline),
   Flac(flac::Timeline),
 }
@@ -171,7 +285,7 @@ impl Timeline {
   #[cfg_attr(goat_exhaustive, deny(non_exhaustive_omitted_patterns))]
   fn of(codec: &Codec<'_>) -> Option<Self> {
     match codec {
-      Codec::Opus(head) => Some(Self::Opus(head.timeline())),
+      Codec::Opus(head) => Some(Self::Opus(head.timeline(), head.pre_skip())),
       Codec::Vorbis(headers) => Some(Self::Vorbis(headers.timeline())),
       Codec::Flac(info) => Some(Self::Flac(info.timeline())),
       Codec::Theora(_) | Codec::Vp8(_) => None,
@@ -185,10 +299,10 @@ impl Timeline {
   /// writer would refuse it.
   fn place(&self, packet: &Packet<'_>) -> Option<(Self, Placed)> {
     match self {
-      Self::Opus(timeline) => timeline
+      Self::Opus(timeline, pre_skip) => timeline
         .place(packet)
         .ok()
-        .map(|(next, placed)| (Self::Opus(next), placed)),
+        .map(|(next, placed)| (Self::Opus(next, *pre_skip), placed)),
       Self::Vorbis(timeline) => timeline
         .place(packet)
         .ok()
@@ -199,10 +313,23 @@ impl Timeline {
         .map(|(next, placed)| (Self::Flac(next), placed)),
     }
   }
+
+  /// The anchor the stream's own origin names, of a first packet whose
+  /// written duration is `first` ticks: Opus's pre-skip before zero, the
+  /// end of a Vorbis first packet — which gives no sample — at zero,
+  /// FLAC's zero.
+  fn origin(&self, first: i64) -> i64 {
+    match self {
+      Self::Opus(_, pre_skip) => -i64::from(*pre_skip),
+      Self::Vorbis(_) => -first,
+      Self::Flac(_) => 0,
+    }
+  }
 }
 
-/// An Ogg muxer: oggoat's writer, and the caller's sink.
-pub(in crate::mux) struct OggMuxer<W> {
+/// An Ogg muxer: oggoat's writer, and the caller's sink; `B` the bytes of
+/// a packet, held while its stream's anchor is pending.
+pub(in crate::mux) struct OggMuxer<W, B> {
   sink: GoatSink<W>,
   writer: OggWriter,
   container: ContainerName,
@@ -216,6 +343,31 @@ pub(in crate::mux) struct OggMuxer<W> {
   streams: Vec<Option<Stream>>,
   /// The table's track of each of the writer's.
   tracks: Vec<TrackIndex>,
+  /// The packets held while their streams' anchors are pending, in the
+  /// order they came: room for [`HOLD_PACKETS`] an audio stream, reserved
+  /// at open.
+  held: Vec<HeldPacket<B>>,
+  /// Every chapter as FFmpeg's reader reads it back, in the order its
+  /// `compute_chapters_end` sorts them: judged at `finish`, where the
+  /// file's end is known.
+  chapters: Vec<ChapterRead>,
+}
+
+/// A chapter as FFmpeg's reader reads it back from the comment: its start
+/// and number, and the end the table gave it — `None` where its span was
+/// reported at open.
+#[derive(Debug, Clone, Copy)]
+struct ChapterRead {
+  /// The chapter's place in the table.
+  index: usize,
+  /// Its start, in milliseconds.
+  start: u64,
+  /// The number its `CHAPTERnnn` field states, which the reader reads as
+  /// its id.
+  number: u16,
+  /// The end the table gave it, in milliseconds, where it counts one
+  /// exactly and its span was not reported at open.
+  end: Option<u64>,
 }
 
 /// The most report lines one packet adds: the writer's — invisible frame
@@ -229,7 +381,7 @@ struct Judged<'a> {
   kind: TrackKind,
 }
 
-impl<W: Write + Seek> OggMuxer<W> {
+impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
   /// Judges the table and opens the stream: its header pages written into
   /// `sink`, the report of what is known at open answered.
   pub(in crate::mux) fn open<D: AsRef<[u8]>>(
@@ -369,20 +521,12 @@ impl<W: Write + Seek> OggMuxer<W> {
         .checked_rescale_with(millis, Rounding::Nearest)
         .and_then(|ms| u64::try_from(ms.pts()).ok())
     };
-    // Every chapter's start as a reader reads it, in order: FFmpeg's
-    // reader ends each chapter where the next by start begins — the first
-    // start after its own, in the starts sorted (`compute_chapters_end`,
-    // `libavformat/demux.c` 2250–2285 in FFmpeg 9.0.1) — not where the
-    // next of the table does.
-    let mut starts: Vec<u64> = Vec::new();
-    reserve(&mut starts, chapters.len())?;
-    // Within the capacity reserved above: no allocation.
-    starts.extend(
-      chapters
-        .iter()
-        .filter_map(|chapter| in_millis(chapter.start())),
-    );
-    starts.sort_unstable();
+    // Every chapter as a reader reads it back, its end judged at `finish`
+    // (`compute_chapters_end`, `libavformat/demux.c` 2250–2285 in FFmpeg
+    // 9.0.1): sorted by start, then by id, each ends at the file's end
+    // but where the next starts after it and before that end.
+    let mut read: Vec<ChapterRead> = Vec::new();
+    reserve(&mut read, chapters.len())?;
     let mut marks: Vec<OggChapter<'_>> = Vec::new();
     reserve(&mut marks, chapters.len())?;
     for (index, chapter) in chapters.iter().enumerate() {
@@ -413,25 +557,26 @@ impl<W: Write + Seek> OggMuxer<W> {
           },
         )?;
       }
-      let exact = start
-        .timebase()
-        .checked_rescale_exact(start.pts(), millis)
-        .is_some();
-      // The end a reader reads: the first start after this one's, where no
-      // other chapter starts with it — FFmpeg's sort puts the two in no
-      // order it promises, and the first of them ends at the file's end —
-      // and none of the last chapter's, which ends at the file's.
-      let after = starts.partition_point(|&at| at <= start_ms);
-      let alone = starts.partition_point(|&at| at < start_ms) + 1 == after;
-      let end_ms = end
-        .timebase()
-        .checked_rescale_exact(end.pts(), millis)
-        .and_then(|ms| u64::try_from(ms).ok());
-      let abuts = alone && end_ms.is_some() && starts.get(after).copied() == end_ms;
-      if !exact || !abuts {
+      // A start or an end no millisecond counts is read back moved:
+      // reported now. Any other end is judged at `finish`.
+      let exact = |at: Timestamp| {
+        at.timebase()
+          .checked_rescale_exact(at.pts(), millis)
+          .and_then(|ms| u64::try_from(ms).ok())
+      };
+      let end_ms = exact(start).and(exact(end));
+      if end_ms.is_none() {
         push(&mut lines, Uncarried::ChapterSpan { chapter: index })?;
       }
+      // Within the capacity reserved above: no allocation.
+      read.push(ChapterRead {
+        index,
+        start: start_ms,
+        number,
+        end: end_ms,
+      });
     }
+    read.sort_unstable_by_key(|chapter| (chapter.start, chapter.number));
 
     // The cover, as a FLAC picture block in base64.
     let picture = match cover {
@@ -498,6 +643,7 @@ impl<W: Write + Seek> OggMuxer<W> {
     reserve(&mut faces, tracks.len())?;
     reserve(&mut streams, tracks.len())?;
     reserve(&mut writer_tracks, judged.len())?;
+    let mut audio = 0;
     faces.resize(tracks.len(), None);
     streams.resize(tracks.len(), None);
     for (nth, entry) in judged.iter().enumerate() {
@@ -510,11 +656,16 @@ impl<W: Write + Seek> OggMuxer<W> {
         kind: entry.kind,
         last: None,
       });
+      let timeline = Timeline::of(&entry.codec);
+      audio += usize::from(timeline.is_some());
       streams[entry.track.get()] = Some(Stream {
         writer: nth,
         clock,
-        timeline: Timeline::of(&entry.codec),
+        timeline,
         end: None,
+        anchor: Anchor::Open,
+        moved: None,
+        granule: granule_read(&entry.codec),
         sides: 0,
       });
       writer_tracks.push(entry.track);
@@ -540,6 +691,9 @@ impl<W: Write + Seek> OggMuxer<W> {
         },
       )?;
     }
+    // Room for the packets every audio stream's anchor may hold.
+    let mut held = Vec::new();
+    reserve(&mut held, audio.saturating_mul(HOLD_PACKETS))?;
     drop(ogg_tracks);
     drop(fields);
     drop(marks);
@@ -559,6 +713,8 @@ impl<W: Write + Seek> OggMuxer<W> {
       faces,
       streams,
       tracks: writer_tracks,
+      held,
+      chapters: read,
     };
     muxer.sync().map_err(|_| oom_open(0))?;
     // The header pages, every stream's, before any packet.
@@ -584,7 +740,7 @@ impl<W: Write + Seek> OggMuxer<W> {
   }
 }
 
-impl<W: Write + Seek> OggMuxer<W> {
+impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
   /// What the container could not carry: what the open answered, then
   /// what writing learned.
   pub(in crate::mux) const fn report(&self) -> &MuxReport {
@@ -599,10 +755,10 @@ impl<W: Write + Seek> OggMuxer<W> {
   /// A video packet, written or refused by name and handed back.
   // The face's own error, which hands the packet back whole.
   #[allow(clippy::result_large_err, clippy::type_complexity)]
-  pub(in crate::mux) fn write_video<C: FfmpegCarrier + CarrierOps>(
+  pub(in crate::mux) fn write_video(
     &mut self,
-    packet: VideoTrackPacket<Ffmpeg, C::Buffer>,
-  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, VideoTrackPacket<Ffmpeg, C::Buffer>>> {
+    packet: VideoTrackPacket<Ffmpeg, B>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, VideoTrackPacket<Ffmpeg, B>>> {
     let p = packet.packet();
     let outcome = self.write(
       packet.track(),
@@ -612,19 +768,21 @@ impl<W: Write + Seek> OggMuxer<W> {
       p.extra().side_data(),
     );
     match outcome {
-      Ok(()) => Ok(()),
+      // A frame is never held: no anchor counts it.
+      Ok(_) => Ok(()),
       Err(Failed::Refused(refusal)) => Err(refusal.with_packet(packet)),
       Err(Failed::Fault(fault)) => Err(MuxError::Fault(fault)),
     }
   }
 
-  /// An audio packet, written or refused by name and handed back.
+  /// An audio packet, written — or held, its stream's anchor pending —
+  /// or refused by name and handed back.
   // The face's own error, which hands the packet back whole.
   #[allow(clippy::result_large_err, clippy::type_complexity)]
-  pub(in crate::mux) fn write_audio<C: FfmpegCarrier + CarrierOps>(
+  pub(in crate::mux) fn write_audio(
     &mut self,
-    packet: AudioTrackPacket<Ffmpeg, C::Buffer>,
-  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, AudioTrackPacket<Ffmpeg, C::Buffer>>> {
+    packet: AudioTrackPacket<Ffmpeg, B>,
+  ) -> Result<(), MuxError<MuxFault, FfmpegMuxRefusal, AudioTrackPacket<Ffmpeg, B>>> {
     let p = packet.packet();
     let outcome = self.write(
       packet.track(),
@@ -634,7 +792,21 @@ impl<W: Write + Seek> OggMuxer<W> {
       p.extra().side_data(),
     );
     match outcome {
-      Ok(()) => Ok(()),
+      Ok(Step::Written) => Ok(()),
+      Ok(Step::Held { offset, duration }) => {
+        let (track, packet) = packet.into_parts();
+        let (data, _) = packet.into_parts();
+        // Within the room reserved at open: a stream holds
+        // `HOLD_PACKETS` at most.
+        debug_assert!(self.held.len() < self.held.capacity());
+        self.held.push(HeldPacket {
+          track,
+          data,
+          offset,
+          duration,
+        });
+        Ok(())
+      }
       Err(Failed::Refused(refusal)) => Err(refusal.with_packet(packet)),
       Err(Failed::Fault(fault)) => Err(MuxError::Fault(fault)),
     }
@@ -663,7 +835,7 @@ impl<W: Write + Seek> OggMuxer<W> {
     times: (Option<Timestamp>, Option<Timestamp>, Option<Timestamp>),
     data: &[u8],
     side_data: &[SideDataEntry],
-  ) -> Result<(), Failed> {
+  ) -> Result<Step, Failed> {
     if self.sink.failed() {
       return Err(Failed::Refused(Refusal::Container(
         FfmpegMuxRefusal::OutputFailed,
@@ -680,60 +852,100 @@ impl<W: Write + Seek> OggMuxer<W> {
         mediaencode::MuxRefusal::UnknownTrack { track },
       )));
     };
-    // The clock rule (see `goat`): an audio packet starts where the last
-    // ended, the time judged against that count; a frame at the tick its
-    // time lands on.
-    // The samples the packet holds, as the writer counts them, which a
-    // duration is judged against: placed at the count, or — the first
-    // packet — at its own time.
-    let held = |start: i64| {
-      stream.timeline.and_then(|timeline| {
-        timeline
-          .place(&Packet::without_duration(data, start))
-          .and_then(|(_, placed)| placed.end.checked_sub(placed.start))
-      })
-    };
-    let kept = match stream.end {
-      Some(end) => Some(end),
-      None => on_clock(presented, stream.clock, None)
-        .and_then(|(near, _)| first_start(presented, duration, held(near), stream.clock)),
-    };
-    let start = ticks_of(track, presented, stream.clock, kept).map_err(Failed::Refused)?;
-    // Counted where the stream places the packet, whatever its time: a
-    // packet's samples are its own.
-    let held = held(stream.end.unwrap_or(start));
-    let duration = match duration {
-      None => None,
-      Some(stated) => {
-        let ticks = ticks_of(track, stated, stream.clock, held).map_err(Failed::Refused)?;
-        Some(u64::try_from(ticks).map_err(|_| {
-          Failed::Refused(Refusal::Container(FfmpegMuxRefusal::NegativeDuration {
-            track,
-            duration: stated,
-          }))
-        })?)
-      }
-    };
     // The side data not written, each kind once a track.
-    let skip = AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+    let skip_kind = AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
     let mut sides = 0u64;
     for entry in side_data {
-      if entry.kind() != skip && (stream.sides | sides) & kind_bit(entry.kind()) == 0 {
+      if entry.kind() != skip_kind && (stream.sides | sides) & kind_bit(entry.kind()) == 0 {
         sides |= kind_bit(entry.kind());
       }
     }
-    let new_lines = sides.count_ones() as usize + PACKET_LINES;
+    // Room for those, the writer's lines, and — of an audio stream that
+    // has reported none — a move's.
+    let move_line = usize::from(stream.timeline.is_some() && stream.moved.is_none());
+    let new_lines = sides.count_ones() as usize + PACKET_LINES + move_line;
     self
       .report
       .uncarried
       .try_reserve(new_lines)
       .map_err(|_| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::OutOfMemory { track })))?;
+    // The samples the packet's skip-samples side data skips before it and
+    // discards at its end.
+    let (skipped, discard) = side_data
+      .iter()
+      .find(|entry| entry.kind() == skip_kind)
+      .and_then(|entry| skip_samples(entry.data()))
+      .map_or((0, 0), |(skip, discard)| {
+        (i64::from(skip), i64::from(discard))
+      });
+    let judged = Judging {
+      track,
+      clock: stream.clock,
+      presented,
+      stated: duration,
+      data,
+      skipped,
+      discard,
+    };
+
+    // The anchor (see the module): a packet of an audio stream whose
+    // anchor is open or pending is held where the anchor is not yet
+    // settled, else the anchor is settled — the packets held written —
+    // and the packet counted.
+    let settle = match (stream.timeline, stream.anchor) {
+      (Some(initial), Anchor::Open) => judged.first(initial),
+      (Some(initial), Anchor::Pending(pending)) => judged.next(initial, pending, &self.held),
+      _ => Plan::Write { settle: None },
+    };
+    let settle = match settle {
+      Plan::Hold(pending, offset, duration) => {
+        if let Some(face) = &mut self.faces[track.get()] {
+          face.last = Some(dts);
+        }
+        if let Some(state) = &mut self.streams[track.get()] {
+          state.anchor = Anchor::Pending(pending);
+        }
+        self.sides_dropped(track, sides, side_data);
+        return Ok(Step::Held { offset, duration });
+      }
+      Plan::Write { settle } => settle,
+    };
+    if let Some(pending) = settle {
+      self.settle(track, pending).map_err(Failed::Fault)?;
+    }
+    let stream = self.streams[track.get()].expect("a track with a face has a stream");
+
+    // The clock rule (see `goat`): an audio packet starts where the last
+    // ended, the count, where its time agrees with it — or lies within a
+    // tick of the track's clock of it, the move reported — and a frame at
+    // the tick its time lands on; else at its time's nearest tick, which
+    // the writer refuses where it is not the count.
+    let audio = stream.timeline.is_some();
+    let (start, moved) = match stream.end {
+      Some(kept) if agrees(kept, stream.clock, presented) => (kept, None),
+      Some(kept) if audio => match within_a_tick(kept, stream.clock, presented) {
+        Some(moved) => (kept, Some(moved)),
+        None => (
+          ticks_of(track, presented, stream.clock, None).map_err(Failed::Refused)?,
+          None,
+        ),
+      },
+      _ => (
+        ticks_of(track, presented, stream.clock, None).map_err(Failed::Refused)?,
+        None,
+      ),
+    };
+    // Its duration judged where the stream places it, whatever its time:
+    // a packet's samples are its own.
+    let first = stream.end.is_none();
+    let duration = judged
+      .duration(stream.timeline, stream.end.unwrap_or(start), first)
+      .map_err(Failed::Refused)?;
     // A frame of no duration states none: a duration of zero would state
     // that it is cut to nothing.
     let ogg_packet = match duration {
       Some(0) if offered == TrackKind::Video => Packet::without_duration(data, start),
-      Some(duration) => Packet::new(data, start, duration),
-      None => Packet::without_duration(data, start),
+      _ => packet_at(data, start, duration),
     };
     // The timeline after the packet, as the writer's will stand.
     let placed = stream
@@ -767,6 +979,7 @@ impl<W: Write + Seek> OggMuxer<W> {
       .as_mut()
       .expect("a track with a face has a stream");
     if state.timeline.is_some() {
+      state.anchor = Anchor::Counting;
       // Never `None` where the writer took the packet: its rule is the
       // same. Were it, the count is no longer known, and each later time
       // is judged alone — the writer's rule still holds it to the last.
@@ -776,38 +989,123 @@ impl<W: Write + Seek> OggMuxer<W> {
       };
     }
     // Within the capacity reserved above: no allocation.
-    if sides != 0 {
-      state.sides |= sides;
-      for entry in side_data {
-        let bit = kind_bit(entry.kind());
-        if sides & bit != 0 {
-          sides &= !bit;
-          self.report.uncarried.push(Uncarried::SideData {
-            track,
-            kind: entry.kind(),
-            name: packet_side_data_name(entry.kind()),
-            fate: SideDataFate::Dropped,
-          });
+    if let Some(moved) = moved {
+      let line = Uncarried::TimesMoved {
+        track,
+        largest: Timestamp::new(moved, presented.timebase()),
+      };
+      match state.moved {
+        None => {
+          state.moved = Some((self.report.uncarried.len(), moved));
+          self.report.uncarried.push(line);
         }
+        Some((at, largest)) if moved.unsigned_abs() > largest.unsigned_abs() => {
+          state.moved = Some((at, moved));
+          self.report.uncarried[at] = line;
+        }
+        Some(_) => {}
       }
     }
+    self.sides_dropped(track, sides, side_data);
     self.sync_reserved();
-    Ok(())
+    Ok(Step::Written)
+  }
+
+  /// Each kind of side data of `sides` a line of the report, its stream's
+  /// set of kinds reported grown, within room reserved.
+  fn sides_dropped(&mut self, track: TrackIndex, mut sides: u64, side_data: &[SideDataEntry]) {
+    if sides == 0 {
+      return;
+    }
+    if let Some(state) = &mut self.streams[track.get()] {
+      state.sides |= sides;
+    }
+    for entry in side_data {
+      let bit = kind_bit(entry.kind());
+      if sides & bit != 0 {
+        sides &= !bit;
+        self.report.uncarried.push(Uncarried::SideData {
+          track,
+          kind: entry.kind(),
+          name: packet_side_data_name(entry.kind()),
+          fate: SideDataFate::Dropped,
+        });
+      }
+    }
+  }
+
+  /// Settles `track`'s anchor at the one `pending` chose: every packet
+  /// held written from it, in the order it came, and the stream counted
+  /// from there. A packet held was placed from that anchor — its
+  /// samples, its duration, the timeline's rule — before it was taken,
+  /// so the writer refuses none; were it to, the packet is the file's,
+  /// and its refusal a fault.
+  fn settle(&mut self, track: TrackIndex, pending: Pending) -> Result<(), MuxFault> {
+    let stage = MuxStage::Write { track };
+    let Self {
+      sink,
+      writer,
+      tracks,
+      held,
+      streams,
+      ..
+    } = self;
+    let Some(stream) = streams.get_mut(track.get()).and_then(Option::as_mut) else {
+      return Ok(());
+    };
+    for entry in held.iter().filter(|entry| entry.track == track) {
+      let start = pending.chosen.saturating_add(entry.offset);
+      let pages = writer
+        .write(
+          stream.writer,
+          packet_at(entry.data.as_ref(), start, entry.duration),
+        )
+        .map_err(|refusal| MuxFault::refused(stage, muxer_refusal(refusal, tracks)))?;
+      drain(pages, sink, stage)?;
+      if writer.is_failed() {
+        return Err(MuxFault::refused(
+          stage,
+          FfmpegMuxRefusal::Ogg {
+            track: Some(track),
+            rule: OggRule::Failed,
+          },
+        ));
+      }
+    }
+    held.retain(|entry| entry.track != track);
+    stream.timeline = Some(pending.timeline);
+    stream.end = Some(pending.chosen.saturating_add(pending.next));
+    stream.anchor = Anchor::Counting;
+    self
+      .sync()
+      .map_err(|_| MuxFault::refused(stage, FfmpegMuxRefusal::OutOfMemory { track }))
   }
 
   /// Ends every stream, writes their last pages, and hands the sink back
-  /// with the whole report.
+  /// with the whole report: every anchor still pending settled first, its
+  /// packets held written, and every chapter's end judged as FFmpeg's
+  /// reader reads it back.
   pub(in crate::mux) fn finish_into_sink(mut self) -> Result<(W, MuxReport), MuxFault> {
     let stage = MuxStage::Trailer;
     if self.sink.failed() {
       return Err(MuxFault::refused(stage, FfmpegMuxRefusal::OutputFailed));
     }
-    // The writer reports two lines a track at its end at most.
+    for index in 0..self.streams.len() {
+      if let Some(Stream {
+        anchor: Anchor::Pending(pending),
+        ..
+      }) = self.streams[index]
+      {
+        self.settle(TrackIndex::new(index), pending)?;
+      }
+    }
+    // The writer reports two lines a track at its end at most, and each
+    // chapter a line.
     let first = self.tracks.first().copied().unwrap_or(TrackIndex::new(0));
     self
       .report
       .uncarried
-      .try_reserve(2 * self.tracks.len())
+      .try_reserve(2 * self.tracks.len() + self.chapters.len())
       .map_err(|_| MuxFault::refused(stage, FfmpegMuxRefusal::OutOfMemory { track: first }))?;
     let Self {
       sink,
@@ -829,8 +1127,84 @@ impl<W: Write + Seek> OggMuxer<W> {
       ));
     }
     self.sync_reserved();
+    self.chapter_ends();
     let sink = self.sink.finish()?;
     Ok((sink, self.report))
+  }
+
+  /// Each chapter whose end FFmpeg's reader reads back otherwise than the
+  /// table gave it, reported ([`Uncarried::ChapterSpan`]), within room
+  /// reserved. The reader ends each chapter, sorted by start and then by
+  /// id, at the file's end — but where the next starts after it and
+  /// before that end, at the next's start — and one that would end before
+  /// it starts, or past no end the file states, where it starts
+  /// (`compute_chapters_end`, `libavformat/demux.c` 2250–2285 in FFmpeg
+  /// 9.0.1). The file's end is the latest any stream's last granule
+  /// position states (`ogg_get_length`, `oggdec.c` 653–720;
+  /// `update_stream_timings`, `demux.c` 1705–1797), each in microseconds
+  /// at the nearest, then in milliseconds at the nearest (`av_rescale_q`)
+  /// — the reader rounds a stream's start and its duration apart, which
+  /// can move the end by a microsecond.
+  fn chapter_ends(&mut self) {
+    let micros = Timebase::new(
+      1,
+      core::num::NonZeroI32::new(1_000_000).expect("a million is not zero"),
+    );
+    let millis = Timebase::new(
+      1,
+      core::num::NonZeroI32::new(1000).expect("1000 is not zero"),
+    );
+    let mut end_us: Option<i64> = None;
+    for stream in self.streams.iter().flatten() {
+      let Some(position) = self.writer.last_position(stream.writer) else {
+        continue;
+      };
+      // A stream of no packet states no end.
+      if position.get() == 0 {
+        continue;
+      }
+      let ticks = stream.granule.time(position.get());
+      if let Some(us) = stream
+        .clock
+        .checked_rescale_with(ticks, micros, Rounding::Nearest)
+      {
+        end_us = Some(end_us.map_or(us, |end| end.max(us)));
+      }
+    }
+    let file_end = end_us
+      .filter(|&us| us > 0)
+      .and_then(|us| micros.checked_rescale_with(us, millis, Rounding::Nearest))
+      .and_then(|ms| u64::try_from(ms).ok());
+    let chapters = &self.chapters;
+    let moved = |nth: usize| {
+      let chapter = chapters[nth];
+      let Some(table_end) = chapter.end else {
+        return false;
+      };
+      let mut end = file_end;
+      if let Some(next) = chapters.get(nth + 1)
+        && next.start > chapter.start
+        && end.is_none_or(|end| next.start < end)
+      {
+        end = Some(next.start);
+      }
+      let read = end
+        .filter(|&end| end >= chapter.start)
+        .unwrap_or(chapter.start);
+      read != table_end
+    };
+    // In the table's order.
+    for index in 0..chapters.len() {
+      if let Some(nth) = chapters.iter().position(|chapter| chapter.index == index)
+        && moved(nth)
+      {
+        // Within the capacity reserved by `finish_into_sink`.
+        self
+          .report
+          .uncarried
+          .push(Uncarried::ChapterSpan { chapter: index });
+      }
+    }
   }
 
   /// The writer's report since the last call, mirrored into this one's,
@@ -856,7 +1230,7 @@ impl<W: Write + Seek> OggMuxer<W> {
   }
 }
 
-impl<W> core::fmt::Debug for OggMuxer<W> {
+impl<W, B> core::fmt::Debug for OggMuxer<W, B> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("OggMuxer")
       .field("container", &self.container)
@@ -870,6 +1244,281 @@ impl<W> core::fmt::Debug for OggMuxer<W> {
 enum Failed {
   Refused(Refusal),
   Fault(MuxFault),
+}
+
+/// What becomes of a packet of an audio stream whose anchor is open or
+/// pending.
+enum Plan {
+  /// Held: the stream's anchor still pending, as given; the packet's
+  /// place after the anchor, and its duration as written.
+  Hold(Pending, i64, Option<u64>),
+  /// Written, counted: the stream's anchor settled first where `settle`
+  /// is pending — at its anchor, its packets held written.
+  Write { settle: Option<Pending> },
+}
+
+/// A packet offered to an audio stream, judged against its anchor.
+struct Judging<'a> {
+  track: TrackIndex,
+  clock: Timebase,
+  presented: Timestamp,
+  stated: Option<Timestamp>,
+  data: &'a [u8],
+  /// The samples its skip-samples side data skips before it.
+  skipped: i64,
+  /// The samples its skip-samples side data discards at its end.
+  discard: i64,
+}
+
+impl Judging<'_> {
+  /// The packet's duration in the stream's ticks, where it states one:
+  /// judged against the samples it holds placed at `start` on `timeline`
+  /// — less those its side data discards, an end trim — at the precision
+  /// of the track's clock; a duration that agrees is written as those
+  /// samples. A duration shorter than the samples it holds is an end
+  /// trim only where the side data discards as many, as FFmpeg's encoders
+  /// and readers state one: any other is refused by name, at the packet
+  /// ([`OggPacketRule::DurationDisagrees`](super::OggPacketRule::DurationDisagrees)),
+  /// but the stream's `first` packet's — a Vorbis stream's first gives
+  /// no sample, and ends where its times say; an Opus stream's first cut
+  /// short is the writer's to judge.
+  fn duration(
+    &self,
+    timeline: Option<Timeline>,
+    start: i64,
+    first: bool,
+  ) -> Result<Option<u64>, Refusal> {
+    let Some(stated) = self.stated else {
+      return Ok(None);
+    };
+    let track = self.track;
+    let samples = timeline.and_then(|timeline| {
+      timeline
+        .place(&Packet::without_duration(self.data, start))
+        .and_then(|(_, placed)| placed.end.checked_sub(placed.start))
+    });
+    // The trim the side data states, where the duration agrees with the
+    // samples less it — or with the samples whole, as Matroska states a
+    // block's whose discard padding it keeps beside it: the samples the
+    // packet presents are those the side data leaves.
+    let trimmed = samples.map(|samples| {
+      if self.discard > 0
+        && self.discard < samples
+        && (agrees(samples - self.discard, self.clock, stated)
+          || agrees(samples, self.clock, stated))
+      {
+        samples - self.discard
+      } else {
+        samples
+      }
+    });
+    let ticks = match trimmed {
+      Some(trimmed) if agrees(trimmed, self.clock, stated) || trimmed < samples.unwrap_or(0) => {
+        trimmed
+      }
+      _ => ticks_of(track, stated, self.clock, trimmed)?,
+    };
+    let ticks = u64::try_from(ticks).map_err(|_| {
+      Refusal::Container(FfmpegMuxRefusal::NegativeDuration {
+        track,
+        duration: stated,
+      })
+    })?;
+    if let Some(samples) = samples.and_then(|samples| u64::try_from(samples).ok())
+      && !first
+      && ticks < samples
+      && i64::try_from(samples - ticks).ok() != Some(self.discard)
+    {
+      return Err(Refusal::Container(FfmpegMuxRefusal::Ogg {
+        track: Some(track),
+        rule: OggRule::Packet(super::OggPacketRule::DurationDisagrees {
+          stated: ticks,
+          samples,
+        }),
+      }));
+    }
+    Ok(Some(ticks))
+  }
+
+  /// The packet placed at `start` on `timeline`: its duration as
+  /// written, the timeline after it, and where it ends; `None` where the
+  /// writer would refuse it.
+  fn placed(
+    &self,
+    timeline: Timeline,
+    start: i64,
+    first: bool,
+  ) -> Option<(Option<u64>, Timeline, i64)> {
+    let duration = self.duration(Some(timeline), start, first).ok()?;
+    let (after, placed) = timeline.place(&packet_at(self.data, start, duration))?;
+    Some((duration, after, placed.end))
+  }
+
+  /// A stream's first packet: the anchors its time agrees with, and the
+  /// one it is placed from — the stream's own origin where its time
+  /// agrees with that, else its time's nearest tick. Held, the anchor
+  /// pending, where more than one anchor agrees; written now where one
+  /// does, or where the packet is too large for the page it opens — which
+  /// the writer refuses by name, handing it back; and counted from its
+  /// own nearest tick — the writer's rule refusing it by name — where no
+  /// anchor places it.
+  fn first(&self, initial: Timeline) -> Plan {
+    let Some(span) = Span::of(self.presented, self.clock) else {
+      return Plan::Write { settle: None };
+    };
+    let near = self
+      .presented
+      .timebase()
+      .checked_rescale_with(self.presented.pts(), self.clock, Rounding::Nearest)
+      .map_or(span.lo, |near| span.nearest(near));
+    // The codec's origin, of the first packet's samples: placed at zero,
+    // where every timeline places one but a cut Opus packet, whose origin
+    // is its pre-skip's alone.
+    let length = self.placed(initial, 0, true).map_or(0, |(_, _, end)| end);
+    let origins = [
+      (self.skipped > 0).then_some(-self.skipped),
+      Some(initial.origin(length)),
+    ];
+    let chosen = origins
+      .into_iter()
+      .flatten()
+      .filter(|&anchor| span.holds(anchor))
+      .chain([near])
+      .find_map(|anchor| {
+        self
+          .placed(initial, anchor, true)
+          .map(|placed| (anchor, placed))
+      });
+    let Some((chosen, (duration, after, end))) = chosen else {
+      return Plan::Write { settle: None };
+    };
+    let pending = Pending {
+      span,
+      origins,
+      near,
+      chosen,
+      timeline: after,
+      next: end - chosen,
+      held: 1,
+    };
+    if span.lo == span.hi || self.data.len() > SINGLE_PAGE_PACKET_BYTES_MAX {
+      // Settled at the packet itself: written now, at the anchor.
+      return Plan::Write {
+        settle: Some(Pending {
+          timeline: initial,
+          next: 0,
+          held: 0,
+          ..pending
+        }),
+      };
+    }
+    Plan::Hold(pending, 0, duration)
+  }
+
+  /// A packet of a stream whose anchor is pending: the anchors it agrees
+  /// with, moved back by the samples held before it, met with those of
+  /// the packets held. Held where more than one remains and the stream
+  /// holds fewer than [`HOLD_PACKETS`]; the anchor settled, where one
+  /// remains, at it — every packet held agreeing — and the packet
+  /// counted after them; and settled where the meet is empty, the stream
+  /// holds its bound, or no anchor places the packet, at the anchor the
+  /// packets held were placed from, the packet counted after them, and
+  /// written, moved, or refused there by the clock rule.
+  fn next<B: AsRef<[u8]>>(
+    &self,
+    initial: Timeline,
+    pending: Pending,
+    held: &[HeldPacket<B>],
+  ) -> Plan {
+    let settle = Plan::Write {
+      settle: Some(pending),
+    };
+    if pending.held >= HOLD_PACKETS {
+      return settle;
+    }
+    let Some(span) = Span::of(self.presented, self.clock)
+      .and_then(|span| span.back(pending.next))
+      .and_then(|span| span.meet(pending.span))
+    else {
+      return settle;
+    };
+    // The anchor: the one chosen while the meet holds it; else the first
+    // of the stream's origins and the first packet's nearest tick the
+    // meet holds — or its end nearest that tick — from which every packet
+    // held is placed as it was.
+    let (chosen, timeline) = if span.holds(pending.chosen) {
+      (pending.chosen, pending.timeline)
+    } else {
+      let found = pending
+        .origins
+        .into_iter()
+        .flatten()
+        .filter(|&anchor| span.holds(anchor))
+        .chain([span.nearest(pending.near)])
+        .find_map(|anchor| {
+          replay(initial, anchor, self.track, held).map(|timeline| (anchor, timeline))
+        });
+      match found {
+        Some(found) => found,
+        None => return settle,
+      }
+    };
+    let Some(start) = chosen.checked_add(pending.next) else {
+      return settle;
+    };
+    let Some((duration, after, end)) = self.placed(timeline, start, false) else {
+      return settle;
+    };
+    if span.lo == span.hi {
+      // Settled: every packet held agrees with the one anchor left, and
+      // this one is counted after them.
+      return Plan::Write {
+        settle: Some(Pending {
+          span,
+          chosen,
+          timeline,
+          ..pending
+        }),
+      };
+    }
+    Plan::Hold(
+      Pending {
+        span,
+        chosen,
+        timeline: after,
+        next: end - chosen,
+        held: pending.held + 1,
+        ..pending
+      },
+      pending.next,
+      duration,
+    )
+  }
+}
+
+/// The timeline after `track`'s packets held, placed from `anchor`;
+/// `None` where one would not be placed there.
+fn replay<B: AsRef<[u8]>>(
+  initial: Timeline,
+  anchor: i64,
+  track: TrackIndex,
+  held: &[HeldPacket<B>],
+) -> Option<Timeline> {
+  let mut timeline = initial;
+  for entry in held.iter().filter(|entry| entry.track == track) {
+    let start = anchor.checked_add(entry.offset)?;
+    let (after, _) = timeline.place(&packet_at(entry.data.as_ref(), start, entry.duration))?;
+    timeline = after;
+  }
+  Some(timeline)
+}
+
+/// A packet of `data` at `start`, of `duration` where it states one.
+fn packet_at(data: &[u8], start: i64, duration: Option<u64>) -> Packet<'_> {
+  match duration {
+    Some(duration) => Packet::new(data, start, duration),
+    None => Packet::without_duration(data, start),
+  }
 }
 
 /// Every page of a call written into the sink, header then body. A sink
@@ -996,6 +1645,22 @@ fn clock_of(rate: oggoat::mapping::TickRate) -> Option<Timebase> {
   let seconds = i32::try_from(rate.seconds).ok()?;
   let ticks = core::num::NonZeroI32::new(i32::try_from(rate.ticks).ok()?)?;
   Some(Timebase::new(seconds, ticks))
+}
+
+/// How FFmpeg's reader reads the last granule position of `codec`'s
+/// stream as its end.
+#[cfg_attr(goat_exhaustive, deny(non_exhaustive_omitted_patterns))]
+fn granule_read(codec: &Codec<'_>) -> GranuleRead {
+  match codec {
+    Codec::Theora(headers) => GranuleRead::Theora {
+      shift: headers.key_frame_shift(),
+      from_one: headers.counts_frame_ends(),
+    },
+    Codec::Vp8(_) => GranuleRead::Vp8,
+    Codec::Opus(_) | Codec::Vorbis(_) | Codec::Flac(_) => GranuleRead::Plain,
+    // A codec a later revision adds: read as its position states.
+    _ => GranuleRead::Plain,
+  }
 }
 
 /// A track's codec, its headers made from the description: refused by

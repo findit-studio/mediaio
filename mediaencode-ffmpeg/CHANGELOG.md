@@ -32,16 +32,27 @@ crate moves only when it changes.
   `GoatWriter`); CI's nightly step denies a variant no arm names
   (`ci/goat_exhaustive.sh`). A packet's place is the stream's running
   count of samples, its time judged against that count at the precision
-  of the track's own clock, by one rule both roads share: a Matroska
+  of the track's own clock, by one rule both roads share, and anchored at
+  the stream's origin — minus Opus's pre-skip (so FFmpeg's Matroska Opus
+  at -3 ms, and libopus's at -7 ms, are written whole), else the count
+  every time agrees with, a cut Vorbis's first millisecond held to it,
+  at most 64 packets a stream held, room had at open: a Matroska
   millisecond over 44.1 kHz audio that agrees is written by the samples,
-  nothing reported, and read back in the same millisecond; one that does
-  not is refused by name (oggoat's `Gap` or `Overlap`, or
-  `FfmpegMuxRefusal::ClockInexact`, new, of a time on no tick of the
-  stream's clock), a video frame's off its frame rate's ticks among them,
-  never rounded; a stream a reader numbers otherwise
-  than the table is reported (`Uncarried::StreamOrder`, new); a chapter's
-  end is judged against the next chapter by start, as FFmpeg's reader
-  ends it, whatever the table's order; a track's coded side data —
+  nothing reported, and read back in the same millisecond; one within a
+  millisecond of the count, as FFmpeg's `-c copy` rescales it, is written
+  at the count and reported once a track with the largest move
+  (`Uncarried::TimesMoved`, new); one further off is refused by name
+  (oggoat's `Gap` or `Overlap`, or `FfmpegMuxRefusal::ClockInexact`, new,
+  of a time on no tick of the stream's clock), a video frame's off its
+  frame rate's ticks among them, never rounded; a duration short of its
+  samples no skip side data states as a trim is refused at its packet
+  (`OggPacketRule::DurationDisagrees`); a stream a reader numbers otherwise
+  than the table is reported (`Uncarried::StreamOrder`, new); each
+  chapter's end is read back as FFmpeg's `compute_chapters_end` reads it
+  — the next start by start, the last the file's end as each stream's
+  last position reads back — and every chapter whose span so differs
+  from the table's is reported at `finish` (`Uncarried::ChapterSpan`),
+  the libopus fixture committed with how it was made; a track's coded side data —
   replay gain among it — is reported by kind, not written
   (`Uncarried::CodedSideData`). The laws read every file back with
   FFmpeg's demuxer and decoder, symphonia and the `ogg` crate
@@ -75,9 +86,11 @@ crate moves only when it changes.
   rule as Ogg's, is written and reported (`Rewrite::Timeline`), as MPEG
   audio states no time to refuse it by; a stream whose first packet skips nothing,
   which FFmpeg's readers then trim by the decoder's delay, is reported
-  (`Rewrite::DecoderDelayTrimmed`, new); the count runs from the
-  stream's origin, so an encoder's first packet before it — MP2's, by
-  its 481 samples of delay — is reported too. A stream of no frame is
+  (`Rewrite::DecoderDelayTrimmed`, new); the count runs from zero, where
+  FFmpeg's reader puts the first frame, so a first packet the source
+  presents elsewhere — libmp3lame's at -1105 samples, MP2's at -481, a
+  Matroska copy's at -25 ms — is reported too, its delay, anchored at the
+  sample, written in the LAME tag (1105, not 1103). A stream of no frame is
   refused at `finish` (`MpegRule::NothingWritten`), as Ogg's is; the
   cover FFmpeg's reader numbers after the audio, a table that numbers it
   first is reported (`Uncarried::StreamOrder`); a track's coded side

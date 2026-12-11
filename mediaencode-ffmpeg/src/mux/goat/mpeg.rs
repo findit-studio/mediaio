@@ -22,7 +22,7 @@
 //! reads back as the comment `Cover (front)`: mediaio's table states no
 //! picture type, so none is lost. FFmpeg's own writer writes 0, `Other`,
 //! where the stream's `comment` names no type (`id3v2enc.c` 379–385,
-//! FFmpeg 8.0). Its MIME type is the codec's, not the attachment's
+//! FFmpeg 9.0.1). Its MIME type is the codec's, not the attachment's
 //! `mimetype` tag.
 //!
 //! FFmpeg's reader numbers the audio stream first and the cover's after
@@ -62,20 +62,26 @@
 //! the sample lands on. A time that disagrees cannot be written — no
 //! frame states a time, and a gap is no frame — so the first packet not
 //! at its place is reported ([`Rewrite::Timeline`]), as a duration other
-//! than its frame's samples is ([`Rewrite::Durations`]). The count runs
-//! from the stream's origin, zero: a first packet before it — an
-//! encoder's, by its delay, as FFmpeg's MP2 encoder puts its first at
-//! -481 samples (`mpegaudioenc.c` 96, 784 in FFmpeg 9.0.1) — is written
-//! where the container carries it, `mp3`'s LAME tag's delay, which
-//! FFmpeg reads back as the first frame's skip, the frame at zero; `mp2`
-//! carries none, FFmpeg reads its first frame at zero, and the first
-//! packet's time is reported ([`Rewrite::Timeline`]).
+//! than its frame's samples is ([`Rewrite::Durations`]).
+//!
+//! The count runs from zero, where FFmpeg's reader puts the first frame,
+//! whatever the source stated: it gives the stream a packet time of zero
+//! at the first frame (`mp3dec.c` 393, FFmpeg 9.0.1), takes the LAME
+//! tag's delay as the samples that frame skips (`start_skip_samples`,
+//! 260–270), hands them on as the first packet's skip side data
+//! (`demux.c` 1545–1556), and starts the stream that many samples later
+//! (`start_time`). So a first packet the source presents elsewhere — an
+//! encoder's before zero by its delay, as libmp3lame hands its first at
+//! -1105 samples and FFmpeg's MP2 encoder at -481 (`mpegaudioenc.c` 96,
+//! 784) — is reported ([`Rewrite::Timeline`]), its delay written where
+//! the container carries one, `mp3`'s LAME tag; `mp2` carries none.
 //!
 //! **The trim.** A stream's encoder delay and padding are the LAME tag's,
 //! made of the packets' trims as FFmpeg's writer makes them (`mp3enc.c`
 //! 357–375; [`mpegoat::Gapless::from_skip_samples`]): the delay of the
-//! samples the first packet skips — its skip-samples side data, or, of an
-//! encoder's first packet, the samples its time stands before zero — less
+//! samples the first packet skips — its skip-samples side data, or, where
+//! it states none, the samples its time stands before the stream's
+//! origin, the count of samples nearest it its time agrees with — less
 //! the decoder's own 529; the padding of the samples the last packet
 //! discards — its side data's, or the samples its duration falls short of
 //! its frame's — and the decoder's 529. One the tag cannot hold is
@@ -113,9 +119,9 @@ use mpegoat::{
 use smol_bytes::Utf8Bytes;
 
 use super::{
-  Face, GoatSink, Offered, agrees, coded_side_data_lost, count, cover_mime, first_start,
+  Face, GoatSink, Offered, Span, agrees, coded_side_data_lost, count, cover_mime,
   mpeg_rules::{LameRule, MpegFrameRule, MpegLoss, MpegOpenRule, MpegRule, Places},
-  on_clock, report_copy,
+  on_clock, report_copy, skip_samples,
 };
 use crate::mux::{
   ContainerName, FfmpegMuxRefusal, MP2, MuxFault, MuxOpenError, MuxReport, MuxStage, Refusal,
@@ -182,11 +188,20 @@ struct Run {
   frames: u64,
   /// Their samples.
   samples: i64,
-  /// Where the first frame is presented, in samples: zero, or before it
-  /// by an encoder's delay.
-  start: i64,
-  /// The samples the first packet skips, where it states any.
+  /// The anchors every packet's time agrees with, as far as one does:
+  /// each packet's run of samples ([`Span::of`]), moved back by the
+  /// samples before it, met — narrowed no more once a packet's run meets
+  /// none of them, or none agrees with its time.
+  anchors: Option<Span>,
+  /// Whether `anchors` still narrows.
+  narrowing: bool,
+  /// The sample nearest the first packet's time.
+  near: i64,
+  /// The samples the first packet skips, where it states any or its
+  /// anchor stands before zero.
   skip: Option<u32>,
+  /// Whether `skip` is the anchor's, the first packet stating none.
+  skip_of_anchor: bool,
   /// Whether a packet stated a delay or a padding.
   gapless: bool,
   /// The end trim the last packet stated: lost where another follows.
@@ -218,8 +233,9 @@ pub(in crate::mux) struct MpegMuxer<W> {
   places: Places,
   /// The stream's layer.
   layer: Layer,
-  /// The sample rate: the ticket's, then the first frame's.
-  rate: u32,
+  /// The stream's clock, its samples: of the ticket's rate, then of the
+  /// first frame's.
+  clock: Timebase,
   run: Run,
 }
 
@@ -347,9 +363,9 @@ impl<W: Write + Seek> MpegMuxer<W> {
       });
     };
     let description = &tracks[audio.get()];
-    let Some(rate) = u32::try_from(description.side_data().sample_rate())
+    let Some(clock) = u32::try_from(description.side_data().sample_rate())
       .ok()
-      .filter(|&rate| sample_clock(rate).is_some())
+      .and_then(sample_clock)
     else {
       return Err(MuxOpenError::ConfigurationInvalid {
         track: audio,
@@ -497,7 +513,7 @@ impl<W: Write + Seek> MpegMuxer<W> {
       track: audio,
       places,
       layer,
-      rate,
+      clock,
       run: Run::default(),
     };
     muxer.sync_reserved();
@@ -572,22 +588,18 @@ impl<W: Write + Seek> MpegMuxer<W> {
     let header = data
       .first_chunk::<4>()
       .and_then(|bytes| FrameHeader::parse(*bytes).ok());
-    // The stream's clock: its samples, of the first frame's rate.
-    let rate = match header {
-      Some(header) if opens => header.sample_rate(),
-      _ => self.rate,
+    // The stream's clock: its samples, of the first frame's rate — one the
+    // standard names, which counts a clock — else the open's, of the
+    // ticket's rate, judged there.
+    let clock = match header {
+      Some(header) if opens => sample_clock(header.sample_rate()).unwrap_or(self.clock),
+      _ => self.clock,
     };
     let Offered {
       dts,
       presented,
       duration,
     } = count(&self.faces, track, TrackKind::Audio, times).map_err(Failed::Refused)?;
-    let Some(clock) = sample_clock(rate) else {
-      // A first frame of no rate the writer reads: it refuses the frame.
-      return Err(Failed::Refused(Refusal::Portable(
-        mediaencode::MuxRefusal::UnknownTrack { track },
-      )));
-    };
     let unrepresentable = |timestamp| {
       Failed::Refused(Refusal::Container(FfmpegMuxRefusal::Unrepresentable {
         track,
@@ -595,18 +607,43 @@ impl<W: Write + Seek> MpegMuxer<W> {
       }))
     };
     // The packet's times in the stream's samples (see the clock rule,
-    // `goat`): the presentation time at the nearest — the stream writes
-    // none, and only the first packet's, where it stands before zero, is
-    // read, as the skip — the first packet's where its end agrees with
-    // its time's; and the duration at the frame's samples where it agrees
-    // with them.
+    // `goat`). The stream writes none: only where its first frame stands
+    // is read — as the LAME tag's delay — so its anchor, the sample the
+    // count starts at, is judged as Ogg's is, by every packet: the
+    // anchors each one's time agrees with, moved back by the samples
+    // before it, met. The duration is judged at the frame's samples where
+    // it agrees with them.
     let samples = header.map_or(0, FrameHeader::samples);
-    let kept = if opens {
-      first_start(presented, duration, Some(i64::from(samples)), clock)
+    let near = presented
+      .timebase()
+      .checked_rescale_with(presented.pts(), clock, Rounding::Nearest)
+      .ok_or_else(|| unrepresentable(presented))?;
+    let run_of = Span::of(presented, clock).and_then(|span| span.back(self.run.samples));
+    let (anchors, narrowing) = if opens {
+      (run_of, run_of.is_some())
+    } else if self.run.narrowing {
+      match self
+        .run
+        .anchors
+        .zip(run_of)
+        .and_then(|(anchors, run)| anchors.meet(run))
+      {
+        Some(met) => (Some(met), true),
+        None => (self.run.anchors, false),
+      }
     } else {
-      None
+      (self.run.anchors, false)
     };
-    let (start, _) = on_clock(presented, clock, kept).ok_or_else(|| unrepresentable(presented))?;
+    let near = if opens { near } else { self.run.near };
+    // The anchor: the stream's origin, zero, where every time agrees with
+    // it; else the anchor nearest the first packet's time.
+    let anchor = anchors.map_or(near, |anchors| {
+      if anchors.holds(0) {
+        0
+      } else {
+        anchors.nearest(near)
+      }
+    });
     let refused =
       |rule| Failed::Refused(Refusal::Container(FfmpegMuxRefusal::Mpeg { track, rule }));
 
@@ -642,16 +679,25 @@ impl<W: Write + Seek> MpegMuxer<W> {
       (None, None) => (None, None),
     };
     let skipped = stated.map_or(0, |(skip, _)| skip);
-    // The first packet's skip: its side data's, or the samples an
-    // encoder's first packet stands before zero.
+    // The first packet's skip: its side data's, or the samples its
+    // anchor — an encoder's first packet's — stands before zero, as the
+    // later packets narrow it, where the tag holds it.
+    let of_anchor = (anchor < 0).then(|| u32::try_from(-anchor).unwrap_or(u32::MAX));
+    let skip_of_anchor = if opens {
+      skipped == 0
+    } else {
+      self.run.skip_of_anchor
+    };
     let skip = if opens {
       if skipped > 0 {
         Some(skipped)
-      } else if start < 0 {
-        Some(u32::try_from(-start).unwrap_or(u32::MAX))
       } else {
-        None
+        of_anchor
       }
+    } else if skip_of_anchor
+      && of_anchor.is_none_or(|skip| Gapless::from_skip_samples(skip, 0).is_ok())
+    {
+      of_anchor
     } else {
       self.run.skip
     };
@@ -710,26 +756,23 @@ impl<W: Write + Seek> MpegMuxer<W> {
       face.last = Some(dts);
     }
     if opens {
-      self.rate = rate;
-      self.run.skip = skip;
-      // The count runs from the stream's origin, zero. An encoder's
-      // first packet stands before it by its delay, which `mp3` writes as
-      // the LAME tag's (read back as the first frame's skip, the frame at
-      // zero): its samples before zero are counted there. `mp2` has no
-      // place for a delay — FFmpeg reads its first frame at zero — so
-      // the first packet's time disagrees, and is reported.
-      self.run.start = if skipped == 0 && self.layer == Layer::III {
-        start.min(0)
-      } else {
-        0
-      };
+      self.clock = clock;
+      self.run.near = near;
+      self.run.skip_of_anchor = skip_of_anchor;
     }
+    self.run.skip = skip;
+    self.run.anchors = anchors;
+    self.run.narrowing = narrowing;
     let run = &mut self.run;
     let lines = &mut self.report.uncarried;
     // Within the capacity reserved above: no allocation.
     let mut rewritten = |rewrite| lines.push(Uncarried::Rewritten { track, rewrite });
-    let expected = run.start.saturating_add(run.samples);
-    if !run.timeline && !agrees(expected, clock, presented) {
+    // FFmpeg reads each frame back where the samples before it end, from
+    // zero — the first at zero, whatever delay the tag states, which it
+    // reads as the first packet's skip (`mp3dec.c` 260–270, `demux.c`
+    // 1545–1556 in FFmpeg 9.0.1): a time that is not that is reported,
+    // an encoder's first packet before zero among them.
+    if !run.timeline && !agrees(run.samples, clock, presented) {
       run.timeline = true;
       rewritten(Rewrite::Timeline);
     }
@@ -866,18 +909,6 @@ impl<W> core::fmt::Debug for MpegMuxer<W> {
 /// kinds past 63 share the last.
 fn kind_bit(kind: i32) -> u64 {
   1 << kind.clamp(0, 63)
-}
-
-/// The skip and the discard of skip-samples side data — two
-/// little-endian 32-bit counts, then two reasons — where it holds the
-/// ten bytes FFmpeg's writer reads (`mp3enc.c` 369).
-fn skip_samples(data: &[u8]) -> Option<(u32, u32)> {
-  if data.len() < 10 {
-    return None;
-  }
-  let skip = u32::from_le_bytes(data[0..4].try_into().ok()?);
-  let discard = u32::from_le_bytes(data[4..8].try_into().ok()?);
-  Some((skip, discard))
 }
 
 /// The clock a stream of `rate` samples a second counts in; `None` of a
