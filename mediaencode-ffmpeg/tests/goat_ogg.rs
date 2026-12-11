@@ -6309,3 +6309,114 @@ fn o34_a_theora_rate_past_31_bits_is_written_reduced() {
   let (base, _, _) = libav_stream(&copy);
   assert_eq!(base, (1001, 24_000), "FFmpeg's clock");
 }
+
+/// **O35 — a later Opus or Vorbis track is reported as one its
+/// single-stream reader never opens.** FFmpeg's Opus and Vorbis, two
+/// tracks of each, English then French, in NUT, into `ogg`:
+/// every
+/// stream written and read back by FFmpeg's demuxer, symphonia and the
+/// `ogg` crate as the source's; the second of each codec reported once
+/// ([`OggLoss::NotFirstOfCodec`]), naming opusfile and libvorbisfile,
+/// which open a file's first stream of their codec alone.
+///
+/// Control: one track of each codec, no such line.
+#[test]
+fn o35_a_later_opus_or_vorbis_track_is_reported_by_its_reader() {
+  use mediaencode_ffmpeg::OggReader;
+  let Some(corpus) = Corpus::new() else { return };
+  // FFmpeg's encoders' streams in NUT, which keeps each packet's time
+  // and length in the stream's own clock: one of each codec and language
+  // given.
+  let made = |name: &str, tracks: &[(&str, &str)]| {
+    let path = at(&corpus, name);
+    let mut args = Vec::new();
+    for nth in 0..tracks.len() {
+      args.extend([
+        "-f".to_owned(),
+        "lavfi".to_owned(),
+        "-i".to_owned(),
+        format!(
+          "sine=frequency={}:sample_rate=48000:duration=0.5",
+          440 + 110 * nth
+        ),
+      ]);
+    }
+    for (nth, (codec, language)) in tracks.iter().enumerate() {
+      args.extend([
+        "-map".to_owned(),
+        format!("{nth}:a"),
+        format!("-c:a:{nth}"),
+        (*codec).to_owned(),
+        format!("-metadata:s:a:{nth}"),
+        format!("language={language}"),
+      ]);
+    }
+    args.extend([
+      "-strict".to_owned(),
+      "-2".to_owned(),
+      "-ac".to_owned(),
+      "2".to_owned(),
+    ]);
+    args.push(text(&path).to_owned());
+    ffmpeg(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    path
+  };
+  let source = made(
+    "o35-source.nut",
+    &[
+      ("opus", "eng"),
+      ("opus", "fra"),
+      ("vorbis", "eng"),
+      ("vorbis", "fra"),
+    ],
+  );
+
+  let named = |report: &MuxReport| -> Vec<(usize, OggReader)> {
+    report
+      .uncarried()
+      .iter()
+      .filter_map(|line| match line {
+        Uncarried::Ogg {
+          track,
+          loss: OggLoss::NotFirstOfCodec { reader },
+        } => Some((track.get(), *reader)),
+        _ => None,
+      })
+      .collect()
+  };
+  let copy = at(&corpus, "o35.ogg");
+  let report = remux(&source, "ogg", &copy, &Wiring::default());
+  assert_eq!(
+    named(&report),
+    [(1, OggReader::Opusfile), (3, OggReader::Vorbisfile)],
+    "{report:?}"
+  );
+  let (before, after) = (ffmpeg_reads(&source), ffmpeg_reads(&copy));
+  assert_eq!(after.streams.len(), 4, "every stream");
+  for (nth, (a, b)) in before.streams.iter().zip(&after.streams).enumerate() {
+    assert_eq!(
+      (a.codec, &a.language),
+      (b.codec, &b.language),
+      "stream {nth}"
+    );
+    assert_eq!(
+      a.packets.len(),
+      b.packets.len(),
+      "stream {nth}: every packet"
+    );
+    for (packet, (a, b)) in a.packets.iter().zip(&b.packets).enumerate() {
+      assert_eq!(
+        (&a.bytes, a.pts),
+        (&b.bytes, b.pts),
+        "stream {nth} packet {packet}"
+      );
+    }
+  }
+  let bytes = std::fs::read(&copy).expect("the copy");
+  assert_eq!(ogg_crate_reads(&bytes).len(), 4, "a stream of each serial");
+
+  // Control: one track of each codec.
+  let one = made("o35-one.nut", &[("opus", "eng"), ("vorbis", "fra")]);
+  let report = remux(&one, "ogg", &at(&corpus, "o35-one.ogg"), &Wiring::default());
+  assert_eq!(named(&report), [], "{report:?}");
+}
