@@ -802,6 +802,24 @@ impl<'a> Vvcc<'a> {
     frame(self).as_bytes() == frame(other).as_bytes() && self.kept().eq(other.kept())
   }
 
+  /// Whether the record holds `unit` — a NAL unit as [`annexb::units`]
+  /// reads it of a packet, its start code and trailing zeros left out —
+  /// byte for byte: for the caller that judges a parameter set a sample
+  /// carries against the sample entry's. Nothing is allocated.
+  pub fn holds(&self, unit: &[u8]) -> bool {
+    self.kept().any(|kept| kept == unit)
+  }
+
+  /// The prefix APSs the record holds (type 17), in its order: for the
+  /// caller whose decoder reads none of them from the record — FFmpeg's
+  /// reads its parameter sets alone (`vvc/dec.c`, 1280–1284) — and that
+  /// writes them in band too. Nothing is allocated.
+  pub fn adaptation_parameter_sets(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+    self
+      .kept()
+      .filter(|unit| unit.get(1).is_some_and(|&second| second >> 3 == 17))
+  }
+
   /// The units the record holds, in its order: an array's after the one
   /// before it.
   fn kept(&self) -> impl Iterator<Item = &'a [u8]> + '_ {

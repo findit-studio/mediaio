@@ -236,6 +236,14 @@ impl<'a> Avcc<'a> {
     frame(self).as_bytes() == frame(other).as_bytes() && self.kept().eq(other.kept())
   }
 
+  /// Whether the record holds `unit` — a NAL unit as [`annexb::units`]
+  /// reads it of a packet, its start code and trailing zeros left out —
+  /// byte for byte: for the caller that judges a parameter set a sample
+  /// carries against the sample entry's. Nothing is allocated.
+  pub fn holds(&self, unit: &[u8]) -> bool {
+    self.kept().any(|kept| kept == unit)
+  }
+
   /// The units the record holds, in its order: the SPSs, the PPSs, and the
   /// SPS extensions where it writes them.
   fn kept(&self) -> impl Iterator<Item = &'a [u8]> + '_ {

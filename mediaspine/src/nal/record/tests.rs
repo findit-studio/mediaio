@@ -94,6 +94,14 @@ impl Made<'_> {
     }
   }
 
+  fn holds(&self, unit: &[u8]) -> bool {
+    match self {
+      Self::Avcc(record) => record.holds(unit),
+      Self::Hvcc(record) => record.holds(unit),
+      Self::Vvcc(record) => record.holds(unit),
+    }
+  }
+
   fn same_record(&self, other: &Self) -> bool {
     match (self, other) {
       (Self::Avcc(record), Self::Avcc(other)) => record.same_record(other),
@@ -604,6 +612,63 @@ fn variants(config: &[u8], dropped: &[u8]) -> Vec<Vec<u8>> {
     annex_b(&[&units[..], &units[..]].concat()),
     annex_b(&changed),
   ]
+}
+
+/// A record holds a unit exactly where it writes it behind its length: of
+/// every vector, each unit of its configuration, and each of those with a
+/// byte changed, which none holds.
+///
+/// PLANT: a unit held by its type alone; one held where it is a prefix of
+/// another.
+#[test]
+fn a_record_holds_the_units_it_writes_byte_for_byte() {
+  for &(name, kind, config, _) in VECTORS {
+    let config = hex(config);
+    let made = kind.of(&config).expect("a record");
+    let written = made.bytes();
+    let writes = |unit: &[u8]| {
+      let framed = [&(unit.len() as u16).to_be_bytes()[..], unit].concat();
+      written.windows(framed.len()).any(|window| window == framed)
+    };
+    for unit in annexb::units(&config) {
+      assert_eq!(made.holds(unit), writes(unit), "{name}");
+      let mut changed = unit.to_vec();
+      if let Some(last) = changed.last_mut() {
+        *last ^= 0x01;
+        assert!(!made.holds(&changed), "{name}: a byte changed");
+      }
+      if unit.len() > 2 {
+        assert!(!made.holds(&unit[..unit.len() - 1]), "{name}: cut short");
+      }
+    }
+  }
+}
+
+/// A `vvcC`'s prefix APSs are the units of type 17 it holds, in its order,
+/// byte for byte — none of a record that holds none: what a caller whose
+/// decoder reads no APS of the record writes in band too.
+#[test]
+fn a_vvcc_names_the_adaptation_parameter_sets_it_holds() {
+  for &(name, kind, config, _) in VECTORS {
+    if !matches!(kind, Kind::Vvcc { .. }) {
+      continue;
+    }
+    let config = hex(config);
+    let aps: &[u8] = &[0x00, 0x89, 0x01, 0x23, 0x80];
+    let other: &[u8] = &[0x00, 0x89, 0x45, 0x67, 0x80];
+    let with = [&config[..], &[0, 0, 1], aps, &[0, 0, 0, 1], other].concat();
+    for complete in [true, false] {
+      let none = Vvcc::of(&config, complete).expect("a record");
+      assert_eq!(none.adaptation_parameter_sets().count(), 0, "{name}");
+      let made = Vvcc::of(&with, complete).expect("a record");
+      assert_eq!(
+        made.adaptation_parameter_sets().collect::<Vec<_>>(),
+        [aps, other],
+        "{name}"
+      );
+      assert!(made.holds(aps) && made.holds(other), "{name}");
+    }
+  }
 }
 
 /// Two configurations are of the same record exactly where the records
