@@ -47,7 +47,11 @@ crate moves only when it changes.
   MPEG audio's times and durations alike, kept apart from
   `Rewrite::Timeline` and `Rewrite::Durations`) — one that lands on the
   count's own sample, of a clock finer than the samples, agrees and
-  moves nothing; a time
+  moves nothing, a stream's first packet's as a later one's — its anchors
+  the samples it lies within a tick of, so MPEG-TS's Opus, whose 90 kHz
+  times land on no sample's tick in seven of fifteen, is written from the
+  first packet's nearest sample, and a time within a tick of no sample is
+  refused; a time
   further off is refused by name
   (oggoat's `Gap` or `Overlap`, or `FfmpegMuxRefusal::ClockInexact`, new,
   of a time on no tick of the stream's clock), a video frame's off its
@@ -56,7 +60,10 @@ crate moves only when it changes.
   refused at its packet (`OggPacketRule::DurationDisagrees`), but a
   stream's first's, which the writer judges by its place, whatever the
   clock; side data that discards all of a packet's samples discards
-  them, as FFmpeg's decoders take it, and one past them none; a packet the stream cannot place is refused by the rule its
+  them, as FFmpeg's decoders take it, and one past them none; a packet
+  cut short ends its stream, as Ogg states a cut only at a stream's end,
+  and a packet after it is refused naming the packet that ended it and
+  the samples its discard cut (`OggRule::EndedByCut`, new); a packet the stream cannot place is refused by the rule its
   place breaks before its duration is judged (a cut FLAC stream,
   `FlacStartsElsewhere`); a stream a reader numbers otherwise
   than the table is reported (`Uncarried::StreamOrder`, new); each

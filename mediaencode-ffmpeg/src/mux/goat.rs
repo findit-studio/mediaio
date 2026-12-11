@@ -506,6 +506,48 @@ impl Span {
     })
   }
 
+  /// The ticks of `clock` a packet's time `at` is judged by as an anchor
+  /// ([`Self::of`]) — but, where the track's clock is finer than `clock`,
+  /// the ticks that lie one tick of the track's clock or less from `at`,
+  /// each counted at the nearest tick of the track's clock: those that
+  /// agree, and those a later packet's time is a move from
+  /// ([`within_a_tick`]). A time on a clock finer than a sample may land
+  /// on no sample's own tick, and still lie within a tick of one or two;
+  /// a coarser clock's every tick holds samples that agree. `None` where
+  /// none lies so near.
+  pub(super) fn near(at: Timestamp, clock: Timebase) -> Option<Self> {
+    let track = at.timebase();
+    let finer = i128::from(track.num()) * i128::from(clock.den().get())
+      < i128::from(clock.num()) * i128::from(track.den().get());
+    if !finer {
+      return Self::of(at, clock);
+    }
+    let within = |tick: i64| {
+      clock
+        .checked_rescale_with(tick, track, Rounding::Nearest)
+        .and_then(|read| at.pts().checked_sub(read))
+        .is_some_and(|off| off.abs() <= 1)
+    };
+    let near = track.checked_rescale_with(at.pts(), clock, Rounding::Nearest)?;
+    if !within(near) {
+      return None;
+    }
+    // A tick of `clock` is longer than one of the track's: three of them,
+    // at most, lie within a tick of the track's of `at`.
+    let (mut lo, mut hi) = (near, near);
+    while let Some(tick) = lo.checked_sub(1)
+      && within(tick)
+    {
+      lo = tick;
+    }
+    while let Some(tick) = hi.checked_add(1)
+      && within(tick)
+    {
+      hi = tick;
+    }
+    Some(Self { lo, hi })
+  }
+
   /// The run moved back by `by` ticks: the anchors a packet `by` ticks
   /// after the anchor agrees with.
   pub(super) fn back(self, by: i64) -> Option<Self> {

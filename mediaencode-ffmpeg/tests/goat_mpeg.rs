@@ -33,7 +33,8 @@ use mediaencode::{
 };
 use mediaencode_ffmpeg::{
   CodedSideDataReadBack, ContainerName, FfmpegMuxRefusal, FfmpegOwnedMuxer, MpegFrameRule,
-  MpegLoss, MpegOpenRule, MpegRule, MuxOpenError, MuxReport, OutputError, Rewrite, Uncarried,
+  MpegLoss, MpegOpenRule, MpegRule, MuxOpenError, MuxReport, OutputError, Rewrite, SideDataFate,
+  Uncarried,
 };
 use mediaio_ffmpeg::{CodecTicket, FfmpegBytes, PacketLimits};
 use smol_bytes::Utf8Bytes;
@@ -1953,11 +1954,29 @@ fn write_in(
   clock: Timebase,
   nudges: &[(usize, i64, i64)],
 ) -> (MuxReport, Vec<InMillis>) {
+  write_trimmed(source, target, clock, nudges, None)
+}
+
+/// [`write_in`], into the container `target`'s extension names, frame
+/// `trim_at.0` given skip-samples side data that skips
+/// none and discards `trim_at.1` of its samples, in place of any it had.
+fn write_trimmed(
+  source: &Path,
+  target: &Path,
+  clock: Timebase,
+  nudges: &[(usize, i64, i64)],
+  trim_at: Option<(usize, u32)>,
+) -> (MuxReport, Vec<InMillis>) {
   use mediaencode::mediaspine::mediatime::Rounding;
   let (table, _, audio) = read_source(source);
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
     File::create(target).expect("create"),
-    ContainerName::new("mp3"),
+    ContainerName::new(
+      target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .expect("a container"),
+    ),
     table,
     &[],
     PacketLimits::default(),
@@ -1996,9 +2015,28 @@ fn write_in(
           u32::from_le_bytes(data[4..8].try_into().expect("four bytes")),
         )
       });
-    written.push((pts.map(|t| t.pts()), duration.map(|t| t.pts()), trim));
     let flags = p.flags();
-    let (data, extra) = p.into_parts();
+    let (data, mut extra) = p.into_parts();
+    let trim = match trim_at {
+      Some((at, discard)) if at == nth => {
+        let mut bytes = [0u8; 10];
+        bytes[4..8].copy_from_slice(&discard.to_le_bytes());
+        let mut sides: Vec<_> = extra
+          .side_data()
+          .iter()
+          .filter(|entry| entry.kind() != skip)
+          .cloned()
+          .collect();
+        sides.push(mediaio_ffmpeg::extras::SideDataEntry::new(
+          skip,
+          FfmpegBytes::try_copy_from_slice(&bytes).expect("a copy"),
+        ));
+        extra.set_side_data(sides);
+        Some((0, discard))
+      }
+      _ => trim,
+    };
+    written.push((pts.map(|t| t.pts()), duration.map(|t| t.pts()), trim));
     let p = DemuxAudioPacket::<Ffmpeg, FfmpegBytes>::new(data, extra)
       .with_pts(pts)
       .with_dts(dts)
@@ -3597,5 +3635,58 @@ fn m19_a_tick_finer_than_a_sample_that_lands_on_the_count_agrees() {
     } else {
       assert_eq!(moved, 0, "the premise: the count's own sample");
     }
+  }
+}
+
+/// **M20 — an MP2 frame's duration is judged against its samples whole:
+/// `mp2` keeps no trim.** FFmpeg's MP2 (M3's), 1152 samples a frame at
+/// 48 kHz, its times and durations in milliseconds, 24 a frame: written
+/// whole, nothing reported. Its last frame's side data discarding 600 of
+/// its samples, its duration the 552 it would keep — 11.5 ms, 12 at the
+/// millisecond — or a millisecond off them, 11 or 13: a duration within a
+/// tick of what a trim keeps is a move only where the stream holds the
+/// trim (M18, Layer III's LAME tag), and `mp2` holds none — FFmpeg reads
+/// the frame back whole, 1152 samples — so each is reported as a
+/// duration not kept ([`Rewrite::Durations`]) beside the side data dropped
+/// ([`Uncarried::SideData`]), and no move ([`Uncarried::TimesMoved`]).
+#[test]
+fn m20_an_mp2_duration_is_judged_against_the_whole_frame() {
+  let Some(corpus) = Corpus::new() else { return };
+  let source = mp2(&corpus);
+  let copy = at(&corpus, "m20.mp2");
+  let (report, written) = write_in(&source, &copy, millis(), &[]);
+  assert!(report.is_empty(), "{report:?}");
+  let last = written.len() - 1;
+  assert_eq!(
+    written[last].1,
+    Some(24),
+    "the premise: 1152 samples at 48 kHz"
+  );
+  let skip = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES as i32;
+  for ms in [12, 11, 13] {
+    let copy = at(&corpus, &format!("m20-last-{ms}.mp2"));
+    let (report, _) = write_trimmed(
+      &source,
+      &copy,
+      millis(),
+      &[(last, 0, ms - 24)],
+      Some((last, 600)),
+    );
+    assert_eq!(rewrites(&report), [Rewrite::Durations], "{ms}: {report:?}");
+    assert_eq!(moves(&report), [] as [i64; 0], "{ms}: {report:?}");
+    assert!(
+      report.uncarried().iter().any(|line| matches!(
+        line,
+        Uncarried::SideData { kind, fate: SideDataFate::Dropped, .. } if *kind == skip
+      )),
+      "{ms}: the side data dropped: {report:?}"
+    );
+    let read = ffmpeg_reads(&copy);
+    assert_eq!(read.frames.len(), written.len(), "{ms}: every frame");
+    assert_eq!(
+      read.frames[last].duration,
+      Some(Instant(1152, 48_000)),
+      "{ms}: read back whole"
+    );
   }
 }

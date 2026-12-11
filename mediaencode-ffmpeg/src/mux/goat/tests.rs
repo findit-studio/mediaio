@@ -474,3 +474,49 @@ fn a_cover_is_named_by_its_codecs_mime_type() {
   assert_eq!(cover_mime(CodecId::BMP), Some("image/bmp"));
   assert_eq!(cover_mime(CodecId::H264), None);
 }
+
+// ---------------------------------------------------------------------
+// The anchors a time is judged by.
+// ---------------------------------------------------------------------
+
+/// The ticks of a stream's clock a time is judged by as an anchor
+/// ([`Span::near`]): on a track's clock finer than the stream's, those a
+/// tick of the track's clock or less from the time — MPEG-TS's 90 kHz over
+/// 48 kHz, a time on no sample's tick within a tick of the two about it,
+/// one on a sample's within a tick of it alone; 8 kHz, 11.25 ticks a
+/// sample, a tick off a sample within a tick of it, two off of none — and
+/// on a clock as coarse or coarser, the ticks that agree ([`Span::of`]).
+#[test]
+fn a_time_is_anchored_within_a_tick_of_a_finer_clock() {
+  let clock = |per: i32| Timebase::new(1, core::num::NonZeroI32::new(per).expect("a rate"));
+  let at = |ticks: i64, per: i32| Timestamp::new(ticks, clock(per));
+  let span = |lo, hi| Some(Span { lo, hi });
+  // 126,010 lands on no sample of 48 kHz: 67,205 reads 126,009 and
+  // 67,206 reads 126,011.
+  assert_eq!(Span::of(at(126_010, 90_000), clock(48_000)), None);
+  assert_eq!(
+    Span::near(at(126_010, 90_000), clock(48_000)),
+    span(67_205, 67_206)
+  );
+  assert_eq!(Span::near(at(0, 90_000), clock(48_000)), span(0, 0));
+  assert_eq!(
+    Span::near(at(-224, 90_000), clock(48_000)),
+    span(-120, -119)
+  );
+  // 8 kHz: a tick off sample 0 is within a tick of it; two, of none.
+  assert_eq!(Span::near(at(1, 90_000), clock(8_000)), span(0, 0));
+  assert_eq!(Span::near(at(-1, 90_000), clock(8_000)), span(0, 0));
+  assert_eq!(Span::near(at(2, 90_000), clock(8_000)), None);
+  // A clock as coarse or coarser: the ticks that agree.
+  for (ticks, per) in [(26, 1000), (7, 1000), (1153, 44_100), (-3, 1000)] {
+    assert_eq!(
+      Span::near(at(ticks, per), clock(44_100)),
+      Span::of(at(ticks, per), clock(44_100)),
+      "{ticks}/{per}"
+    );
+  }
+  assert_eq!(
+    Span::near(at(1153, 44_100), clock(44_100)),
+    span(1153, 1153)
+  );
+}

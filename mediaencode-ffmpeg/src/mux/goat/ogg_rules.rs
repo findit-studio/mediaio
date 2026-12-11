@@ -9,6 +9,8 @@ use oggoat::{
   page::PageRefusal,
 };
 
+use mediaencode::mediaspine::Timestamp;
+
 use super::{Said, Unnamed};
 
 /// What oggoat refused of a track's headers — its codec's extradata, or
@@ -663,6 +665,29 @@ pub enum OggRule {
   /// A call on a track that has ended.
   #[error("the track has ended")]
   TrackEnded,
+  /// A packet of a track an earlier packet ended, cut short: the one
+  /// presented `at`, `discarded` of its `samples` cut from its end — by
+  /// its skip-samples side data, or, of a stream's first packet, by a
+  /// duration short of them. Ogg states a cut only as a stream's last
+  /// granule position, the samples through its end, so a packet cut short
+  /// ends its stream, and oggoat takes none after it (`TrackEnded`, which
+  /// names no cause). FFmpeg's own Ogg writer reads no skip-samples side
+  /// data and writes such a packet whole, its decoder then presenting the
+  /// samples discarded; this crate writes the cut and refuses what
+  /// follows. The stream written up to it is whole: finish it there, or
+  /// hand the packet without its discard.
+  #[error(
+    "the track ended at its packet at {at}, cut short: {discarded} of its {samples} samples discarded, which Ogg states only at a stream's end"
+  )]
+  EndedByCut {
+    /// The presentation time, as offered, of the packet that ended the
+    /// track.
+    at: Timestamp,
+    /// The samples it holds.
+    samples: u64,
+    /// Those cut from its end.
+    discarded: u64,
+  },
   /// A call after the end.
   #[error("the stream has ended")]
   Finished,
