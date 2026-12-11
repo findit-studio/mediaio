@@ -508,6 +508,19 @@ pub enum OggPacketRule {
     offered: i64,
   },
   /// A duration past the samples the packet holds.
+  ///
+  /// FFmpeg's Ogg reader hands one such of the last packet of a Vorbis
+  /// stream whose every packet lies in one page, the page that ends the
+  /// stream (EOS) — FFmpeg's own 0.5 s of Vorbis, written into Ogg: its
+  /// first page's reckoning of the times is skipped on such a page
+  /// (`libavformat/oggparsevorbis.c` 470 in FFmpeg 9.0.1), so every time
+  /// runs a first packet's samples late, and the last packet's duration —
+  /// the page's granule position less its time, less than zero — is kept
+  /// in an `unsigned int` (`oggparsevorbis.c` 581–584, `oggdec.h` 74):
+  /// a duration of 2^32 − 576, its skip-samples side data discarding more
+  /// samples than the packet holds. The source was misread, not cut:
+  /// libvorbisfile reads it whole. Refused as any such duration, naming
+  /// the duration stated and the samples held.
   #[error("a packet states a duration of {stated} ticks, and holds {samples} samples")]
   DurationDisagrees {
     /// The duration stated.
@@ -781,8 +794,18 @@ pub enum OggEndRule {
   },
   /// A FLAC stream of fewer samples than its STREAMINFO states: a reader
   /// would take its length from the block and decode fewer, and libFLAC
-  /// fails the block's MD5. The track stays open: write it the rest of
-  /// the stream's frames, or open the muxer with the block restated.
+  /// fails the block's MD5.
+  ///
+  /// Refused at the finish, which consumes the muxer and does not hand
+  /// the sink back: no frame can be written after it. The sink holds the
+  /// pages written before it — the stream short of its last pages, and of
+  /// the page that ends it (no EOS) — a stream cut short that readers can
+  /// take for a whole one: of FFmpeg's `-ss 7.77 -c copy` cut of 20 s,
+  /// FFmpeg's reader reads 616 of its 647 frames, a stream of 14.3 s, and
+  /// libFLAC decodes them, failing the MD5 alone. The caller must
+  /// discard that output, and hand the muxer exactly the frames the block
+  /// states, or the block restated before the open (`goat/ogg.rs`, "A
+  /// FLAC stream's length").
   #[error(
     "a FLAC stream of {written} samples, where its STREAMINFO states {total}: a reader would take its length from the one and play the other"
   )]

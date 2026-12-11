@@ -2739,6 +2739,13 @@ fn symphonia_pictures(bytes: &[u8]) -> Vec<(String, Option<String>, Vec<u8>)> {
 /// ("Cover (front)") and its codec.
 ///
 /// Control: each judge tells the PNG's copy from the JPEG's.
+///
+/// And a first attachment of no byte — no picture a reader decodes — is
+/// not written, but reported ([`Uncarried::Attachment`]): Vorbis with
+/// two PNGs attached, the first emptied — the second is the cover, the
+/// one picture FFmpeg's reader reads back, its bytes, and no field of
+/// the comment is reported lost ([`OggLoss::CommentField`]). Control:
+/// neither emptied — the first is the cover, the second reported.
 #[test]
 fn o17_the_cover_reads_back_as_the_front_cover() {
   let Some(corpus) = Corpus::new() else { return };
@@ -2791,6 +2798,79 @@ fn o17_the_cover_reads_back_as_the_front_cover() {
   }
   assert_ne!(reads[0].0, reads[1].0, "symphonia tells them apart");
   assert_ne!(reads[0].1, reads[1].1, "libavformat tells them apart");
+
+  // A first attachment of no byte.
+  let (source, _) = vorbis_mkv(&corpus);
+  let png = std::fs::read(green_png(&corpus)).expect("the picture");
+  let (table, _, _) = read_source(&source);
+  let attached: Vec<TrackIndex> = (0..table.len())
+    .filter(|&at| table[at].kind() == TrackKind::Attachment)
+    .map(TrackIndex::new)
+    .collect();
+  assert_eq!(attached.len(), 2, "the premise: two attachments");
+  for emptied in [false, true] {
+    let copy = at(&corpus, &format!("o17-empty-{emptied}.oga"));
+    let first = attached[0].get();
+    let report = remux(
+      &source,
+      "oga",
+      &copy,
+      &Wiring {
+        table: emptied.then(|| -> TableWiring {
+          Box::new(move |table: &mut Table| {
+            use mediaencode::mediaspine::{
+              demuxer::{AttachmentPacket, AttachmentTrackParams},
+              track::AttachedFile,
+            };
+            let row = table.remove(first);
+            let codec = row.codec();
+            let (timebase, _, _, ticket, _, _, file) = row.into_parts_with_disposition();
+            let file = file.expect("the file");
+            let payload = AttachmentPacket::new(
+              FfmpegBytes::try_copy_from_slice(&[]).expect("no byte"),
+              mediaio_ffmpeg::extras::AttachmentPacketExtra::new(0),
+            );
+            table.insert(
+              first,
+              TrackDescription::attachment(
+                timebase,
+                AttachmentTrackParams::new(codec),
+                AttachedFile::new(payload)
+                  .with_filename(file.filename().cloned())
+                  .with_mime_type(file.mime_type().cloned()),
+                ticket,
+              ),
+            );
+          })
+        }),
+        ..Wiring::default()
+      },
+    );
+    let not_written = attached[usize::from(!emptied)];
+    let lines = report.uncarried();
+    assert!(
+      lines.contains(&Uncarried::Attachment { track: not_written })
+        && !lines.contains(&Uncarried::Attachment {
+          track: attached[usize::from(emptied)],
+        }),
+      "emptied {emptied}: {report:?}"
+    );
+    assert!(
+      !lines.iter().any(|line| matches!(
+        line,
+        Uncarried::Ogg {
+          loss: OggLoss::CommentField { .. },
+          ..
+        }
+      )),
+      "emptied {emptied}: no field lost: {report:?}"
+    );
+    assert_eq!(
+      ffmpeg_reads(&copy).pictures,
+      std::slice::from_ref(&png),
+      "emptied {emptied}: the one picture read back"
+    );
+  }
 }
 
 /// The fixture of libtheora's own writing: 12 frames of 64x48 at
@@ -6419,4 +6499,493 @@ fn o35_a_later_opus_or_vorbis_track_is_reported_by_its_reader() {
   let one = made("o35-one.nut", &[("opus", "eng"), ("vorbis", "fra")]);
   let report = remux(&one, "ogg", &at(&corpus, "o35-one.ogg"), &Wiring::default());
   assert_eq!(named(&report), [], "{report:?}");
+}
+
+/// **O36 — a first packet no anchor places is refused by the rule its
+/// place breaks, whatever its phase.** O32's Opus from MPEG-TS, its
+/// first packet's skip-samples side data discarding 100 of its 960
+/// samples — a cut Ogg keeps only as a stream's last position, past an
+/// Opus stream's first packet's (`OpusLateCut`): at its times as the TS
+/// file states them, 126,010 ticks and on — on no sample's own tick,
+/// within a tick of samples 67,205 and 67,206 — and a tick later, on
+/// 67,206's own tick alone. No anchor places it on either, and both are
+/// refused at the first packet by the one name, counted from the sample
+/// nearest the time ([`OggPacketRule::OpusLateCut`]): the time on no
+/// sample's own tick is not refused for its clock
+/// ([`FfmpegMuxRefusal::ClockInexact`]).
+///
+/// Control: no discard — both written, nothing reported.
+#[test]
+fn o36_a_first_packet_no_anchor_places_is_refused_by_its_place_on_every_phase() {
+  use mediaencode::mediaspine::mediatime::Rounding;
+  let Some(corpus) = Corpus::new() else { return };
+  let ts = ticks_of(90_000);
+  let mpegts = at(&corpus, "o36.ts");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=48000:duration=0.9975",
+    "-c:a",
+    "opus",
+    "-strict",
+    "-2",
+    "-muxdelay",
+    "0.700056",
+    "-f",
+    "mpegts",
+    text(&mpegts),
+  ]);
+  let first = pts_of(&mpegts, 0);
+  assert_eq!(
+    (first.pts(), first.timebase()),
+    (126_010, ts),
+    "the premise: O32's TS file"
+  );
+  let on_sample = |ticks: i64| {
+    let sample = Timestamp::new(ticks, ts)
+      .checked_rescale_with(ticks_of(48_000), Rounding::Nearest)
+      .expect("a sample")
+      .pts();
+    Timestamp::new(sample, ticks_of(48_000))
+      .checked_rescale_with(ts, Rounding::Nearest)
+      .expect("a tick")
+      .pts()
+      == ticks
+  };
+  for (later, sample) in [(0i64, 67_205u64), (1, 67_206)] {
+    assert_eq!(
+      on_sample(126_010 + later),
+      later == 1,
+      "{later:+}: the premise: its phase"
+    );
+    for discard in [0u32, 100] {
+      let copy = at(&corpus, &format!("o36{later:+}-{discard}.opus"));
+      let written = written_changed(&mpegts, "opus", &copy, |nth, p| {
+        let at = p.packet().pts().expect("a time");
+        let trim = (nth == 0 && discard > 0).then_some(Some((0, discard)));
+        restamped(p, Some(Timestamp::new(at.pts() + later, ts)), None, trim)
+      });
+      match discard {
+        0 => {
+          let report =
+            written.unwrap_or_else(|(nth, error)| panic!("{later:+}: refused at {nth}: {error:?}"));
+          assert_eq!(moves(&report), [], "{later:+}: {report:?}");
+        }
+        _ => assert!(
+          matches!(
+            written,
+            Err((
+              0,
+              MuxError::Backend {
+                refusal: FfmpegMuxRefusal::Ogg {
+                  track: Some(track),
+                  rule: OggRule::Packet(OggPacketRule::OpusLateCut {
+                    begin,
+                    stated: 860,
+                    samples: 960,
+                  }),
+                },
+                ..
+              },
+            )) if track.get() == 0 && begin == sample
+          ),
+          "{later:+} cut: {written:?}"
+        ),
+      }
+    }
+  }
+}
+
+/// **O37 — a packet held is judged from its own place.** FFmpeg's FLAC
+/// at 44.1 kHz from Matroska, 1024 samples a packet, its times and
+/// durations counted from its samples into ticks of 90 kHz — MPEG-TS's
+/// clock, two and a little a sample — at the nearest:
+///
+/// - the first packet a tick late: within a tick of samples 0 and 1,
+///   held, its anchor pending at its origin, 0, which its time reads
+///   back as;
+/// - the second a tick late too: within a tick of samples 1024 and 1025
+///   — both anchors still agree, so it is held — and nearer 1025, a
+///   sample late of its place;
+/// - the third at its own tick, within a tick of sample 2048 alone: the
+///   anchor settled at 0, the packets held written from there.
+///
+/// Written as the samples — the bytes the stream's own — and the one
+/// move reported ([`Uncarried::TimesMoved`]) the second packet's, a
+/// sample late: each packet held is judged from its own place, not from
+/// the anchor's.
+///
+/// Control: the second packet at its own tick — within a tick of 1024
+/// alone, so the anchor settles there — nothing reported.
+#[test]
+fn o37_a_packet_held_is_judged_from_its_own_place() {
+  use mediaencode::mediaspine::mediatime::Rounding;
+  let Some(corpus) = Corpus::new() else { return };
+  let ts = ticks_of(90_000);
+  let in_ts = |samples: i64| {
+    Timestamp::new(samples, ticks_of(44_100))
+      .checked_rescale_with(ts, Rounding::Nearest)
+      .expect("a tick")
+      .pts()
+  };
+  let flac = encoded_ms_mkv(&corpus, "flac", "o37.mkv");
+  let samples = samples_read(&corpus, &flac, "oga", "o37", 44_100);
+  assert_eq!(
+    samples[..3].iter().map(|&(pts, _)| pts).collect::<Vec<_>>(),
+    [0, 1024, 2048],
+    "the premise: 1024 samples a packet"
+  );
+  assert_eq!(
+    (in_ts(0), in_ts(1), in_ts(1024), in_ts(1025)),
+    (0, 2, 2090, 2092),
+    "the premise: a tick late lies between two samples' ticks"
+  );
+  assert_eq!(
+    (in_ts(2047), in_ts(2048), in_ts(2049)),
+    (4178, 4180, 4182),
+    "the premise: the third's tick lies within a tick of its sample alone"
+  );
+  let control = at(&corpus, "o37-control.oga");
+  let report = written_in_90k(&flac, "oga", &control, &samples, 44_100, &[(0, 1, 0)])
+    .unwrap_or_else(|(nth, error)| panic!("control: refused at {nth}: {error:?}"));
+  assert_eq!(moves(&report), [], "control: {report:?}");
+  let control = std::fs::read(&control).expect("the control");
+
+  let copy = at(&corpus, "o37.oga");
+  let report = written_in_90k(
+    &flac,
+    "oga",
+    &copy,
+    &samples,
+    44_100,
+    &[(0, 1, 0), (1, 1, 0)],
+  )
+  .unwrap_or_else(|(nth, error)| panic!("refused at {nth}: {error:?}"));
+  assert_eq!(
+    moves(&report),
+    [(0, Timestamp::new(1, samples_of(44_100)))],
+    "{report:?}"
+  );
+  assert!(
+    std::fs::read(&copy).expect("the copy") == control,
+    "the stream's own bytes"
+  );
+}
+
+/// A sink that cannot seek, a pipe's: every seek refused.
+struct Unseekable(File);
+
+impl Write for Unseekable {
+  fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    self.0.write(bytes)
+  }
+  fn flush(&mut self) -> io::Result<()> {
+    self.0.flush()
+  }
+}
+
+impl Seek for Unseekable {
+  fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+  }
+}
+
+/// **O38 — a FLAC stream refused at the finish leaves a stream cut short
+/// in the sink, which the caller discards.** FFmpeg's `-ss 7.77 -c copy`
+/// cut of 20 s of FLAC in Matroska (O33), its block stating the whole
+/// stream's 882,000 samples, every frame handed over to a file and to a
+/// sink that cannot seek: each frame taken, and the finish refused by
+/// name ([`OggEndRule::FlacShortOfTotal`]), the muxer consumed and the
+/// sink not handed back — so the sink holds what the documentation
+/// states (`goat/ogg.rs`, "A FLAC stream's length"), alike on both
+/// sinks: the pages written before the finish, short of the stream's
+/// last frames and of the page that ends it (no EOS, by the `ogg`
+/// crate), which readers take for a whole stream. libavformat, through
+/// its API, reads fewer frames than were handed over — each one handed
+/// over, in order — and a stream lasting to the last of them, which its
+/// decoder decodes; libFLAC, through its API, states the block's total,
+/// decodes the same samples, and fails the block's MD5.
+#[test]
+fn o38_a_flac_stream_refused_at_the_finish_leaves_a_cut_the_caller_discards() {
+  let Some(corpus) = Corpus::new() else { return };
+  let long = at(&corpus, "o38.mkv");
+  ffmpeg(&[
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=330:sample_rate=44100:duration=20",
+    "-c:a",
+    "flac",
+    "-ac",
+    "2",
+    text(&long),
+  ]);
+  let cut = at(&corpus, "o38-ss7.77.mkv");
+  ffmpeg(&["-ss", "7.77", "-i", text(&long), "-c", "copy", text(&cut)]);
+  assert_eq!(
+    flac_stated(&cut),
+    (882_000, true),
+    "the premise: the cut keeps the whole stream's block"
+  );
+  let held = samples_decoded(&cut) as u64;
+  let handed = offered_ms(&cut).len();
+  let refusal = Some(FfmpegMuxRefusal::Ogg {
+    track: Some(TrackIndex::new(0)),
+    rule: OggRule::TrackEnd(OggEndRule::FlacShortOfTotal {
+      written: held,
+      total: 882_000,
+    }),
+  });
+  let mut left = Vec::new();
+  for seeks in [true, false] {
+    let copy = at(&corpus, &format!("o38-{seeks}.oga"));
+    let (table, _, timed) = read_source(&cut);
+    let file = File::create(&copy).expect("create");
+    let write = |muxer: &mut dyn FnMut(AudioTrackPacket<Ffmpeg, FfmpegBytes>)| {
+      for packet in timed {
+        let DemuxedPacket::Audio(p) = packet else {
+          panic!("audio")
+        };
+        muxer(p);
+      }
+    };
+    let fault = if seeks {
+      let (mut muxer, _) = FfmpegOwnedMuxer::open(
+        file,
+        ContainerName::new("oga"),
+        table,
+        &[],
+        PacketLimits::default(),
+      )
+      .expect("open");
+      write(&mut |p| muxer.write_audio(p).map_err(drop).expect("taken"));
+      muxer.finish_into_sink().map(|(_, report)| report)
+    } else {
+      let (mut muxer, _) = FfmpegOwnedMuxer::open(
+        Unseekable(file),
+        ContainerName::new("oga"),
+        table,
+        &[],
+        PacketLimits::default(),
+      )
+      .expect("open");
+      write(&mut |p| muxer.write_audio(p).map_err(drop).expect("taken"));
+      muxer.finish_into_sink().map(|(_, report)| report)
+    }
+    .expect_err("refused at the finish");
+    assert_eq!(
+      (fault.stage(), fault.refusal()),
+      (MuxStage::Trailer, refusal),
+      "seeks {seeks}"
+    );
+    left.push(std::fs::read(&copy).expect("what is left"));
+  }
+  assert!(left[0] == left[1], "alike on both sinks");
+  let copy = at(&corpus, "o38-true.oga");
+
+  // No page ends the stream.
+  let mut reader = ogg::PacketReader::new(Cursor::new(&left[0]));
+  let mut ended = false;
+  while let Some(packet) = reader.read_packet().expect("the ogg crate reads it") {
+    ended |= packet.last_in_stream();
+  }
+  assert!(!ended, "no page ends the stream");
+
+  // libavformat: a stream of fewer frames, each one handed over, lasting
+  // to the last of them, decoded whole.
+  let (source, read) = (ffmpeg_reads(&cut), ffmpeg_reads(&copy));
+  let (source, read) = (&source.streams[0].packets, &read.streams[0].packets);
+  assert!(
+    !read.is_empty() && read.len() < handed,
+    "{} of {handed} frames read",
+    read.len()
+  );
+  for (nth, (a, b)) in source.iter().zip(read).enumerate() {
+    assert_eq!(a.bytes, b.bytes, "frame {nth}: handed over");
+  }
+  let (base, start, packets) = libav_stream(&copy);
+  assert_eq!((base, start), ((1, 44_100), 0), "at the stream's samples");
+  let &(pts, duration) = packets.last().expect("a frame");
+  let end = pts + duration;
+  assert!(
+    (end as u64) < held,
+    "short of the {held} handed over: {end}"
+  );
+  let lasting = {
+    let input = ffmpeg_next::format::input(&copy).expect("libavformat opens it");
+    input.streams().next().expect("a stream").duration()
+  };
+  assert_eq!(lasting, end, "a stream lasting to its last frame read");
+  assert_eq!(samples_decoded(&copy) as i64, end, "decoded whole");
+  // The figures the documentation cites.
+  assert_eq!(
+    (read.len(), handed, end, lasting * 10 / 44_100),
+    (616, 647, 630_784, 143),
+    "616 of 647 frames, 14.3 s"
+  );
+
+  // libFLAC: the block's total stated, the same samples decoded, the
+  // MD5 failed.
+  assert_eq!(
+    libflac::reads(&copy),
+    libflac::Read {
+      total: 882_000,
+      decoded: end as u64,
+      md5_ok: false,
+    }
+  );
+}
+
+/// libFLAC, loaded at run time, read through its API: the FLAC laws'
+/// reader beside FFmpeg's.
+mod libflac {
+  use std::{
+    ffi::{CString, c_char, c_int, c_void},
+    path::Path,
+    process::Command,
+    sync::OnceLock,
+  };
+
+  use libloading::Library;
+
+  /// What libFLAC reads of an Ogg FLAC file.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct Read {
+    /// The samples its STREAMINFO states
+    /// (`FLAC__stream_decoder_get_total_samples`).
+    pub total: u64,
+    /// The samples a channel it decodes (each frame's `blocksize`).
+    pub decoded: u64,
+    /// Whether the MD5 of what it decodes is the block's
+    /// (`FLAC__stream_decoder_finish`, MD5 checking on).
+    pub md5_ok: bool,
+  }
+
+  /// The library, where it loads: by the directory `pkg-config` names,
+  /// else by the loader's own search.
+  pub fn library() -> Option<&'static Library> {
+    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+    LIBRARY
+      .get_or_init(|| {
+        let files: &[&str] = if cfg!(target_os = "macos") {
+          &["libFLAC.dylib", "libFLAC.14.dylib", "libFLAC.12.dylib"]
+        } else {
+          &[
+            "libFLAC.so",
+            "libFLAC.so.14",
+            "libFLAC.so.12",
+            "libFLAC.so.8",
+          ]
+        };
+        let dir = Command::new("pkg-config")
+          .args(["--variable=libdir", "flac"])
+          .output()
+          .ok()
+          .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+          .filter(|dir| !dir.is_empty());
+        let mut candidates = Vec::new();
+        for dir in dir
+          .into_iter()
+          .chain(["/opt/homebrew/lib".to_owned(), "/usr/local/lib".to_owned()])
+        {
+          candidates.extend(files.iter().map(|file| format!("{dir}/{file}")));
+        }
+        candidates.extend(files.iter().map(|&file| file.to_owned()));
+        // SAFETY: libFLAC's initializers run nothing beyond its own.
+        candidates
+          .iter()
+          .find_map(|candidate| unsafe { Library::new(candidate) }.ok())
+      })
+      .as_ref()
+  }
+
+  type Decoder = *mut c_void;
+  type Write = unsafe extern "C" fn(Decoder, *const u32, *const *const i32, *mut c_void) -> c_int;
+  type Error = unsafe extern "C" fn(Decoder, c_int, *mut c_void);
+
+  /// Each frame's samples, added to the count the client data points at:
+  /// `FLAC__Frame` begins with its header, which begins with its
+  /// `blocksize`.
+  unsafe extern "C" fn counted(
+    _: Decoder,
+    frame: *const u32,
+    _: *const *const i32,
+    client: *mut c_void,
+  ) -> c_int {
+    // SAFETY: libFLAC's frame, and the count `reads` hands over.
+    unsafe { *client.cast::<u64>() += u64::from(*frame) };
+    0 // FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE
+  }
+
+  unsafe extern "C" fn errored(_: Decoder, status: c_int, _: *mut c_void) {
+    panic!("libFLAC: error status {status}");
+  }
+
+  /// What libFLAC reads of the Ogg FLAC file at `path`.
+  pub fn reads(path: &Path) -> Read {
+    let lib = library().expect("libFLAC loads");
+    // SAFETY: each symbol is libFLAC's, of the signature its header
+    // (`FLAC/stream_decoder.h`, 1.3 or later) declares.
+    unsafe {
+      let new: libloading::Symbol<'_, unsafe extern "C" fn() -> Decoder> = lib
+        .get(b"FLAC__stream_decoder_new\0")
+        .expect("FLAC__stream_decoder_new");
+      let md5: libloading::Symbol<'_, unsafe extern "C" fn(Decoder, c_int) -> c_int> = lib
+        .get(b"FLAC__stream_decoder_set_md5_checking\0")
+        .expect("FLAC__stream_decoder_set_md5_checking");
+      let init: libloading::Symbol<
+        '_,
+        unsafe extern "C" fn(
+          Decoder,
+          *const c_char,
+          Write,
+          *const c_void,
+          Error,
+          *mut c_void,
+        ) -> c_int,
+      > = lib
+        .get(b"FLAC__stream_decoder_init_ogg_file\0")
+        .expect("FLAC__stream_decoder_init_ogg_file");
+      let process: libloading::Symbol<'_, unsafe extern "C" fn(Decoder) -> c_int> = lib
+        .get(b"FLAC__stream_decoder_process_until_end_of_stream\0")
+        .expect("FLAC__stream_decoder_process_until_end_of_stream");
+      let total: libloading::Symbol<'_, unsafe extern "C" fn(Decoder) -> u64> = lib
+        .get(b"FLAC__stream_decoder_get_total_samples\0")
+        .expect("FLAC__stream_decoder_get_total_samples");
+      let finish: libloading::Symbol<'_, unsafe extern "C" fn(Decoder) -> c_int> = lib
+        .get(b"FLAC__stream_decoder_finish\0")
+        .expect("FLAC__stream_decoder_finish");
+      let delete: libloading::Symbol<'_, unsafe extern "C" fn(Decoder)> = lib
+        .get(b"FLAC__stream_decoder_delete\0")
+        .expect("FLAC__stream_decoder_delete");
+
+      let decoder = new();
+      assert!(!decoder.is_null(), "FLAC__stream_decoder_new");
+      assert_ne!(md5(decoder, 1), 0, "MD5 checking on");
+      let name = CString::new(path.to_str().expect("a UTF-8 path")).expect("no NUL");
+      let mut decoded = 0u64;
+      assert_eq!(
+        init(
+          decoder,
+          name.as_ptr(),
+          counted,
+          core::ptr::null(),
+          errored,
+          (&raw mut decoded).cast(),
+        ),
+        0,
+        "FLAC__stream_decoder_init_ogg_file"
+      );
+      assert_ne!(process(decoder), 0, "decoded to the end");
+      let stated = total(decoder);
+      let md5_ok = finish(decoder) != 0;
+      delete(decoder);
+      Read {
+        total: stated,
+        decoded,
+        md5_ok,
+      }
+    }
+  }
 }

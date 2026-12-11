@@ -139,9 +139,10 @@ jobs:
     # The write adapter's `gpl` combinations are the GPL lane: against
     # the full build, its GPL encoders are admitted by name. Its
     # `test-support`, as the base's, runs in one lane of its own.
-    # mpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs).
-    - name: Install mpg123
-      run: brew install mpg123
+    # mpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs);
+    # flac: libFLAC, the FLAC laws' (tests/goat_ogg.rs).
+    - name: Install mpg123 and flac
+      run: brew install mpg123 flac
     - name: The write adapter, every feature combination
       run: cargo hack test -p mediaencode-ffmpeg --feature-powerset --exclude-no-default-features --exclude-features test-support
     - name: The write adapter, with test-support
@@ -206,9 +207,10 @@ jobs:
         variant: full
     - name: Install Rust
       run: rustup update stable && rustup default stable
-    # libmpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs).
-    - name: Install libmpg123
-      run: sudo apt-get install -y -q libmpg123-dev
+    # libmpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs);
+    # libFLAC, the FLAC laws' (tests/goat_ogg.rs).
+    - name: Install libmpg123 and libFLAC
+      run: sudo apt-get install -y -q libmpg123-dev libflac-dev
     - name: The processor has PCLMULQDQ and SSSE3
       run: |
         uname -m
@@ -267,9 +269,10 @@ jobs:
         uses: taiki-e/install-action@v2.88.1
         with:
           tool: cargo-llvm-cov@0.9.1
-      # mpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs).
-      - name: Install mpg123
-        run: brew install mpg123
+      # mpg123: the MPEG audio laws' second reader (tests/goat_mpeg.rs);
+      # flac: libFLAC, the FLAC laws' (tests/goat_ogg.rs).
+      - name: Install mpg123 and flac
+        run: brew install mpg123 flac
       - name: Run cargo-llvm-cov
         # Doctests are covered on nightly, the toolchain this job uses.
         run: cargo llvm-cov -p mediaio-ffmpeg -p mediadecode-ffmpeg -p mediaencode-ffmpeg --all-features --doctests --lcov --output-path lcov.info

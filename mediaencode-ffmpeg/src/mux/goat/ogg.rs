@@ -59,7 +59,12 @@
 //! oggoat's [`OggPacketRule::Gap`](super::OggPacketRule::Gap) or
 //! [`Overlap`](super::OggPacketRule::Overlap), as an Ogg audio stream
 //! carries neither, or [`FfmpegMuxRefusal::ClockInexact`] where the time
-//! lands on no tick of the stream's clock. A frame of video is written at
+//! lands on no tick of the stream's clock. A stream whose times land on
+//! no sample's own tick tolerates less jitter: its count stands at the
+//! sample nearest its first time, up to most of a tick from it, so a
+//! later time a tick to the other side lies more than a tick from the
+//! count, and is refused so by name, where on a stream whose times land
+//! on its samples' ticks it is a move. A frame of video is written at
 //! the tick of its frame rate its time agrees with; one between two ticks
 //! is refused ([`FfmpegMuxRefusal::ClockInexact`]), never rounded — VP8's
 //! rate the track's frame rate, else its ticket's, else a tick of its
@@ -102,6 +107,15 @@
 //! reported ([`OggLoss::FlacMd5WithoutTotal`]).
 //! A stream FFmpeg cuts from Matroska by copying (`-ss`, `-c copy`) keeps
 //! the block of the whole stream, and is refused at the finish.
+//!
+//! A refusal at the finish consumes the muxer and does not hand the sink
+//! back: the fault alone is returned, and no frame can be written after
+//! it. The sink holds the pages written before it — the stream short of
+//! its last pages, and of the page that ends it (no EOS) — a stream cut
+//! short that readers can take for a whole one: of FFmpeg's `-ss 7.77`
+//! cut of 20 s, FFmpeg's reader reads 616 of the 647 frames handed over,
+//! a stream of 14.3 s, and libFLAC decodes them, the block's total
+//! stated and its MD5 failed. The caller must discard that output.
 
 use std::io::{Seek, Write};
 
@@ -1046,7 +1060,7 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
       (Some(initial), Anchor::Pending(pending)) => judged.next(initial, pending, &self.held),
       _ => Plan::Write { settle: None },
     };
-    let settle = match settle {
+    let (settle, nearest) = match settle {
       Plan::Hold(pending, offset, duration, moved) => {
         if let Some(face) = &mut self.faces[track.get()] {
           face.last = Some(dts);
@@ -1062,7 +1076,8 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
           moved,
         });
       }
-      Plan::Write { settle } => settle,
+      Plan::Write { settle } => (settle, None),
+      Plan::Nearest(near) => (None, Some(near)),
     };
     if let Some(pending) = settle {
       self.settle(track, pending).map_err(Failed::Fault)?;
@@ -1080,9 +1095,13 @@ impl<W: Write + Seek, B: AsRef<[u8]>> OggMuxer<W, B> {
     // ended, the count, where its time agrees with it — or lies within a
     // tick of the track's clock of it, the move reported — and a frame at
     // the tick its time lands on; else at its time's nearest tick, which
-    // the writer refuses where it is not the count.
+    // the writer refuses where it is not the count. A stream's first
+    // packet no anchor places is counted so from its nearest sample, as
+    // though the count stood there: on a clock finer than a sample, its
+    // time may land on none's own tick, and the rule its place breaks —
+    // not the clock's — refuses it by name.
     let audio = stream.timeline.is_some();
-    let (start, moved) = match stream.end {
+    let (start, moved) = match stream.end.or(nearest) {
       Some(kept) if agrees(kept, stream.clock, presented) => (kept, None),
       Some(kept) if audio => match within_a_tick(kept, stream.clock, presented) {
         Some(by) => (kept, moved(by)),
@@ -1478,6 +1497,11 @@ enum Plan {
   /// Written, counted: the stream's anchor settled first where `settle`
   /// is pending — at its anchor, its packets held written.
   Write { settle: Option<Pending> },
+  /// A stream's first packet no anchor places, counted from the sample
+  /// nearest its time — one a tick of the track's clock or less from it
+  /// ([`Span::near`]) — the anchor left open: written there, where the
+  /// writer takes it, else refused by the rule its place breaks.
+  Nearest(i64),
 }
 
 /// A packet offered to an audio stream, judged against its anchor.
@@ -1608,7 +1632,8 @@ impl Judging<'_> {
   /// refuses no audio packet for its size, only a stream's first, its
   /// header, at the open (`PageRefusal::FirstPacketTooLarge`); written now
   /// where one does; and counted from its own nearest tick — the writer's
-  /// rule refusing it by name — where no anchor places it.
+  /// rule refusing it by name — where no anchor places it
+  /// ([`Plan::Nearest`]).
   ///
   /// Where the track's clock is finer than a sample, a time may land on
   /// no sample's own tick — MPEG-TS's 90 kHz over 48 kHz Opus, a time in
@@ -1617,7 +1642,12 @@ impl Judging<'_> {
   /// from it ([`Span::near`]), as a later packet's time is judged against
   /// the count ([`within_a_tick`]): one that lands on the anchor's count
   /// agrees, one that lands off it is a move, reported when the anchor
-  /// settles; and where no sample lies so near, it is refused by name
+  /// settles. Where none of them places it, it is counted from the
+  /// nearest of them, whatever its phase, and refused by the rule its
+  /// place breaks — an Opus cut past its first packet's samples
+  /// ([`OggPacketRule::OpusLateCut`](super::OggPacketRule::OpusLateCut)) on
+  /// a time that lands on no sample's own tick as on one that does; and
+  /// where no sample lies so near, it is refused by name
   /// ([`FfmpegMuxRefusal::ClockInexact`]).
   fn first(&self, initial: Timeline) -> Plan {
     let Some(span) = Span::near(self.presented, self.clock) else {
@@ -1649,7 +1679,7 @@ impl Judging<'_> {
           .map(|placed| (anchor, placed))
       });
     let Some((chosen, (duration, moved, after, end))) = chosen else {
-      return Plan::Write { settle: None };
+      return Plan::Nearest(near);
     };
     let pending = Pending {
       span,

@@ -65,13 +65,19 @@ crate moves only when it changes.
   and a packet after it is refused naming the packet that ended it and
   the samples its discard cut (`OggRule::EndedByCut`, new); a packet the stream cannot place is refused by the rule its
   place breaks before its duration is judged (a cut FLAC stream,
-  `FlacStartsElsewhere`); a FLAC stream is held to the samples its
+  `FlacStartsElsewhere`), a stream's first packet that no anchor places
+  counted from its nearest sample, so that one on no sample's own tick
+  is refused by that rule too (an Opus cut, `OpusLateCut`), not as
+  `ClockInexact`; a FLAC stream is held to the samples its
   STREAMINFO states, the block written as handed over on any sink — a
   frame past them refused at that frame (`OggPacketRule::FlacPastTotal`),
   a stream short of them at `finish` (`OggEndRule::FlacShortOfTotal`), as
   FFmpeg's own `-ss` copy of a Matroska FLAC stream is, its block the
-  whole stream's; a caller hands exactly the frames the block states, or
-  the block restated; a Theora frame rate past 31 bits that reduces
+  whole stream's — a refusal at `finish` that consumes the muxer, hands
+  no sink back, and leaves in it a stream cut short, with no page ending
+  it, which readers take for a whole one and the caller discards; a
+  caller hands exactly the frames the block states, or the block
+  restated; a Theora frame rate past 31 bits that reduces
   within them is counted reduced, as oggoat writes it; chapters defined
   otherwise by two tracks' comments are refused at open
   (`OggOpenRule::ChapterConflict`), and each comment field FFmpeg's
