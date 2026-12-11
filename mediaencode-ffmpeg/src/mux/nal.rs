@@ -35,7 +35,7 @@
 
 use mediaencode::mediaspine::nal::{
   annexb,
-  record::{Avcc, Hvcc, RecordError, Vvcc},
+  record::{Avcc, Hvcc, RecordError, SetRef, UnitKind, Unreadable, Vvcc},
 };
 
 /// The record a track's configuration is made into, with what its writer
@@ -139,19 +139,78 @@ impl Sets {
         .is_some_and(|&second| matches!(second >> 3, 7..=10)),
     })
   }
+
+  /// Whether the Annex B packet `bytes` carries every parameter set its
+  /// pictures read, each a unit of its own: the PPS a slice names — H.264's
+  /// `pic_parameter_set_id` (7.3.3), HEVC's `slice_pic_parameter_set_id`
+  /// (7.3.6.1) — or a picture header does, in its own unit or in the slice
+  /// header (VVC's `ph_pic_parameter_set_id`, 7.3.2.8); the SPS that PPS
+  /// names; and the VPS that SPS names, HEVC's always and VVC's where it
+  /// names one ([`Avcc::named_by`], [`Hvcc::named_by`],
+  /// [`Vvcc::named_by`]). Each identifier lies before any field that
+  /// depends on a parameter set, so each is read in place, and nothing is
+  /// allocated. Not of a packet that names no PPS, nor of one a unit of
+  /// which breaks before the identifier it names: what it reads is then not
+  /// shown. Whether the description in use holds each set carried is
+  /// [`out_of_band_len`]'s.
+  pub(super) fn carries_what_it_reads(self, bytes: &[u8]) -> bool {
+    let set_of = |unit: &[u8]| match self {
+      Self::Avc => Avcc::set_of(unit),
+      Self::Hevc => Hvcc::set_of(unit),
+      Self::Vvc => Vvcc::set_of(unit),
+    };
+    let named_by = |unit: &[u8]| match self {
+      Self::Avc => Avcc::named_by(unit),
+      Self::Hevc => Hvcc::named_by(unit),
+      Self::Vvc => Vvcc::named_by(unit),
+    };
+    let carried = |set: SetRef| annexb::units(bytes).find(|unit| set_of(unit) == Some(set));
+    // The sets read, followed from a PPS: a PPS names an SPS, an SPS a VPS
+    // or none, a VPS none — three steps at most.
+    let reads = |pps: SetRef| -> Result<bool, Unreadable> {
+      let mut set = pps;
+      loop {
+        let Some(unit) = carried(set) else {
+          return Ok(false);
+        };
+        match named_by(unit)? {
+          Some(next) => set = next,
+          None => return Ok(true),
+        }
+      }
+    };
+    let mut read = None;
+    for unit in annexb::units(bytes) {
+      let Ok(named) = named_by(unit) else {
+        return false;
+      };
+      // The PPS the picture reads; a set's own naming is followed from it.
+      let Some(pps) = named.filter(|set| set.kind == UnitKind::Pps) else {
+        continue;
+      };
+      if read == Some(pps) {
+        continue;
+      }
+      if reads(pps) != Ok(true) {
+        return false;
+      }
+      read = Some(pps);
+    }
+    read.is_some()
+  }
 }
 
-/// What a record leaves out of its configuration, or puts beside it, for
-/// the caller to say: VVC's units of no decoding process, which no array
-/// of `vvcC` holds ([`Vvcc::dropped_units`]); HEVC's
-/// `min_spatial_segmentation_idc` past the 4095 H.265 allows, written as
-/// none ([`Hvcc::segmentation_dropped`]); VVC's prefix APSs, written in
-/// band too ([`Record::in_band`]).
+/// What a record leaves out of its configuration, for the caller to say:
+/// VVC's units of no decoding process, which no array of `vvcC` holds
+/// ([`Vvcc::dropped_units`]); HEVC's `min_spatial_segmentation_idc` past
+/// the 4095 H.265 allows, written as none ([`Hvcc::segmentation_dropped`]).
+/// VVC's prefix APSs, written in band too ([`Record::in_band`]), are said
+/// at the first packet a copy of them is written in, not here: a record's
+/// may never be (Claude's review of 9672356, 28).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Losses {
   pub(super) units: bool,
   pub(super) segmentation: bool,
-  pub(super) in_band: bool,
 }
 
 impl Losses {
@@ -164,7 +223,6 @@ impl Losses {
       self
         .segmentation
         .then_some(super::Rewrite::SegmentationDropped),
-      self.in_band.then_some(super::Rewrite::ParameterSetsInBand),
     ]
     .into_iter()
     .flatten()
@@ -222,7 +280,6 @@ impl Record<'_> {
       },
       Self::Vvcc(record) => Losses {
         units: record.dropped_units(),
-        in_band: record.adaptation_parameter_sets().next().is_some(),
         ..Losses::default()
       },
     }
@@ -248,18 +305,15 @@ impl Record<'_> {
   }
 
   /// The bytes [`Self::in_band`]'s units take in a sample, each behind its
-  /// 4-byte length.
-  pub(super) fn in_band_len(&self) -> u64 {
-    self
-      .in_band()
-      .map(|unit| (annexb::LENGTH_BYTES + unit.len()) as u64)
-      .sum()
+  /// 4-byte length, but those whose key is in `skip` ([`aps_key`]).
+  pub(super) fn in_band_len(&self, skip: u128) -> u64 {
+    prefixed_len(copied(self.in_band(), skip))
   }
 
   /// Writes [`Self::in_band`]'s units into `room`, each behind its 4-byte
-  /// length, filling it.
-  pub(super) fn write_in_band(&self, room: &mut [u8]) -> bool {
-    annexb::write_length_prefixed(self.in_band(), room) == Ok(room.len())
+  /// length, but those whose key is in `skip`, filling it.
+  pub(super) fn write_in_band(&self, skip: u128, room: &mut [u8]) -> bool {
+    annexb::write_length_prefixed(copied(self.in_band(), skip), room) == Ok(room.len())
   }
 
   /// Whether the record holds `unit` byte for byte.
@@ -346,50 +400,95 @@ pub(super) fn rewritten_len(bytes: &[u8], kept: Kept) -> u64 {
   }
 }
 
-/// Whether the Annex B packet `bytes` holds a VVC prefix APS of its own,
-/// before which no record's is put ([`Record::in_band`]).
-pub(super) fn holds_aps(bytes: &[u8]) -> bool {
-  annexb::units(bytes).any(|unit| unit.get(1).is_some_and(|&second| second >> 3 == 17))
+/// The key of a VVC APS, prefix or suffix (types 17 and 18): its
+/// `aps_params_type` `t` and `aps_adaptation_parameter_set_id` `i`, the
+/// byte after its header (H.266, 7.3.2.6), at `t * 32 + i` — the two
+/// spaces of identifiers apart by type, and one space of prefix and suffix
+/// APSs (7.4.3.5). `None` of any other unit, and of a reserved type, which
+/// decoders ignore (7.4.3.5): at most 95, a bit of a `u128`.
+fn aps_key(unit: &[u8]) -> Option<u32> {
+  let kind = unit.get(1)? >> 3;
+  let first = *unit.get(2)?;
+  let (params, id) = (first >> 5, first & 0x1F);
+  (matches!(kind, 17 | 18) && params <= 2).then_some(u32::from(params) * 32 + u32::from(id))
+}
+
+/// The keys of the prefix APSs the Annex B packet `bytes` holds of its own
+/// ([`aps_key`]), a bit each: of each, the record's is put before the
+/// packet's picture in no copy, the picture reading the packet's — "All
+/// APS NAL units with a particular value of nal_unit_type, a particular
+/// value of aps_adaptation_parameter_set_id, and a particular value of
+/// aps_params_type within a PU shall have the same content" (H.266,
+/// 7.4.3.5). A suffix APS of the packet's is "not for use by the
+/// particular VCL NAL unit" it follows (7.4.3.5, NOTE 3), so that the
+/// picture reads the record's of its key, copied, as one before it did.
+pub(super) fn own_aps(bytes: &[u8]) -> u128 {
+  annexb::units(bytes)
+    .filter(|unit| unit.get(1).is_some_and(|&second| second >> 3 == 17))
+    .filter_map(aps_key)
+    .fold(0, |keys, key| keys | 1 << key)
+}
+
+/// The units of `units` a copy puts before a picture: each but an APS whose
+/// key is in `skip` ([`aps_key`]).
+fn copied<'a>(units: impl Iterator<Item = &'a [u8]>, skip: u128) -> impl Iterator<Item = &'a [u8]> {
+  units.filter(move |unit| aps_key(unit).is_none_or(|key| skip & 1 << key == 0))
+}
+
+/// The bytes `units` take, each behind its 4-byte length.
+fn prefixed_len<'a, I>(units: I) -> u64
+where
+  I: Iterator<Item = &'a [u8]>,
+{
+  units
+    .map(|unit| (annexb::LENGTH_BYTES + unit.len()) as u64)
+    .sum()
 }
 
 /// The record's APSs `held` that the Annex B packet `bytes` replaces in
-/// band: an APS, prefix or suffix, of one's type and identifier — its
-/// `aps_params_type` and `aps_adaptation_parameter_set_id`, the byte after
-/// its header (H.266, 7.3.2.6) — whose bytes differ. A bit each, of type
-/// `t` and identifier `i` at `t * 32 + i`; none of a reserved type, which
-/// decoders ignore (7.4.3.5). A copy of the record's put before a later
-/// IRAP picture would undo such a replacement for the pictures after it,
-/// which a decoder that reads on from before holds otherwise
-/// ([`write_prefixed`]). Nothing is allocated.
+/// band: an APS, prefix or suffix, of one's key ([`aps_key`]) whose bytes
+/// differ, a bit each. A copy of the record's put before a later IRAP
+/// picture would undo such a replacement for the pictures after it, which
+/// a decoder that reads on from before holds otherwise
+/// ([`write_prefixed`]): of that key alone, the others copied still.
+/// Nothing is allocated.
 fn aps_replaced<'a, I>(bytes: &[u8], held: impl Fn() -> I) -> u128
 where
   I: Iterator<Item = &'a [u8]>,
 {
-  let key = |unit: &[u8]| {
-    let kind = unit.get(1)? >> 3;
-    let first = *unit.get(2)?;
-    let (params, id) = (first >> 5, first & 0x1F);
-    (matches!(kind, 17 | 18) && params <= 2).then_some(u32::from(params) * 32 + u32::from(id))
-  };
   annexb::units(bytes)
-    .filter_map(|unit| Some((key(unit)?, unit)))
-    .filter(|&(at, unit)| held().any(|held| key(held) == Some(at) && held != unit))
+    .filter_map(|unit| Some((aps_key(unit)?, unit)))
+    .filter(|&(at, unit)| held().any(|held| aps_key(held) == Some(at) && held != unit))
     .fold(0, |replaced, (at, _)| replaced | 1 << at)
 }
 
-/// [`aps_replaced`] of the in-band units `stated`, each behind its 4-byte
-/// length ([`Record::write_in_band`]).
-pub(super) fn stated_aps_replaced(stated: &[u8], bytes: &[u8]) -> u128 {
-  aps_replaced(bytes, || {
-    let mut rest = stated;
-    core::iter::from_fn(move || {
-      let (len, tail) = rest.split_first_chunk::<{ annexb::LENGTH_BYTES }>()?;
-      let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
-      let unit = tail.get(..len)?;
-      rest = &tail[len..];
-      Some(unit)
-    })
+/// The in-band units `stated`, each behind its 4-byte length
+/// ([`Record::write_in_band`]).
+fn stated_units(stated: &[u8]) -> impl Iterator<Item = &[u8]> {
+  let mut rest = stated;
+  core::iter::from_fn(move || {
+    let (len, tail) = rest.split_first_chunk::<{ annexb::LENGTH_BYTES }>()?;
+    let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
+    let unit = tail.get(..len)?;
+    rest = &tail[len..];
+    Some(unit)
   })
+}
+
+/// [`aps_replaced`] of the in-band units `stated`
+/// ([`Record::write_in_band`]).
+pub(super) fn stated_aps_replaced(stated: &[u8], bytes: &[u8]) -> u128 {
+  aps_replaced(bytes, || stated_units(stated))
+}
+
+/// [`Record::in_band_len`] of the in-band units `stated`.
+pub(super) fn stated_in_band_len(stated: &[u8], skip: u128) -> u64 {
+  prefixed_len(copied(stated_units(stated), skip))
+}
+
+/// [`Record::write_in_band`] of the in-band units `stated`.
+pub(super) fn write_stated_in_band(stated: &[u8], skip: u128, room: &mut [u8]) -> bool {
+  annexb::write_length_prefixed(copied(stated_units(stated), skip), room) == Ok(room.len())
 }
 
 /// The units the Annex B packet `bytes` opens on that stay first in its

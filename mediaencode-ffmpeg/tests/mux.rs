@@ -25643,88 +25643,186 @@ const VVENC_ALF_STREAM: &str = "00000001007900ab0220800000805880911a801cdffeb084
   0e942991eae5616102bcf17c06f40831e2e79e54fd69ea18899716e96bd606ff524c2bca3dbe8c221ae6c54a\
   0c4166f650651b43a4e5af7d94e46734dd1fff96897efd01f9";
 
-/// Two VVenC streams of eight pictures, 176x144 and 128x96, spliced at the
-/// second's IDR — its first four access units, then the second's: an SPS,
-/// a PPS, an adaptive loop filter's APS and an IDR picture, three leading
-/// pictures; then the second's SPS and PPS, of another size, its IDR and
-/// three. Annex B, whole, held as text as [`VVENC_STREAM`] is (Claude's
-/// review of 66572c8, 17: `sw-vvc-spliced.266`).
+/// VVenC's stream of eight pictures, 176x144: an SPS, a PPS, an adaptive
+/// loop filter's APS and an IDR picture, three after it; then the SPS and
+/// PPS again, an APS of other filters and a CRA picture, three leading
+/// pictures after it. Annex B as VVenC wrote it, held as text as
+/// [`VVENC_STREAM`] is (Claude's review of 66572c8, 17: `sw-vvc-a.266`).
 #[cfg(feature = "test-support")]
-const VVC_SPLICE_STREAM: &str = "00000001007900ab0220800000805880911a8011fffac213656304082700a896a43d1ea544b425c8e5433046\
+const VVC_SWITCH_A: &str = "00000001007900ab0220800000805880911a8011fffac213656304082700a896a43d1ea544b425c8e5433046\
   3c50000003001000000301918800000001008100002c404888907d0400000001008907d0835abe4025c0bb30\
-  5c45448c091d04a51ec868b1ea3860c7fffd7d2d90c2bb06019d1ca01a3a000000010039c40cd3cf513c9f75\
-  ae465353aadfc28b0e8ac8776483f0af7ff1f1890254264f6826fb9862943a72e1ee3e89f9f2a367ca75a803\
-  f7f21464c5317bcb2d4fa11a9fd930529560422be1654ba0963f6c78d9c5b2a90ec56bd135e7dc2cd72f3bbd\
-  dbba84b9d199244e3489d54a2d60cc1fc7c89f5c7fc01b60a3f0c2fe4e480d1b4f635a42e43decb92e69eb34\
-  6e69851aee409705beda63b3d9e665b80f8fab16a9ce39281c1c7d0470396b9be6d34e8b7bd39e088c16edb6\
-  3037e2445b47e760472c979f591cd4866f13cc85d450c357b15905c5d536ff3464cb13b64919e3bd4e9bd96c\
-  686f686176ebbc719b60f09f2814234ed643f5edb2b1018d5d6f76f77a951ab88b1839a13c466a0f5c44bd25\
-  44b7b4ee9ce923834f6f772ee9375017cb7647238d262d34ef1a48e538b1186b7211318fb1c486a34259049a\
-  8f772fde883806eb3c81a9263ab577aafe79cb1287f9f3679850ae63c724bb65e2858369cd21b35386c18388\
-  cb7855f150a181a011de613fe3d40627768cf9d39be34aa44863ac7f3fd4da627c68cad5baf00449e8a96a77\
-  1e4d6696db64c7bc47687b808ed9f477f234ad100bd2bd7df35280152593cf4cf32fa7364359e5c3d2d34ad4\
-  67a80b8f0e42432cca4026cdafecb8923354ba086a3e7cd684554e68540ab515b90124b69c189423aeb23589\
-  837cd8f7325286e0c65e623e34846f73f34a2e475b958763c8dd9d671045b8d3b1fbf6dc99913b7bbef3ea21\
-  0b8d1c65d8a068ff9fa9e55b642b370a412e1b8eea9a0dd4b2799c0221ccc886574142904c07cc8b89fe252c\
-  c3feec7e7871d783f2f06ca00241c90bf78fbd1742073939457c56c000e1b107c61639a071d577cf6b349125\
-  e4c85d18797e330d7be64bbc78d47d43f5399947d5c5123e783865d6eb5798111dc4f17b135221f91d880b27\
-  8e8f00be4229aae8ce53c5711f9ac2dc16a36947bda51985e8eddfea074a681a722efef0abc4f8d23c91f35e\
-  6fd2dd8c5011ed11176b41516fa45527dec7752742df531cadca6f1e46dad4b119dd08fe3708472d66d3029b\
-  787b05037e32daf3483ae19863230fb706c54605a7488d4bcdc723e97bd28a19f4c0b3f8caa589ae93169eab\
-  f4ecae1362d4e91be395010a8f5d46c5b196fb8f182d234e3b3ecd1030a9b04be2d7f2bb25d24ca2b45f376c\
-  5f03034bccc520b49e236255f89a320d083b65002b203a2aba411b437c27ffca82f14dc8b248c2b2787a071f\
-  cf462d082063375c627ae0e68f49be1871f4ea6093b2a3f4da717e3f158a149bc8c4f0080abba5625ca8cc9b\
-  0b0fa43940b00defa7a6f195845dc20bdf49d63f410747d53e85110990f84462f003da35a593db8db49cf9ce\
-  cd2d20dc0612d7feaf7a62e40539784d43a7e21ab7afc5f76644591b7cd2cb53ca9681c084b3342351e556c7\
-  23426334ba8a0a85ed2a55fd02685e6b5e18bf4bbff068b5136bdce9e3746d538c6adde72f2e6f078f2a6ddc\
-  511dd0b63091aa0652f0912e890de4a017f0952fb987487560a4ddf1085c3dbcb9d68007ec67b5bbc71e6319\
-  6dbce9224e4e21c022883eb2af57115c0696a05d37fa1ba78641a10271d7bdedcfbe41eb6bf1062d47296250\
-  9decc072bfae472a5cec8bdaa2586bec637ec1226b4f8f7e62b385401278103ff8d33a28ed60dc4cf1f6e406\
-  d69c0d7a8dd4dff8c54821cad524508315360126cb5d10081b552fbdaee4f5a036357b4a8df8cc6dabda5a7b\
-  2bd4ee2b4795ecba104c45d8a721d32321f053f5bbdc02048c9a758ac1adf8d24e7f07b95e87287821f23ef2\
-  8b4fe7a280f242edab2a116771eae92e02399cf1d1858ffbedc9968daf500570ad1b76e81627c1101bd56e9c\
-  f31a98e9e412a9fdfe50e9697480ff31a914093b4d3513e10322c5aa806068589f1fb0c021f83e3e05aa8506\
-  74e6745fd0557376a80217a319ee3911d4054e49c13ab7c6e07dc9ecb33fb9d2272159db4ed77de9ac75ec27\
-  2c1a155a53535433faec904189a448214e565bf1640d461d0f49c85fffa9e762ac6e1c634d32e2f4f5f13b29\
-  3dff6a009cf243516018c0c20103f87c119cbb65be0fd0b738116a91503e079d3c8242212119c3651646db69\
-  bb5a220000000100159405d122406040affa0ae4c7f1451d602f642647fff1ffc74567eb7251f718e705b8ca\
-  69308b1d5c51c98718c2d61fba4a856aba8e4ec77b530756b48aa782087f01bccc6d98167207681f8c364a1c\
-  701591efd03cd26167803d7232aab402a31bc6591daec8b6c0ba9d49fd3ab1d2f3d4f25857bbeed4607b406d\
-  193f1644429a0a6e5d5b9f291fffffffe4fffe1c0ccaff79a406772db09c254e45e800a38000000001001694\
-  01d1c8e4218102bcfd7ffff89b16ffffd97fff62886032fac27d2aa642331c3e797745dab89e5431537544dd\
-  354b4f43a4ed7ad5a85c9eebb8ffe33a617d04ae8f48fac9e12f735f5c0d69c137a44f475771be407ca1f0d9\
-  0a18d0000000010016940991e8e561a102bcd33f1ffdec7256a38c6c8361237c2ebb1348c018700000000100\
-  7900ab0210800000804081846a0047ffeb084d958c10209c02a25a90f47a9512d09723950cc118f140000003\
-  0040000006462000000001008100002040c22241f410000000010039c40cc249e097af2ce66cec1b7ac41c79\
-  cb5331f5e4bc7f90465b2ae4acb6f0e85316498ea992b826c1d75a4194afbd18054d453b1642245e8a42a5f6\
-  cd4b46d602594f43da2acdd9599353ed2b764f887b1cf155ff70e1ccecd43af3645e221f14bed985cdae1d34\
-  b1e41aec512b3c64843bd9af6f28121da9e9abcd67a5a3812ca7a20a0a65c25aae601a9b1ebc9120f4d5193a\
-  33382359daaf5a6cb87455629da5dfd0642bdb66661bfdadc78cd57eb3a35aa85a889c2fa3f819734f707e22\
-  e512505a631863f200b7cbfa019c4cea38328eaa2dc8c6c3b52e8d7aa4668cc7b836eb43be6a91bd9999bf86\
-  c9d092375ec4518f66530424c3427fa6bbf305d6f81238d12bf77bc9b231127f59595f036f9b29f41568f9b2\
-  735ae2441158eb6586b6d00af28e86d027e33803a9e8df32a731cd98f8935ee6698fd296fa9435cc22555bd7\
-  db57a5574ba71e083eeab8b17c672bbd8f6a0ff74364b0e143ef9a3f8f9a19a437eec6c96b53ecbe69a0c2d1\
-  1c4907ba44aaee53cab933feaf38ff170f65da01fe17f08c2d67dd7d60de365f427d55c634bbb2e56d4278e0\
-  8c697c81211fd90aa569ae4d85b941a8b615bb62690d884d353fc4f40fbbd77df4ac6f51346a5f063459f374\
-  0964b0c60e271192b8375caac7a1f0054d973231afdb80c74931f6dad263b4b51143107da2691b658458a437\
-  14db917775c3619fb9965f4fc8d2539e4601ae1165edcdfba63dac2a3e2e878d68dc1e0931cde0b8d3539f78\
-  a2d8f18a95444d6a365793c07e435e0448768cb41d15978eeb464a079c18bc09e2bed5227dd5abb391e1c4c8\
-  e264933b1ea779c2ac55a00f42eb05255f658913d909f6f54b3db9db408f96d5ef71e92befba42d99d92fa55\
-  328897e675ebbd89ae34c8564ef0259ab64e58c83459c4382625976722bc35c5b48f857ca7ccb9210256cb52\
-  b45ffbce69eda6aa627e539a7d4ff26720d263d4771448a51caedd0e213daf8fb4798e27c7d0348ca080b4a4\
-  d92a3f50c07f5f929badc61b63389cb8f263333296f4716f65a29da86dfccd02f55fd70a435444610c24cc00\
-  6ce1edd7b72d496a44ea61d5dff0dcdf507aa0684a09ea1fa55e53ccef0c503ff14d663836769e64878e1839\
-  7b5dfcd297f80db0280dc4ff88fb1135879d6382193864b6a7d887ced5945c4bccf968d1dec745f48736bdd7\
-  9faa573691e406fcf5e41a1b9fbe5f3173ce9ff19b018e2e7a0171672a744de006778e1e8219c419139d7d58\
-  a1575e78f350ec6b6091014b8908f8b1f3b2c856274ed4c5ee023755fc311a86102009f92bfdcad778e4da0a\
-  40b7f4f51a75d38c20a6a5c2cc10fb5ef15b7e5ebfcf2ae38a12ccaef9b7bf0bc64786e0403aeb50039214ed\
-  844c6b275340c305ab680000000100159405d122407040affac73ad55dda667f69739657b1e3a0f8297a7463\
-  efd9cbc7e14ab9975c1dfeeba73b85a31bebb0d418831408a0b67afe9911db4ce062d38a5aae0e35de8e99af\
-  c11f08f6933e33041e7845563d7c0114489045128e884551b64329cd2aee42e71c02a51dc66bb79452d51538\
-  1779a51692505f51c0f26d21c4592e99c0fa9c63d7b6bf15068c12611538ea8db77a5a0795390d89f8000000\
-  0100169401d1c8e421c1433c63577a3ffff8fffff5afb63e1381411e2a8163ded4948ef47e937be7178fac27\
-  69d650d802036a723b1fe5a8306fecc760397e6c1f213abbf712267da8000000010016940991e8e561e1433c\
-  d39501a5e59aba3bdf9103b24c90";
+  5c45448c091d04a51ec868b1ea3860c7fffd7d2d90c2bb06019d1ca01a3a0000010039c40cd3cf513c9f75ae\
+  465353aadfc28b0e8ac8776483f0af7ff1f1890254264f6826fb9862943a72e1ee3e89f9f2a367ca75a803f7\
+  f21464c5317bcb2d4fa11a9fd930529560422be1654ba0963f6c78d9c5b2a90ec56bd135e7dc2cd72f3bbddb\
+  ba84b9d199244e3489d54a2d60cc1fc7c89f5c7fc01b60a3f0c2fe4e480d1b4f635a42e43decb92e69eb346e\
+  69851aee409705beda63b3d9e665b80f8fab16a9ce39281c1c7d0470396b9be6d34e8b7bd39e088c16edb630\
+  37e2445b47e760472c979f591cd4866f13cc85d450c357b15905c5d536ff3464cb13b64919e3bd4e9bd96c68\
+  6f686176ebbc719b60f09f2814234ed643f5edb2b1018d5d6f76f77a951ab88b1839a13c466a0f5c44bd2544\
+  b7b4ee9ce923834f6f772ee9375017cb7647238d262d34ef1a48e538b1186b7211318fb1c486a34259049a8f\
+  772fde883806eb3c81a9263ab577aafe79cb1287f9f3679850ae63c724bb65e2858369cd21b35386c18388cb\
+  7855f150a181a011de613fe3d40627768cf9d39be34aa44863ac7f3fd4da627c68cad5baf00449e8a96a771e\
+  4d6696db64c7bc47687b808ed9f477f234ad100bd2bd7df35280152593cf4cf32fa7364359e5c3d2d34ad467\
+  a80b8f0e42432cca4026cdafecb8923354ba086a3e7cd684554e68540ab515b90124b69c189423aeb2358983\
+  7cd8f7325286e0c65e623e34846f73f34a2e475b958763c8dd9d671045b8d3b1fbf6dc99913b7bbef3ea210b\
+  8d1c65d8a068ff9fa9e55b642b370a412e1b8eea9a0dd4b2799c0221ccc886574142904c07cc8b89fe252cc3\
+  feec7e7871d783f2f06ca00241c90bf78fbd1742073939457c56c000e1b107c61639a071d577cf6b349125e4\
+  c85d18797e330d7be64bbc78d47d43f5399947d5c5123e783865d6eb5798111dc4f17b135221f91d880b278e\
+  8f00be4229aae8ce53c5711f9ac2dc16a36947bda51985e8eddfea074a681a722efef0abc4f8d23c91f35e6f\
+  d2dd8c5011ed11176b41516fa45527dec7752742df531cadca6f1e46dad4b119dd08fe3708472d66d3029b78\
+  7b05037e32daf3483ae19863230fb706c54605a7488d4bcdc723e97bd28a19f4c0b3f8caa589ae93169eabf4\
+  ecae1362d4e91be395010a8f5d46c5b196fb8f182d234e3b3ecd1030a9b04be2d7f2bb25d24ca2b45f376c5f\
+  03034bccc520b49e236255f89a320d083b65002b203a2aba411b437c27ffca82f14dc8b248c2b2787a071fcf\
+  462d082063375c627ae0e68f49be1871f4ea6093b2a3f4da717e3f158a149bc8c4f0080abba5625ca8cc9b0b\
+  0fa43940b00defa7a6f195845dc20bdf49d63f410747d53e85110990f84462f003da35a593db8db49cf9cecd\
+  2d20dc0612d7feaf7a62e40539784d43a7e21ab7afc5f76644591b7cd2cb53ca9681c084b3342351e556c723\
+  426334ba8a0a85ed2a55fd02685e6b5e18bf4bbff068b5136bdce9e3746d538c6adde72f2e6f078f2a6ddc51\
+  1dd0b63091aa0652f0912e890de4a017f0952fb987487560a4ddf1085c3dbcb9d68007ec67b5bbc71e63196d\
+  bce9224e4e21c022883eb2af57115c0696a05d37fa1ba78641a10271d7bdedcfbe41eb6bf1062d472962509d\
+  ecc072bfae472a5cec8bdaa2586bec637ec1226b4f8f7e62b385401278103ff8d33a28ed60dc4cf1f6e406d6\
+  9c0d7a8dd4dff8c54821cad524508315360126cb5d10081b552fbdaee4f5a036357b4a8df8cc6dabda5a7b2b\
+  d4ee2b4795ecba104c45d8a721d32321f053f5bbdc02048c9a758ac1adf8d24e7f07b95e87287821f23ef28b\
+  4fe7a280f242edab2a116771eae92e02399cf1d1858ffbedc9968daf500570ad1b76e81627c1101bd56e9cf3\
+  1a98e9e412a9fdfe50e9697480ff31a914093b4d3513e10322c5aa806068589f1fb0c021f83e3e05aa850674\
+  e6745fd0557376a80217a319ee3911d4054e49c13ab7c6e07dc9ecb33fb9d2272159db4ed77de9ac75ec272c\
+  1a155a53535433faec904189a448214e565bf1640d461d0f49c85fffa9e762ac6e1c634d32e2f4f5f13b293d\
+  ff6a009cf243516018c0c20103f87c119cbb65be0fd0b738116a91503e079d3c8242212119c3651646db69bb\
+  5a220000000100159405d122406040affa0ae4c7f1451d602f642647fff1ffc74567eb7251f718e705b8ca69\
+  308b1d5c51c98718c2d61fba4a856aba8e4ec77b530756b48aa782087f01bccc6d98167207681f8c364a1c70\
+  1591efd03cd26167803d7232aab402a31bc6591daec8b6c0ba9d49fd3ab1d2f3d4f25857bbeed4607b406d19\
+  3f1644429a0a6e5d5b9f291fffffffe4fffe1c0ccaff79a406772db09c254e45e800a3800000000100169401\
+  d1c8e4218102bcfd7ffff89b16ffffd97fff62886032fac27d2aa642331c3e797745dab89e5431537544dd35\
+  4b4f43a4ed7ad5a85c9eebb8ffe33a617d04ae8f48fac9e12f735f5c0d69c137a44f475771be407ca1f0d90a\
+  18d0000000010016940991e8e561a102bcd33f1ffdec7256a38c6c8361237c2ebb1348c01870000000010079\
+  00ab0220800000805880911a8011fffac213656304082700a896a43d1ea544b425c8e54330463c5000000300\
+  1000000301918800000001008100002c404888907d0400000001008907f9832150000b003530ba8a20a88027\
+  15fff54d2a89a95d4809591cc32a93938734630000030306a46c6e88f0ca196603200000010049c41cd3fffe\
+  e89e9f7c3e00aa6bc8d2b7f57cde1feedb4c750002b25e8390c64ca90f3e496bb894473637e67da22408eec3\
+  5e2a763440e6ab9f56f0dd0b62fc9ffaf6fd9979ec7328d97ca6b065ddd169fe9996128199f52d0598cf2cb0\
+  c5c136c6ce292a9483ab58089ba560bb1a6f398c529ca6ba784f7989cce78dfcacdcd3470bf37e14a7d2550f\
+  bd8cdf3fb1aebd91025d450462f730a2b6593e41894c4f0a85c69ccc13d8572908e8a39ef81565ecc0f3e707\
+  96469ce8bfc2aaeb3c8b43fb944afaabd469874ed2ea898871d5668633445e33e17c73ecf50c89333b008ad9\
+  1d7a398c404bab8560212beff1b0a61f8d6f29d4c0347ab8e81c7a0dc41b1cf87b80bdcb9ed5481028e10f45\
+  50eae3d614f85363d55703a1751f32bd0b9299c1c5840a29a3a5530e06c38c4f91ed6c3b2cadf7f21c20b9b8\
+  0592ca7f42de4fe57452d7551e584b9483f8a59974f8e776a628b4ffbb072c4c10771ee584a0c42d6c28c4ba\
+  c8d1dcc5bf27b01cba22763bcaddc5f67287f5b9a6013d801949aa91f0751244e80a2dff24b8fdcc762a4bee\
+  5c09696c42a07fb6ebb2a5f776b9d327ed5e29fc18a591e44949613f84abda66a0e6226423c9443c868bff48\
+  ea4b07196b35419383901b29d79164e54f2d7f2d841c219c0ee3a399dd75625aa24ab2392d7aaf37bc5d7592\
+  c72eaa2c941a26ece1a283216e383d97238bfb5966a3d31003c742c39c4dfd5963f5e101415ade9dffa145cd\
+  5ddeae3cb926d4e5c130a869f57909c31a0628573dd8555075dd53f5d82faea326c0b43dddb3b698f809d530\
+  6f0f02c1560f6a5b6e1aa17efcb79baac44b4a00d283d74df9c3f65476b8cc060870679466f1ae2fcb102277\
+  45039433f1ca9043c390f79a2069533d16667f79494399290f17771fbc50c7b6ba3c03837c673bcd42bd3eca\
+  4c779ab28bb22b94f035ff96484ebce841d5f4de0b802657d946eb5c2afd255d2825fdd9092ee23a15c5fc7f\
+  19f601ce69ccab5b82b9acc6a2ece25e3215c7ba44624e6364a2802d7e40a47f8ebb774fafd9fcd50ea31a92\
+  3ffd2154d1fb0e17edca4edcf014889f35fd0c492eb1b050bbc083c553e338e1dcc3b5d2d6ee9a9b5c9ec636\
+  a0999f5e9bb88b80ddc4be4b3495879ebf45af3a2911fd45fb074c15cc5f77d6cb43e4eef2e6cd5c5fb33ee5\
+  043a7a556466a6ad655541753875540dd38ef057c98b301d58387affe381cd88703a448ee9ce86fd7fde59ad\
+  2becfa845ef9bc1e6ed361a7fd610faf2f0bb5dcf87f03516c8ac351aaa1238177569a46f5743e52a26fbbd1\
+  9f09e228bef0a1ea6417e1aeb53d629417e879cb9f2d7b1cbb7b6cb1879bb3e274909f70991b69ad7e00c2f5\
+  f1c4e0a4b67326194ccbcd5b50cfbfcd7b97b13a88e3cf23afa734470f97daa912868da7ee85fe915f312a48\
+  e73b0b7ed2145f3fa03f2326fc55145d4c0aa07e4b05f78861d53ebe80fd72ebafe9c0b5252ce0de0efb77ad\
+  b454c848889107b740096a89fbe3da7c0abdc5adb518c90e0c4290d9ed4211b15a2bf0b9d42d9922bdf55440\
+  40f5f6e8a5b8d5d0630ddba8749531fd163f1ce3f740ef11e87599fa5935f1de1740cab27efc684811adeb1b\
+  7fc146ad59b37c95a4d57646e0cd70bf70db6db3424e2731ba314885bfebb96b0ae8e9cdddc2590beeeedb42\
+  72f93f98c2b5bd674494a8340807cf36440dcb5af3a29a8b55cca70c75588eaaca25108b641ceafd056d231d\
+  ab10b933c9c7bf4b02aed6d38621930c974626839de00135d06686805b59a0787fe5865dcfaa000ef024e8e6\
+  dc35b5ed09903f5e171464f1ca2b73fa3f7ea714ed1a556dcaac0b5664505b36fb3eb01e3a9f9ef6156ebe5f\
+  30893208bf87053f51eaa14233a23a7bc3df0d2fbafbaa0acea5c15eec06c6cb27ecdef4c26a4285428ca427\
+  defcb31e0753d60f8142fc50f108916c684fb8e90d5780c765590b9ded5bb5ec1a6ab48bd1b56666cea1bb86\
+  98e80cdee17c77dcd0bcab4243a26a5bbd86a54714e338d1ae780a5ab00e23cdb4fc418835b5678df535caab\
+  a6666c39663faa6be195466bcf823196c06432a6b4cfc1389438b406055b8beaa366d7683400000001001d94\
+  15d122406040aff992cc68b228b2990d1e17617d444944b35baa03fffbb7fac8d155456a97846cd0d2dbfa16\
+  292451e2cc12c1c29c330835a0b7c09192c2cb01a8be1715cc48b516d068d59cb56d9c9d47eca7506218a5c7\
+  91f102dccac3f42c865037e9acee4ffdf3826e005fd4ef1375a3f4131ce969445416c5a67e4d30c6da1b2384\
+  fec37f9a2b9992a5bdaea16560e3b27dd5d975aa2eb667090f8311868859395a4b24901b79d44016f0000000\
+  01001e9411d1c8e421a102bcf34d593e183fe227dc788fa00226933bc341a35bd2d88160a37ccb2de1beeead\
+  4ed89a8ca61d1dbdc43bc15b45e5cfec590648fc01bf94c22af2f5f64cf44c264ad77a1c0e28c684421786f4\
+  61919afd130397e3df250b72aca7fa8f153cb08af6faf299555e737d036dec00000001001e941991e8e561a1\
+  02bcfefe3fef16fffd97fffe3aee51d1f10f5408c07123862d04fb9ff699fd2c51630d80";
+
+/// VVenC's stream of eight pictures of another size, 128x96, as
+/// [`VVC_SWITCH_A`]: its SPS and PPS and an IDR picture, three after it;
+/// then the SPS and PPS again and a CRA picture, three after it
+/// (`sw-vvc-b.266`).
+#[cfg(feature = "test-support")]
+const VVC_SWITCH_B: &str = "00000001007900ab0210800000804081846a0047ffeb084d958c10209c02a25a90f47a9512d09723950cc118\
+  f1400000030040000006462000000001008100002040c22241f4100000010039c40cc249e097af2ce66cec1b\
+  7ac41c79cb5331f5e4bc7f90465b2ae4acb6f0e85316498ea992b826c1d75a4194afbd18054d453b1642245e\
+  8a42a5f6cd4b46d602594f43da2acdd9599353ed2b764f887b1cf155ff70e1ccecd43af3645e221f14bed985\
+  cdae1d34b1e41aec512b3c64843bd9af6f28121da9e9abcd67a5a3812ca7a20a0a65c25aae601a9b1ebc9120\
+  f4d5193a33382359daaf5a6cb87455629da5dfd0642bdb66661bfdadc78cd57eb3a35aa85a889c2fa3f81973\
+  4f707e22e512505a631863f200b7cbfa019c4cea38328eaa2dc8c6c3b52e8d7aa4668cc7b836eb43be6a91bd\
+  9999bf86c9d092375ec4518f66530424c3427fa6bbf305d6f81238d12bf77bc9b231127f59595f036f9b29f4\
+  1568f9b2735ae2441158eb6586b6d00af28e86d027e33803a9e8df32a731cd98f8935ee6698fd296fa9435cc\
+  22555bd7db57a5574ba71e083eeab8b17c672bbd8f6a0ff74364b0e143ef9a3f8f9a19a437eec6c96b53ecbe\
+  69a0c2d11c4907ba44aaee53cab933feaf38ff170f65da01fe17f08c2d67dd7d60de365f427d55c634bbb2e5\
+  6d4278e08c697c81211fd90aa569ae4d85b941a8b615bb62690d884d353fc4f40fbbd77df4ac6f51346a5f06\
+  3459f3740964b0c60e271192b8375caac7a1f0054d973231afdb80c74931f6dad263b4b51143107da2691b65\
+  8458a43714db917775c3619fb9965f4fc8d2539e4601ae1165edcdfba63dac2a3e2e878d68dc1e0931cde0b8\
+  d3539f78a2d8f18a95444d6a365793c07e435e0448768cb41d15978eeb464a079c18bc09e2bed5227dd5abb3\
+  91e1c4c8e264933b1ea779c2ac55a00f42eb05255f658913d909f6f54b3db9db408f96d5ef71e92befba42d9\
+  9d92fa55328897e675ebbd89ae34c8564ef0259ab64e58c83459c4382625976722bc35c5b48f857ca7ccb921\
+  0256cb52b45ffbce69eda6aa627e539a7d4ff26720d263d4771448a51caedd0e213daf8fb4798e27c7d0348c\
+  a080b4a4d92a3f50c07f5f929badc61b63389cb8f263333296f4716f65a29da86dfccd02f55fd70a43544461\
+  0c24cc006ce1edd7b72d496a44ea61d5dff0dcdf507aa0684a09ea1fa55e53ccef0c503ff14d663836769e64\
+  878e18397b5dfcd297f80db0280dc4ff88fb1135879d6382193864b6a7d887ced5945c4bccf968d1dec745f4\
+  8736bdd79faa573691e406fcf5e41a1b9fbe5f3173ce9ff19b018e2e7a0171672a744de006778e1e8219c419\
+  139d7d58a1575e78f350ec6b6091014b8908f8b1f3b2c856274ed4c5ee023755fc311a86102009f92bfdcad7\
+  78e4da0a40b7f4f51a75d38c20a6a5c2cc10fb5ef15b7e5ebfcf2ae38a12ccaef9b7bf0bc64786e0403aeb50\
+  039214ed844c6b275340c305ab680000000100159405d122407040affac73ad55dda667f69739657b1e3a0f8\
+  297a7463efd9cbc7e14ab9975c1dfeeba73b85a31bebb0d418831408a0b67afe9911db4ce062d38a5aae0e35\
+  de8e99afc11f08f6933e33041e7845563d7c0114489045128e884551b64329cd2aee42e71c02a51dc66bb794\
+  52d515381779a51692505f51c0f26d21c4592e99c0fa9c63d7b6bf15068c12611538ea8db77a5a0795390d89\
+  f80000000100169401d1c8e421c1433c63577a3ffff8fffff5afb63e1381411e2a8163ded4948ef47e937be7\
+  178fac2769d650d802036a723b1fe5a8306fecc760397e6c1f213abbf712267da8000000010016940991e8e5\
+  61e1433cd39501a5e59aba3bdf9103b24c9000000001007900ab0210800000804081846a0047ffeb084d958c\
+  10209c02a25a90f47a9512d09723950cc118f1400000030040000006462000000001008100002040c22241f4\
+  100000010049c41cc6444f97ec54fc0f7dbf6d1f40e3ce5a998faf25e3fc8232d94d3b301426da73c9e61c52\
+  811edfd358f6e2b04f855fffbd3eb1d1addb43bcfb0f97653feb57a7f09dbe3d157ca80f9031acfe37a9d394\
+  0b946b34ab7853890937314fa0fded9613e144104fdd546cc81af158bcfd1e6a77698bbefccb524ed5a6573b\
+  c926bb3e80e828072f1dd8c150a6e1a4c2e926824a079bcdac84aa3bcb9ae66b469ead2d1a60249c07b47d81\
+  a83560bfb4c0ef0daadcc22e819dd61508d3e69e3d767a215588687871b94f263e985e0e83e6b801325c5278\
+  c98f4e7cb162cbb06f9e2245b2634baad46e78a1a859f1d0144e2bb0022ccf957442068e3203941bd7db8bf9\
+  5be9a6ba5a2bb2bff802104e0c8124e80b3a1c7f3ac188c59978ab593faa98ca448078d3fb86d273587b91a9\
+  46a37d4116e8df5c0909ce384190bc211458e128d725c8f4d74e5d2afd7c56603db121ab30fe18a71d0c2fe8\
+  0f6d5c234ac9f6dcb722a8873500438ff78f23352b39eb4b80c0fefc0315085a840295efe37cc0bf60109c6a\
+  6778acc46eefa956e2575b0a8520b634b1d76236808dc6b535757bc60046dea542daf5d321de5fca0872f382\
+  9f110050c56ee3ebe11b321442e82c507228a5ae24332e1d7f5e8ec23923f65b1fb69603a4c8906c80011997\
+  3823b901f57d588136ed0ff8529aa51c89dd7f5ab5bd966bbdbc343be0e60ef7856ccc34cde3d026ca77b31f\
+  a21d525ec03d2c5c3574fafe7ae5abcda15facff27763957577727c5dcdf4c6cf93495962812df9e696917d9\
+  a10ed8c4be4df9eecaf122fa6e1b79e80bd94b6584108113f1ec4d8d5c3d47da3607915d049de633e13c6e26\
+  b5c717e14e49caa31b1cee7bd8cbb3586d0549dec28fec7f9e00044165ef045baefe39d9a677e4278550a8e2\
+  f896d054e64ce2b984676014510a61b453f277c0d2653a22673a49f0d8e9b71d1305c38ed1b935434d1d5aef\
+  7fd5449a60bce7f42c4401e845df97ddf764aefaca94dd0792eb9fed7cabbae370d8ba92054269c3e0f013df\
+  ef92583662e3f640d7b7b9ac4bdd01d2ea543ec2bfe41c8b0107020ca6d4189d63254bcf53ec2a253ec768ea\
+  5be2d833cdbf02b2f672311c8820c4d6e0e579f18b6872278c28f24d8a3bac87023effb8bcadbe5098141890\
+  e71b6a302887ea4838486711ede363ae9fad4cda6114c2339f7bd6145be4b763bf9d8a4872ae251568baa887\
+  fec2ee582a4b1b2cbecd50710e9e084a2cdd1b1ff535cee4b9c7b0b1bb6006658cf120d7967e4230e6e564fc\
+  71fec529c7a18b92173f8f7a3f44d06fbac8d61124e83b051066d11d9c29fec0692f55c58e54186e35dad847\
+  f0e0cf1a995496d70ee81aa67d33e011eb7cdcbd71464bfbf73c1787221fc785e2987f5565ed229b35c639e7\
+  fc102b985d12731e8734788315e3a3cb19f1e403d1084ebe88303abb7384da00000001001d9415d1224070c2\
+  bcf2ee2add5e41e44442eafaa9399e9b34618a56b593c228ad045066b28e07c5d793beee69334ce0d4da01e5\
+  83ee9a657d5afa4c9a26216be288eeaef387cf122fad94c3310a15da8f7172cd843c3b73a115094476d3222f\
+  b76100aff3a36b5c8277d2879600000001001e9411d1c8e421e1033cfa4603b5d0d928ecdaedb4e5c2d33e1d\
+  6a5b971cdcff1ae84decb8edab9ebd6d372eb732b3e22ba2878e28f723bd21f4d61ab530e269fc0e0d15b844\
+  0416f1272a0af2260dee93cbe9531ebf5abb1b66edac70416e929495a7c3dd7cb9130e9d66f94e9608000000\
+  01001e941991e8e561e1433cd67ff1ffd74c670d21d26139c750240343d3db80";
+
+/// The two VVenC streams spliced at the second's IDR
+/// ([`VVC_SWITCH_A`], [`VVC_SWITCH_B`]): the first's first four access
+/// units — an SPS, a PPS, an adaptive loop filter's APS and an IDR
+/// picture, three after it — then the second's: its SPS and PPS, of
+/// another size, its IDR and three. Each unit behind a 4-byte start code.
+#[cfg(feature = "test-support")]
+fn vvc_splice() -> Vec<u8> {
+  let (a, b) = (unhex(VVC_SWITCH_A), unhex(VVC_SWITCH_B));
+  let units: Vec<&[u8]> = access_units(&a)[..4]
+    .iter()
+    .chain(&access_units(&b)[..4])
+    .flatten()
+    .copied()
+    .collect();
+  start_coded(&units)
+}
 
 /// A real encoder's stream, Annex B: the track it states, and its access
 /// units, a packet each.
@@ -28056,6 +28154,29 @@ fn sample_kinds(sample: &[u8]) -> Vec<u8> {
   sample_kinds_of(sample, false)
 }
 
+/// The NAL units of the length-prefixed sample `sample`.
+#[cfg(feature = "test-support")]
+fn sample_units(sample: &[u8]) -> Vec<&[u8]> {
+  let (mut at, mut units) = (0, Vec::new());
+  while let Some(length) = sample.get(at..at + 4) {
+    let len = u32::from_be_bytes(length.try_into().expect("four bytes")) as usize;
+    units.push(&sample[at + 4..at + 4 + len]);
+    at += 4 + len;
+  }
+  units
+}
+
+/// The VVC sample `sample`'s prefix APSs, each by its type and identifier —
+/// the byte after its header (H.266, 7.3.2.6) — and its bytes.
+#[cfg(feature = "test-support")]
+fn sample_apss(sample: &[u8]) -> Vec<(u8, &[u8])> {
+  sample_units(sample)
+    .into_iter()
+    .filter(|unit| unit[1] >> 3 == 17)
+    .map(|unit| (unit[2], unit))
+    .collect()
+}
+
 /// **L260 — `vvcC` carries every unit type 14496-15 gives it an array of,
 /// and refuses or reports the rest by name** (Codex final review of
 /// 843c176, 1; ISO/IEC 14496-15, 11.2.4.2: DCI, OPI, VPS, SPS, PPS, prefix
@@ -28686,7 +28807,7 @@ fn access_units(stream: &[u8]) -> Vec<Vec<&[u8]>> {
 /// `libavcodec/vvc` reads `AV_PKT_DATA_NEW_EXTRADATA`), so that a second
 /// sample description of other sets is one whose pictures it decodes by the
 /// first's — of 66572c8's file it made 4 of 8. Two VVenC streams of other
-/// sizes spliced at the second's IDR ([`VVC_SPLICE_STREAM`]): under `vvi1`,
+/// sizes spliced at the second's IDR ([`vvc_splice`]): under `vvi1`,
 /// in Matroska and in FLV, whose samples keep their sets, every packet
 /// written and the eight pictures read back as the splice's. Under `vvc1`,
 /// MP4's tag by default too: the fifth refused by name, the entry that
@@ -28706,7 +28827,7 @@ fn l265_vvc1_refuses_a_set_its_description_does_not_hold_whatever_brings_it() {
   };
   let Some(corpus) = Corpus::new() else { return };
   let (row, frames, ..) = h264_fixture(&corpus);
-  let stream = unhex(VVC_SPLICE_STREAM);
+  let stream = vvc_splice();
   let source = output(&corpus, "l265.266");
   std::fs::write(&source, &stream).expect("the raw stream");
   let units = access_units(&stream);
@@ -28818,31 +28939,120 @@ fn l265_vvc1_refuses_a_set_its_description_does_not_hold_whatever_brings_it() {
   }
 }
 
-/// **L266 — a refused parameter set holds its track until a picture whose
-/// sets the description holds opens a sequence** (Claude's review of
-/// 66572c8, 22): the pictures after a refused IDR read its sets, so that
-/// written under the description in use they are decoded wrong — of
-/// 66572c8's files FFmpeg made 5 of 9 under `hvc1`, and 6 of 9 under
-/// `avc1`, one wrong. x265's and x264's streams of 64x64 and of 96x64, an
-/// IDR every five pictures, their sets in band: the first's five packets,
-/// then the second's from its IDR. Under `hvc1` and `avc1` the sixth is
-/// refused by name ([`PayloadRule::ParameterSetChanged`]), and each after
-/// it under the same name, every one handed back untouched. The caller's
-/// two recoveries, each read back whole: the sixth brought again with the
-/// second's sets as its new extradata, of which a sample description is
-/// made, and the rest after it — the sources' ten pictures (L261); or the
-/// first stream's next IDR, whose sets the description holds, and the
-/// rest of it — the first's ten.
+/// The bits the Exp-Golomb code at `at` of `bits` takes.
+#[cfg(feature = "test-support")]
+fn ue_bits(bits: &[bool], at: usize) -> usize {
+  let zeros = bits[at..].iter().position(|&bit| bit).expect("a code");
+  2 * zeros + 1
+}
+
+/// `unit`, a slice of `header` bytes of header, its PPS's identifier — the
+/// Exp-Golomb code after the bits `lead` counts of its RBSP — made `id`,
+/// the rest of its RBSP as it was behind it, ended again by a stop bit:
+/// a slice whose header names another PPS, its data no longer decodable,
+/// for a law to see a muxer read the name.
+#[cfg(feature = "test-support")]
+fn naming_pps(unit: &[u8], header: usize, lead: fn(&[bool]) -> usize, id: u32) -> Vec<u8> {
+  let mut rbsp = Vec::new();
+  let mut zeros = 0;
+  for &byte in &unit[header..] {
+    if zeros >= 2 && byte == 3 {
+      zeros = 0;
+      continue;
+    }
+    rbsp.push(byte);
+    zeros = if byte == 0 { zeros + 1 } else { 0 };
+  }
+  let mut bits: Vec<bool> = rbsp
+    .iter()
+    .flat_map(|byte| (0..8).rev().map(move |bit| byte >> bit & 1 == 1))
+    .collect();
+  let stop = bits.iter().rposition(|&bit| bit).expect("a stop bit");
+  bits.truncate(stop);
+  let at = lead(&bits);
+  let rest = bits.split_off(at + ue_bits(&bits, at));
+  bits.truncate(at);
+  let mut syntax = Syntax(bits).ue(id);
+  syntax.0.extend(rest);
+  escaped(&unit[..header], &syntax.rbsp())
+}
+
+/// **L266 — a refused parameter set holds its track until an IRAP picture
+/// shows that the description holds every set it reads** (Claude's reviews
+/// of 66572c8, 22, and of 9672356, 25): the pictures after a refused IRAP
+/// picture read its sets, so that written under the description in use
+/// they are decoded wrong — of 66572c8's files FFmpeg made 5 of 9 under
+/// `hvc1`, and 6 of 9 under `avc1`, one wrong; of 9672356's, whose hold an
+/// IRAP picture of no sets ended, ten of the wrong size under `hvc1` and
+/// `avc1`, and none under `vvc1`. Two streams of each codec, of two sizes,
+/// an IRAP picture opening each and another repeating its sets: x265's
+/// and x264's of 64x64 and of 96x64, an IDR every five pictures; VVenC's
+/// of 176x144 and of 128x96, a CRA at the fifth ([`VVC_SWITCH_A`],
+/// [`VVC_SWITCH_B`]). Under `hvc1`, `avc1` and `vvc1`, on one timeline:
+/// the first's pictures up to its second IRAP; then the second's from its
+/// first, refused by name ([`PayloadRule::ParameterSetChanged`]), and each
+/// after it under the same name, every one handed back untouched. Then,
+/// each case afresh:
 ///
-/// PLANT: the track not held: the seventh taken, its picture wrong.
+/// - the second's later IRAP picture stripped of its sets, as an encoder
+///   that writes them once makes it: refused, and each after it — the
+///   first's pictures before it read back;
+/// - that picture with the first's sets but its PPS — an SPS the
+///   description holds, while it reads a PPS it does not carry: refused;
+/// - the first's later IRAP picture, its sets the description's, its slices
+///   made to read a PPS of another identifier: refused; then that picture
+///   as it is, and the rest of the first: the first's pictures, VVC's
+///   eight through its CRA picture;
+/// - the first's later IRAP picture stripped of its sets, the description
+///   in use's configuration its new extradata — the recovery of an old
+///   sequence whose encoder writes its sets once: the first's pictures;
+/// - H.264's and HEVC's: the second's later IRAP picture, stripped of its
+///   sets or not, its configuration its new extradata, of which a sample
+///   description is made (L261): the first's pictures, then the second's
+///   from there.
+///
+/// PLANT: the hold ended by an IRAP picture of no sets, or of some of
+/// those it reads: the second's written under the first's description;
+/// not by a CRA picture: VVC's four pictures of eight.
 #[cfg(feature = "test-support")]
 #[test]
 fn l266_a_refused_parameter_set_holds_its_track() {
   use ffmpeg_next::ffi::{
-    AVCodecID::{AV_CODEC_ID_H264 as H264, AV_CODEC_ID_HEVC as HEVC},
+    AVCodecID::{AV_CODEC_ID_H264 as H264, AV_CODEC_ID_HEVC as HEVC, AV_CODEC_ID_VVC as VVC},
     AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
   };
+  use mediaencode::mediaspine::nal::annexb::units;
+  /// Each picture FFmpeg's decoder makes: its width, height and hash.
+  type Pictures = Vec<(u32, u32, u64)>;
+  /// A codec's two streams, as the muxer is handed them.
+  struct Switch<'a> {
+    name: &'static str,
+    in_band: &'static str,
+    /// The first's track, under the entry of out-of-band sets.
+    track: Box<dyn Fn() -> Described + 'a>,
+    streams: [Vec<Video>; 2],
+    configs: [Vec<u8>; 2],
+    /// What FFmpeg's decoder makes of each.
+    pictures: Option<[Pictures; 2]>,
+    /// The packet each repeats its sets at, an IRAP picture.
+    irap: usize,
+    /// A parameter set the entry holds out of band; a PPS.
+    set: fn(&[u8]) -> bool,
+    pps: fn(&[u8]) -> bool,
+    /// An IRAP picture's slice; its header's bytes; the bits of its RBSP
+    /// before its PPS's identifier.
+    slice: fn(&[u8]) -> bool,
+    header: usize,
+    lead: fn(&[bool]) -> usize,
+    /// Whether a sample description is made of new extradata of other sets.
+    records_new: bool,
+  }
+  fn units_of(packet: &Video) -> Vec<&[u8]> {
+    units(packet.data().as_ref()).collect()
+  }
   let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let mut switches = Vec::new();
   for (codec, name, encoder, params, tag, in_band) in [
     (
       HEVC,
@@ -28880,63 +29090,322 @@ fn l266_a_refused_parameter_set_holds_its_track() {
       a.packets.len() == 10 && b.packets.len() == 10,
       "{name}: the premise: ten packets each"
     );
-    let expected = match (read_back(&a.source), read_back(&b.source)) {
-      (Some(a), Some(b)) => Some(([&a.pictures[..5], &b.pictures[5..]].concat(), a.pictures)),
-      _ => None,
-    };
+    let configs = [&a, &b].map(|encoded| stream_extradata_of(&(encoded.row)(None)));
+    let streams = [&a, &b].map(|encoded| {
+      encoded
+        .packets
+        .iter()
+        .map(|packet| packet.packet().clone())
+        .collect()
+    });
+    let pictures = read_back(&a.source)
+      .zip(read_back(&b.source))
+      .map(|(a, b)| [a.pictures, b.pictures]);
+    let Encoded { row: track, .. } = a;
+    let hevc = codec == HEVC;
+    switches.push(Switch {
+      name,
+      in_band,
+      track: Box::new(move || track(Some(tag))),
+      streams,
+      configs,
+      pictures,
+      irap: 5,
+      set: if hevc {
+        |unit| matches!((unit[0] >> 1) & 0x3F, 32..=34)
+      } else {
+        |unit| matches!(unit[0] & 0x1F, 7 | 8 | 13)
+      },
+      pps: if hevc {
+        |unit| (unit[0] >> 1) & 0x3F == 34
+      } else {
+        |unit| unit[0] & 0x1F == 8
+      },
+      slice: if hevc {
+        |unit| matches!((unit[0] >> 1) & 0x3F, 16..=21)
+      } else {
+        |unit| unit[0] & 0x1F == 5
+      },
+      header: if hevc { 2 } else { 1 },
+      // HEVC's first_slice_segment_in_pic_flag and
+      // no_output_of_prior_pics_flag; H.264's first_mb_in_slice and
+      // slice_type.
+      lead: if hevc {
+        |_| 2
+      } else {
+        |bits| {
+          let first = ue_bits(bits, 0);
+          first + ue_bits(bits, first)
+        }
+      },
+      records_new: true,
+    });
+  }
+  // VVenC's, its slices holding their picture headers.
+  let vvc = [VVC_SWITCH_A, VVC_SWITCH_B].map(unhex);
+  let aus = vvc.each_ref().map(|stream| access_units(stream));
+  assert_eq!(
+    aus.each_ref().map(|aus| aus
+      .iter()
+      .map(|units| units.iter().map(|unit| unit[1] >> 3).collect::<Vec<_>>())
+      .collect::<Vec<_>>()),
+    [
+      [
+        vec![15, 16, 17, 7],
+        vec![2],
+        vec![2],
+        vec![2],
+        vec![15, 16, 17, 9],
+        vec![3],
+        vec![3],
+        vec![3]
+      ],
+      [
+        vec![15, 16, 7],
+        vec![2],
+        vec![2],
+        vec![2],
+        vec![15, 16, 9],
+        vec![3],
+        vec![3],
+        vec![3]
+      ]
+    ],
+    "the premise: an IDR and a CRA picture each, its sets before both"
+  );
+  let configs = aus.each_ref().map(|aus| {
+    start_coded(
+      &aus[0]
+        .iter()
+        .copied()
+        .filter(|unit| matches!(unit[1] >> 3, 15 | 16))
+        .collect::<Vec<_>>(),
+    )
+  });
+  let streams = aus.each_ref().map(|aus| {
+    aus
+      .iter()
+      .map(|units| {
+        let key = units.iter().any(|unit| matches!(unit[1] >> 3, 7..=10));
+        video_holding(&frames[0], &start_coded(units)).with_flags(if key {
+          PacketFlags::KEY
+        } else {
+          PacketFlags::empty()
+        })
+      })
+      .collect()
+  });
+  let sources = ["a", "b"].map(|which| output(&corpus, &format!("l266-vvc-{which}.266")));
+  for (source, stream) in sources.iter().zip(&vvc) {
+    std::fs::write(source, stream).expect("the raw stream");
+  }
+  let pictures = read_back(&sources[0])
+    .zip(read_back(&sources[1]))
+    .map(|(a, b)| [a.pictures, b.pictures]);
+  let first = configs[0].clone();
+  switches.push(Switch {
+    name: "vvc",
+    in_band: "vvi1",
+    track: Box::new(move || restated(&row, VVC, &first, Some(b"vvc1"), None)),
+    streams,
+    configs,
+    pictures,
+    irap: 4,
+    set: |unit| matches!(unit[1] >> 3, 13..=16),
+    pps: |unit| unit[1] >> 3 == 16,
+    slice: |unit| matches!(unit[1] >> 3, 7..=10),
+    header: 2,
+    // sh_picture_header_in_slice_header_flag, then the picture header's
+    // flags (H.266, 7.3.2.8).
+    lead: |bits| {
+      assert!(bits[0], "the premise: the picture header in the slice's");
+      let at = 3 + usize::from(bits[1]);
+      at + 1 + usize::from(bits[at])
+    },
+    records_new: false,
+  });
+
+  for switch in &switches {
+    let Switch {
+      name,
+      in_band,
+      streams: [a, b],
+      configs: [config_a, config_b],
+      irap,
+      ..
+    } = switch;
+    let irap = *irap;
     let changed = payload(PayloadRule::ParameterSetChanged { in_band });
-    let refused_from_the_sixth = |target: &Path| {
-      let mut muxer = muxer_into(target, ContainerName::MP4, vec![(a.row)(Some(tag))]);
-      for packet in &a.packets[..5] {
-        wrote(muxer.write_video(packet.clone()), "the first's five");
-      }
-      for (index, packet) in b.packets[5..].iter().enumerate() {
-        let (refusal, back) = by_container(refusing!(muxer.write_video(packet.clone())));
-        assert_eq!(
-          refusal,
-          changed,
-          "{name}: the second's, its {}th",
-          index + 6
-        );
-        untouched!(*packet, back);
-      }
-      muxer
+    let timed = |packet: &Video, at: usize| video_at(packet, Some(40 * at as i64), 40 * at as i64);
+    let holding = |packet: &Video, units: &[&[u8]]| video_holding(packet, &start_coded(units));
+    let stripped = |packet: &Video| {
+      let kept: Vec<&[u8]> = units_of(packet)
+        .into_iter()
+        .filter(|unit| !(switch.set)(unit))
+        .collect();
+      holding(packet, &kept)
     };
-    // The sixth again, its sets its new extradata.
-    let target = output(&corpus, &format!("l266-{name}-new.mp4"));
-    let mut muxer = refused_from_the_sixth(&target);
-    let mut sixth = b.packets[5].packet().clone();
-    sixth
-      .extra_mut()
-      .set_side_data(vec![side(NEW, &stream_extradata_of(&(b.row)(None)))]);
-    wrote(
-      muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), sixth)),
-      "the sixth, its sets its new extradata",
+    let refuse = |muxer: &mut FfmpegOwnedMuxer<File>, packet: &Video, at: usize, what: &str| {
+      let offered = timed(packet, at);
+      let (refusal, back) = by_container(refusing!(muxer.write_video(offered.clone())));
+      assert_eq!(refusal, changed, "{name}: {what}");
+      untouched!(offered, back);
+    };
+    // The first's pictures up to its later IRAP picture; the second's
+    // from its first, refused, its sets not the description's, and each
+    // after it held.
+    let held = |case: &str| {
+      let target = output(&corpus, &format!("l266-{name}-{case}.mp4"));
+      let mut muxer = muxer_into(&target, ContainerName::MP4, vec![(switch.track)()]);
+      for (at, packet) in a[..irap].iter().enumerate() {
+        wrote(muxer.write_video(timed(packet, at)), "the first's");
+      }
+      for (index, packet) in b[..irap].iter().enumerate() {
+        refuse(&mut muxer, packet, irap + index, "the second's, held");
+      }
+      (target, muxer)
+    };
+    // The next packet's place on the timeline.
+    let from = 2 * irap;
+    let read = |target: &Path, expected: &dyn Fn(&[Pictures; 2]) -> Pictures, what: &str| {
+      if let (Some(pictures), Some(back)) = (&switch.pictures, read_back(target)) {
+        assert_eq!(back.pictures, expected(pictures), "{name}: {what}");
+      }
+    };
+
+    // The second's later IRAP picture, of no sets: refused, and each after.
+    let (target, mut muxer) = held("setless");
+    refuse(
+      &mut muxer,
+      &stripped(&b[irap]),
+      from,
+      "the second's later IRAP picture, of no sets",
     );
-    for packet in &b.packets[6..] {
-      wrote(muxer.write_video(packet.clone()), "the second's after it");
+    for (index, packet) in b[irap + 1..].iter().enumerate() {
+      refuse(&mut muxer, packet, from + 1 + index, "a picture after it");
     }
     muxer.finish().expect("finished");
-    assert_eq!(
-      written_entries(&target, 78)[0].len(),
-      2,
-      "{name}: two sample descriptions"
+    read(
+      &target,
+      &|[first, _]| first[..irap].to_vec(),
+      "the first's pictures before it",
     );
-    if let (Some((switched, _)), Some(back)) = (&expected, read_back(&target)) {
-      assert_eq!(&back.pictures, switched, "{name}: the sources' pictures");
-    }
-    // The first's own next IDR.
-    let target = output(&corpus, &format!("l266-{name}-old.mp4"));
-    let mut muxer = refused_from_the_sixth(&target);
-    for packet in &a.packets[5..] {
+
+    // That picture with the first's sets but its PPS.
+    let (_, mut muxer) = held("partial");
+    let some: Vec<&[u8]> = units(config_a)
+      .filter(|unit| !(switch.pps)(unit))
+      .chain(
+        units_of(&b[irap])
+          .into_iter()
+          .filter(|unit| !(switch.set)(unit)),
+      )
+      .collect();
+    refuse(
+      &mut muxer,
+      &holding(&b[irap], &some),
+      from,
+      "an SPS the description holds, a PPS it does not carry",
+    );
+    muxer.finish().expect("finished");
+
+    // The first's later IRAP picture, its slices reading another PPS; then
+    // as it is, and the rest of the first.
+    let (target, mut muxer) = held("other-pps");
+    let renamed: Vec<Vec<u8>> = units_of(&a[irap])
+      .into_iter()
+      .map(|unit| {
+        if (switch.slice)(unit) {
+          naming_pps(unit, switch.header, switch.lead, 1)
+        } else {
+          unit.to_vec()
+        }
+      })
+      .collect();
+    assert_ne!(
+      renamed,
+      units_of(&a[irap]),
+      "{name}: the premise: a slice renamed"
+    );
+    refuse(
+      &mut muxer,
+      &holding(
+        &a[irap],
+        &renamed.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+      ),
+      from,
+      "the first's sets, its slices reading another PPS",
+    );
+    for (index, packet) in a[irap..].iter().enumerate() {
       wrote(
-        muxer.write_video(packet.clone()),
-        "the first's from its IDR",
+        muxer.write_video(timed(packet, from + index)),
+        "the first's from its later IRAP picture",
       );
     }
     muxer.finish().expect("finished");
-    if let (Some((_, first)), Some(back)) = (&expected, read_back(&target)) {
-      assert_eq!(&back.pictures, first, "{name}: the first's pictures");
+    read(
+      &target,
+      &|[first, _]| first.clone(),
+      "the first's pictures, through its later IRAP picture",
+    );
+
+    // The first's later IRAP picture of no sets, the description in use's
+    // configuration its new extradata.
+    let (target, mut muxer) = held("old-new-extradata");
+    let mut recovered = stripped(&a[irap]);
+    recovered
+      .extra_mut()
+      .set_side_data(vec![side(NEW, config_a)]);
+    wrote(
+      muxer.write_video(timed(&recovered, from)),
+      "the first's later IRAP picture, its configuration its new extradata",
+    );
+    for (index, packet) in a[irap + 1..].iter().enumerate() {
+      wrote(
+        muxer.write_video(timed(packet, from + 1 + index)),
+        "the first's after it",
+      );
+    }
+    muxer.finish().expect("finished");
+    read(
+      &target,
+      &|[first, _]| first.clone(),
+      "the first's pictures, its sets brought again",
+    );
+
+    // The second's later IRAP picture, its configuration its new extradata.
+    if !switch.records_new {
+      continue;
+    }
+    for whole in [false, true] {
+      let (target, mut muxer) = held(&format!("new-extradata-{whole}"));
+      let mut resent = if whole {
+        b[irap].clone()
+      } else {
+        stripped(&b[irap])
+      };
+      resent.extra_mut().set_side_data(vec![side(NEW, config_b)]);
+      wrote(
+        muxer.write_video(timed(&resent, from)),
+        "the second's later IRAP picture, its configuration its new extradata",
+      );
+      for (index, packet) in b[irap + 1..].iter().enumerate() {
+        wrote(
+          muxer.write_video(timed(packet, from + 1 + index)),
+          "the second's after it",
+        );
+      }
+      muxer.finish().expect("finished");
+      assert_eq!(
+        written_entries(&target, 78)[0].len(),
+        2,
+        "{name}: two sample descriptions"
+      );
+      read(
+        &target,
+        &|[first, second]| [&first[..irap], &second[irap..]].concat(),
+        "the first's pictures, then the second's",
+      );
     }
   }
 }
@@ -28951,12 +29420,16 @@ fn l266_a_refused_parameter_set_holds_its_track() {
 /// where of 66572c8's files, whose second IDR held no APS, it made none.
 /// And a stream whose first IDR brings an APS of the record's type and
 /// identifier and other bytes, which replaces it for the pictures after
-/// (H.266, 7.4.3.5): no copy of the record's before the second, which
-/// would undo the replacement — the pictures the stream's own.
+/// (H.266, 7.4.3.5): no copy of the record's before the first, which holds
+/// its own of the key — one PU holds no two prefix APSs of one key of other
+/// contents (7.4.3.5; Claude's review of 9672356, 27: R13) — nor before
+/// the second, which would undo the replacement: the pictures the
+/// stream's own.
 ///
 /// PLANT: the APS before the track's first picture alone: no picture
 /// after the seek; the copy made whatever replaced it: the second's
-/// pictures filtered by the record's.
+/// pictures filtered by the record's; made where the picture holds its
+/// own: two APSs of one key in the first sample.
 #[cfg(feature = "test-support")]
 #[test]
 fn l267_the_records_apss_are_written_before_every_irap_picture() {
@@ -29024,8 +29497,8 @@ fn l267_the_records_apss_are_written_before_every_irap_picture() {
   }
 
   // An adaptive loop filter's APS of the record's identifier, 7, and other
-  // filters: VVenC's other stream's ([`VVC_SPLICE_STREAM`]).
-  let other = unhex(VVC_SPLICE_STREAM);
+  // filters: VVenC's other stream's ([`VVC_SWITCH_A`]).
+  let other = unhex(VVC_SWITCH_A);
   let replacing = units(&other)
     .find(|unit| unit[1] >> 3 == 17)
     .expect("an APS")
@@ -29074,6 +29547,11 @@ fn l267_the_records_apss_are_written_before_every_irap_picture() {
     }
     muxer.finish().expect("finished");
     let samples = packets_of_track(&target, 0);
+    assert_eq!(
+      sample_units(&samples[0])[..2],
+      [&replacing[..], pictures[0]],
+      "{road}: the first IDR's own APS alone, no copy beside it"
+    );
     assert_eq!(
       sample_kinds(&samples[pictures.len()]),
       [7],
@@ -29196,12 +29674,19 @@ fn l268_avc1s_samples_hold_no_sps_extension() {
 /// which each make a record of it: the APS in band before the first
 /// picture, said at the packet ([`Rewrite::ParameterSetsInBand`]); the
 /// stream again after it, its IDR bringing nothing, written with the new
-/// record's APS too (L267); and FFmpeg's decoder makes the source's twelve
-/// pictures twice. Matroska ignores a packet's new extradata of VVC
-/// (`mkv_check_new_extra_data`, `matroskaenc.c` 3114–3118), as it did.
+/// record's APS too (L267); the stream a third time, its IDR bringing new
+/// extradata of an APS 6 too — VVenC's other stream's, renumbered, which
+/// no picture reads — and holding the APS 7 it reads itself, instead of a
+/// copy (Claude's review of 9672356, 26): the copy of APS 6 alone before
+/// it, then its own; and FFmpeg's decoder makes the source's twelve
+/// pictures thrice. Matroska
+/// ignores a packet's new extradata of VVC (`mkv_check_new_extra_data`,
+/// `matroskaenc.c` 3114–3118), as it did.
 ///
 /// PLANT: the new record's APS never in band: no picture; the record in
-/// use left the stated one: no APS before the second IDR.
+/// use left the stated one: no APS before the second IDR; the new
+/// record's copied whatever the picture holds: two APSs of one key in one
+/// sample, the packet built short of its copy.
 #[cfg(feature = "test-support")]
 #[test]
 fn l269_a_new_records_apss_are_written_before_the_picture_that_brings_it() {
@@ -29216,6 +29701,13 @@ fn l269_a_new_records_apss_are_written_before_the_picture_that_brings_it() {
   std::fs::write(&source, &stream).expect("the raw stream");
   let all: Vec<&[u8]> = units(&stream).collect();
   let (stated, brought) = (start_coded(&all[..2]), start_coded(&all[..3]));
+  let (seven, other) = (all[2], unhex(VVC_SWITCH_A));
+  let mut six = units(&other)
+    .find(|unit| unit[1] >> 3 == 17)
+    .expect("an APS")
+    .to_vec();
+  six[2] = 6;
+  let again = start_coded(&[all[0], all[1], seven, &six[..]]);
   let expected = read_back(&source).map(|back| back.pictures);
   let in_band = Uncarried::Rewritten {
     track: TrackIndex::new(0),
@@ -29239,9 +29731,15 @@ fn l269_a_new_records_apss_are_written_before_the_picture_that_brings_it() {
       "{road}: none at open"
     );
     let pictures = &all[3..];
-    for index in 0..2 * pictures.len() {
+    let third = 2 * pictures.len();
+    for index in 0..3 * pictures.len() {
       let picture = pictures[index % pictures.len()];
-      let mut packet = video_holding(&frames[0], &start_coded(&[picture]));
+      let units: Vec<&[u8]> = if index == third {
+        vec![all[2], picture]
+      } else {
+        vec![picture]
+      };
+      let mut packet = video_holding(&frames[0], &start_coded(&units));
       if index % pictures.len() == 0 {
         packet = packet.with_flags(PacketFlags::KEY);
       } else {
@@ -29249,6 +29747,8 @@ fn l269_a_new_records_apss_are_written_before_the_picture_that_brings_it() {
       }
       if index == 0 {
         packet.extra_mut().set_side_data(vec![side(NEW, &brought)]);
+      } else if index == third {
+        packet.extra_mut().set_side_data(vec![side(NEW, &again)]);
       }
       let at = 40 * index as i64;
       wrote(
@@ -29268,14 +29768,20 @@ fn l269_a_new_records_apss_are_written_before_the_picture_that_brings_it() {
       assert_eq!(
         sample_kinds(&samples[at]),
         [17, 7],
-        "{road}: the APS in band before the IDR at {at}"
+        "{road}: the APS in band before the IDR at {at}, once"
       );
     }
+    assert_eq!(
+      sample_apss(&samples[third]),
+      [(6, &six[..]), (7, seven)],
+      "{road}: the copy of APS 6 alone before the third IDR, then its own"
+    );
+    assert_eq!(sample_kinds(&samples[third]), [17, 17, 7], "{road}");
     if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
       assert_eq!(
         back.pictures,
-        [&expected[..], &expected[..]].concat(),
-        "{road}: the source's pictures twice"
+        [&expected[..], &expected[..], &expected[..]].concat(),
+        "{road}: the source's pictures thrice"
       );
     }
   }
@@ -29442,5 +29948,302 @@ fn l270_a_segmentation_past_4095_is_written_as_none_and_said() {
         );
       }
     }
+  }
+}
+
+/// The cases of L271 and L272: VVenC's stream of an adaptive loop filter's
+/// APS of identifier 7 in its configuration alone, which every picture
+/// reads ([`VVENC_ALF_STREAM`]), twice over, in every container — of each
+/// case, the APSs the record holds beside the stream's SPS and PPS, the APS
+/// a packet brings before its picture by its place, and the APSs each IDR
+/// sample holds (Claude's review of 9672356, 26), and whether a copy is
+/// said — at the first packet written with one, never at open (28). No
+/// sample holds two APSs of one key, and FFmpeg's decoder makes the raw
+/// stream's pictures — the record's units, then the packets' — of each
+/// file, whole and fresh from the second IDR picture, where libavformat
+/// seeks to it.
+#[cfg(feature = "test-support")]
+fn copied_key_by_key(name: &str, cases: impl Fn(&[u8], &[u8], &[u8], usize) -> Vec<KeyCase>) {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+  use mediaencode::mediaspine::nal::annexb::units;
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let stream = unhex(VVENC_ALF_STREAM);
+  let all: Vec<&[u8]> = units(&stream).collect();
+  let (seven, pictures) = (all[2], &all[3..]);
+  assert_eq!(
+    (seven[1] >> 3, seven[2]),
+    (17, 7),
+    "the premise: a prefix APS, ALF's of identifier 7"
+  );
+  // VVenC's other stream's ALF APS, of other filters, renumbered 6; and
+  // the record's, renumbered 6.
+  let other = unhex(VVC_SWITCH_A);
+  let mut six = units(&other)
+    .find(|unit| unit[1] >> 3 == 17)
+    .expect("an APS")
+    .to_vec();
+  six[2] = 6;
+  let mut six_again = seven.to_vec();
+  six_again[2] = 6;
+  assert_ne!(six, six_again, "the premise: two APSs 6 of other filters");
+  let second = pictures.len();
+  let in_band = Uncarried::Rewritten {
+    track: TrackIndex::new(0),
+    rewrite: Rewrite::ParameterSetsInBand,
+  };
+  for KeyCase {
+    case,
+    record,
+    brought,
+    idr,
+    said,
+  } in cases(seven, &six, &six_again, second)
+  {
+    let brings = |index: usize| {
+      brought
+        .iter()
+        .find(|(at, _)| *at == index)
+        .map(|(_, unit)| &unit[..])
+    };
+    let record: Vec<&[u8]> = record.iter().map(Vec::as_slice).collect();
+    let mut raw: Vec<&[u8]> = [&all[..2], &record[..]].concat();
+    for index in 0..2 * second {
+      raw.extend(brings(index));
+      raw.push(pictures[index % second]);
+    }
+    let source = output(&corpus, &format!("{name}-{case}.266"));
+    std::fs::write(&source, start_coded(&raw)).expect("the raw stream");
+    let expected = read_back(&source).map(|back| back.pictures);
+    if let Some(expected) = &expected {
+      assert_eq!(expected.len(), 2 * second, "{case}: the premise: decoded");
+    }
+    let config = start_coded(&[&all[..2], &record[..]].concat());
+    for (road, container, tag, _) in roads(VVC) {
+      let what = format!("{case}, {road}");
+      let target = output(&corpus, &format!("{name}-{case}.{road}"));
+      let mut muxer = muxer_into(
+        &target,
+        container,
+        vec![restated(&row, VVC, &config, tag, None)],
+      );
+      // The report is checked last, so that a file written wrong fails on
+      // its pictures first.
+      let at_open = muxer.report().uncarried().contains(&in_band);
+      for index in 0..2 * second {
+        let units: Vec<&[u8]> = brings(index)
+          .into_iter()
+          .chain([pictures[index % second]])
+          .collect();
+        let flags = if index % second == 0 {
+          PacketFlags::KEY
+        } else {
+          PacketFlags::empty()
+        };
+        let at = 40 * index as i64;
+        wrote(
+          muxer.write_video(video_at(
+            &video_holding(&frames[0], &start_coded(&units)).with_flags(flags),
+            Some(at),
+            at,
+          )),
+          &what,
+        );
+      }
+      let after = muxer.report().uncarried().contains(&in_band);
+      muxer.finish().expect("finished");
+      if let Some(expected) = &expected {
+        if let Some(back) = read_back(&target) {
+          assert_eq!(
+            &back.pictures, expected,
+            "{what}: the raw stream's pictures"
+          );
+        }
+        if let Some(back) = read_back_from(&target, Some(40_000 * second as i64)) {
+          assert_eq!(
+            back.pictures,
+            expected[second..],
+            "{what}: from the second IDR, the raw stream's pictures"
+          );
+        }
+      }
+      let samples = packets_of_track(&target, 0);
+      assert_eq!(samples.len(), 2 * second, "{what}: every picture");
+      for (index, sample) in samples.iter().enumerate() {
+        let apss = sample_apss(sample);
+        let mut keys: Vec<u8> = apss.iter().map(|&(key, _)| key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(
+          keys.len(),
+          apss.len(),
+          "{what}: no two APSs of one key in sample {index}"
+        );
+      }
+      for (at, apss) in [0, second].into_iter().zip(&idr) {
+        let held: Vec<(u8, Vec<u8>)> = sample_apss(&samples[at])
+          .into_iter()
+          .map(|(key, unit)| (key, unit.to_vec()))
+          .collect();
+        assert_eq!(&held, apss, "{what}: the APSs of the IDR picture at {at}");
+      }
+      assert!(!at_open, "{what}: no copy said at open");
+      assert_eq!(after, said, "{what}: a copy said where one is written");
+    }
+  }
+}
+
+/// A case of [`copied_key_by_key`].
+#[cfg(feature = "test-support")]
+struct KeyCase {
+  case: &'static str,
+  /// The APSs the record holds beside the stream's SPS and PPS.
+  record: Vec<Vec<u8>>,
+  /// The APS a packet brings before its picture, by its place.
+  brought: Vec<(usize, Vec<u8>)>,
+  /// The APSs each IDR sample holds, by key, in order.
+  idr: [Vec<(u8, Vec<u8>)>; 2],
+  /// Whether any packet is written with a copy, and it is said.
+  said: bool,
+}
+
+/// **L271 — a packet's prefix APS stands for the record's of its key
+/// alone** (Claude's review of 9672356, 26: its reproduction 1, and 28):
+/// before a picture, each of the record's APSs is written in band but one
+/// of a key — its type and identifier — the picture holds a prefix APS of,
+/// which it reads instead ([`copied_key_by_key`]). The first IDR picture
+/// holding an APS 6 of its own — VVenC's other stream's, renumbered —
+/// which no picture reads, and the second too, or not: the record's APS 7
+/// before both IDR pictures, beside the picture's own. Each IDR picture
+/// holding the record's APS 7 itself, as an encoder that repeats it does:
+/// no copy, and none said, at open or after. Of 9672356's files, whose
+/// copy a packet's APS of any key suppressed, FFmpeg's decoder made none;
+/// and 9672356 said a copy at open that it never wrote.
+///
+/// PLANT: the copy suppressed by an APS of another key: no picture; said
+/// where none is written: the report wrong.
+#[cfg(feature = "test-support")]
+#[test]
+fn l271_a_packets_prefix_aps_stands_for_the_records_of_its_key_alone() {
+  copied_key_by_key("l271", |seven, six, _, second| {
+    let both = [(7, seven.to_vec()), (6, six.to_vec())];
+    vec![
+      KeyCase {
+        case: "first",
+        record: vec![seven.to_vec()],
+        brought: vec![(0, six.to_vec())],
+        idr: [both.to_vec(), vec![(7, seven.to_vec())]],
+        said: true,
+      },
+      KeyCase {
+        case: "both",
+        record: vec![seven.to_vec()],
+        brought: vec![(0, six.to_vec()), (second, six.to_vec())],
+        idr: [both.to_vec(), both.to_vec()],
+        said: true,
+      },
+      KeyCase {
+        case: "own",
+        record: vec![seven.to_vec()],
+        brought: vec![(0, seven.to_vec()), (second, seven.to_vec())],
+        idr: [vec![(7, seven.to_vec())], vec![(7, seven.to_vec())]],
+        said: false,
+      },
+    ]
+  });
+}
+
+/// **L272 — a replacement in band suppresses the copy of its own key
+/// alone** (Claude's review of 9672356, 26: its reproduction 2): at an
+/// IRAP picture, each of the record's APSs is copied but one a packet has
+/// replaced in band before, whose copy would undo the replacement
+/// ([`copied_key_by_key`]). The record holding an APS 6 too — VVenC's
+/// other stream's, renumbered — which no picture reads, and the fourth
+/// picture replacing it in band: both of the record's before the first IDR
+/// picture, and its APS 7 before the second, its APS 6 not. Of 9672356's
+/// files, whose copy a replacement of any key suppressed, FFmpeg's decoder
+/// made no picture from the second IDR.
+///
+/// PLANT: the copy suppressed by the replacement of another key: no
+/// picture from the second IDR.
+#[cfg(feature = "test-support")]
+#[test]
+fn l272_a_replacement_in_band_suppresses_the_copy_of_its_own_key_alone() {
+  copied_key_by_key("l272", |seven, six, six_again, _| {
+    vec![KeyCase {
+      case: "replaced",
+      record: vec![seven.to_vec(), six.to_vec()],
+      brought: vec![(3, six_again.to_vec())],
+      idr: [
+        vec![(7, seven.to_vec()), (6, six.to_vec())],
+        vec![(7, seven.to_vec())],
+      ],
+      said: true,
+    }]
+  });
+}
+
+/// **L273 — FLV's tag holds the copy of a record's APSs within its 24
+/// bits** (Claude's reviews of 66572c8, 16, and of 9672356, 27: R10): the
+/// size of a tag's data, which FLV writes in 24 bits, counts the copy put
+/// before the picture ([`Rewrite::ParameterSetsInBand`]). VVenC's IDR
+/// picture of an APS in its configuration alone ([`VVENC_ALF_STREAM`]),
+/// a filler unit (type 25) after it making the tag's data, the copy with
+/// it, 2^24 − 5 bytes: refused by name ([`PayloadRule::TagSize`]), handed
+/// back untouched; of 2^24 − 6: written, and FFmpeg's decoder makes the
+/// picture. Neither file is kept.
+///
+/// PLANT: the copy left out of the count: FFmpeg's writer refuses the
+/// tag, the packet lost and the file unfinished.
+#[cfg(feature = "test-support")]
+#[test]
+fn l273_flvs_tag_holds_the_copy_of_a_records_apss_within_its_size() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+  use mediaencode::mediaspine::nal::annexb::units;
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let stream = unhex(VVENC_ALF_STREAM);
+  let all: Vec<&[u8]> = units(&stream).collect();
+  let (config, picture) = (start_coded(&all[..3]), all[3]);
+  let source = output(&corpus, "l273.266");
+  std::fs::write(&source, start_coded(&all[..4])).expect("the raw stream");
+  let expected = read_back(&source).map(|back| back.pictures);
+  // Each unit behind its 4-byte length: the copy, the picture, the filler.
+  let copy = 4 + all[2].len();
+  for short in [5, 6] {
+    let mut filler = vec![0xFF_u8; (1 << 24) - short - copy - (4 + picture.len()) - 4];
+    filler[..2].copy_from_slice(&[0, 25 << 3 | 1]);
+    *filler.last_mut().expect("a byte") = 0x80;
+    let target = output(&corpus, &format!("l273-{short}.flv"));
+    let mut muxer = muxer_into(
+      &target,
+      ContainerName::new("flv"),
+      vec![restated(&row, VVC, &config, None, None)],
+    );
+    let packet = video_at(
+      &video_holding(&frames[0], &start_coded(&[picture, &filler])).with_flags(PacketFlags::KEY),
+      Some(0),
+      0,
+    );
+    if short == 5 {
+      let (refusal, back) = by_container(refusing!(muxer.write_video(packet.clone())));
+      assert_eq!(
+        refusal,
+        payload(PayloadRule::TagSize),
+        "the tag's data with the copy, 2^24 - 5 bytes"
+      );
+      untouched!(packet, back);
+      muxer.finish().expect("finished");
+    } else {
+      wrote(
+        muxer.write_video(packet),
+        "the tag's data with the copy, 2^24 - 6 bytes",
+      );
+      muxer.finish().expect("finished");
+      if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+        assert_eq!(&back.pictures, expected, "the picture");
+      }
+    }
+    std::fs::remove_file(&target).expect("the file removed");
   }
 }

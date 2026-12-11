@@ -5857,3 +5857,176 @@ fn a_records_aps_a_packet_replaces_is_named_by_type_and_identifier() {
     0
   );
 }
+
+/// **A record's APSs are copied key by key** (Claude's review of 9672356,
+/// 26; H.266, 7.4.3.5): of the stated APSs, a copy leaves out each whose
+/// type and identifier the skip holds — its bytes counted and written
+/// alike — and a packet's own keys are its prefix APSs', not its suffix
+/// APSs' nor a reserved type's.
+#[test]
+fn a_copy_leaves_out_the_apss_of_the_keys_it_skips() {
+  let aps =
+    |kind: u8, params: u8, id: u8, body: u8| vec![0, kind << 3 | 1, params << 5 | id, body, 0x80];
+  let (alf, lmcs, reserved) = (
+    aps(17, 0, 3, 0x11),
+    aps(17, 1, 0, 0x22),
+    aps(17, 7, 3, 0x33),
+  );
+  let stated = length_prefixed(&[&alf, &lmcs, &reserved]);
+  for (skip, kept) in [
+    (0, vec![&alf, &lmcs, &reserved]),
+    (1 << 3, vec![&lmcs, &reserved]),
+    (1 << 32, vec![&alf, &reserved]),
+    (1 << 3 | 1 << 32, vec![&reserved]),
+    (1 << 4 | 1 << 64, vec![&alf, &lmcs, &reserved]),
+  ] {
+    let expected = length_prefixed(&kept.iter().map(|unit| unit.as_slice()).collect::<Vec<_>>());
+    assert_eq!(
+      nal::stated_in_band_len(&stated, skip),
+      expected.len() as u64,
+      "{skip:#x}"
+    );
+    let mut room = vec![0; expected.len()];
+    assert!(nal::write_stated_in_band(&stated, skip, &mut room));
+    assert_eq!(room, expected, "{skip:#x}");
+    let mut short = vec![0; expected.len().saturating_sub(1)];
+    assert!(
+      expected.is_empty() || !nal::write_stated_in_band(&stated, skip, &mut short),
+      "{skip:#x}: a room too short not filled"
+    );
+  }
+  let picture: &[u8] = &[0, 7 << 3 | 1, 0x5A, 0x80];
+  for (units, own) in [
+    (vec![picture], 0),
+    (vec![&alf, picture], 1 << 3),
+    (vec![&alf, &lmcs, picture], 1 << 3 | 1 << 32),
+    (vec![picture, &aps(18, 0, 3, 0x11)], 0),
+    (vec![&reserved, picture], 0),
+    (vec![&aps(17, 2, 7, 0x44), picture], 1 << 71),
+  ] {
+    let units: Vec<&[u8]> = units.iter().map(|unit| &unit[..]).collect();
+    assert_eq!(nal::own_aps(&start_coded(&units)), own, "{units:02x?}");
+  }
+}
+
+/// **An IRAP picture ends a hold where it carries every set it reads**
+/// (Claude's review of 9672356, 25): the PPS its slices or picture header
+/// name, the SPS that PPS names, and the VPS that SPS names — HEVC's
+/// always, VVC's where it names one; not where any is missing, a slice
+/// names another, no unit names a PPS, or a unit breaks before its name.
+#[test]
+fn an_irap_picture_shows_the_sets_it_reads() {
+  type Case<'a> = (&'a str, Vec<&'a [u8]>, bool);
+  let check = |sets: nal::Sets, cases: &[Case<'_>]| {
+    for (what, units, carries) in cases {
+      assert_eq!(
+        sets.carries_what_it_reads(&start_coded(units)),
+        *carries,
+        "{sets:?}: {what}"
+      );
+    }
+  };
+  // H.264: SPSs 0 and 1; PPSs 0 and 1, each naming SPS 0; IDR slices of
+  // first_mb_in_slice 0 and slice_type 7, reading PPS 0 or 1.
+  let (sps0, sps1): (&[u8], &[u8]) = (&[0x67, 0x64, 0, 0x1F, 0x80], &[0x67, 0x64, 0, 0x1F, 0x40]);
+  let (pps0, pps1): (&[u8], &[u8]) = (&[0x68, 0xCE], &[0x68, 0x58]);
+  let (idr0, idr1): (&[u8], &[u8]) = (&[0x65, 0x88, 0x80], &[0x65, 0x88, 0x40]);
+  let (aud, sei): (&[u8], &[u8]) = (&[0x09, 0xF0], &[0x06, 0x05, 0x80]);
+  check(
+    nal::Sets::Avc,
+    &[
+      ("its sets", vec![sps0, pps0, idr0], true),
+      (
+        "behind an AUD, an SEI between",
+        vec![aud, sps0, pps0, sei, idr0, idr0],
+        true,
+      ),
+      ("of no sets", vec![aud, idr0], false),
+      ("its SPS alone", vec![sps0, idr0], false),
+      ("its PPS alone", vec![pps0, idr0], false),
+      ("a slice reading another PPS", vec![sps0, pps0, idr1], false),
+      (
+        "two slices, one reading another PPS",
+        vec![sps0, pps0, idr0, idr1],
+        false,
+      ),
+      ("that PPS, naming SPS 0", vec![sps0, pps1, idr1], true),
+      ("SPS 1 alone", vec![sps1, pps1, idr1], false),
+      ("no slice", vec![sps0, pps0], false),
+      ("a slice that breaks", vec![sps0, pps0, &[0x65]], false),
+      (
+        "a later slice that breaks",
+        vec![sps0, pps0, idr0, &[0x65]],
+        false,
+      ),
+    ],
+  );
+  // HEVC: VPSs 0 and 1; an SPS of VPS 0 and identifier 0, of no zeros to
+  // escape; PPSs 0 and 1 naming it; IDR slices reading PPS 0 or 1.
+  let (vps0, vps1): (&[u8], &[u8]) = (&[0x40, 0x01, 0x0C, 0x01], &[0x40, 0x01, 0x1C, 0x01]);
+  let sps: &[u8] = &[
+    0x42, 0x01, 0x01, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x5D, 0xA0,
+  ];
+  let (pps0, pps1): (&[u8], &[u8]) = (&[0x44, 0x01, 0xC0], &[0x44, 0x01, 0x58]);
+  let (idr0, idr1): (&[u8], &[u8]) = (&[0x26, 0x01, 0xA0], &[0x26, 0x01, 0x90]);
+  let aud: &[u8] = &[0x46, 0x01, 0x50];
+  check(
+    nal::Sets::Hevc,
+    &[
+      ("its sets", vec![aud, vps0, sps, pps0, idr0], true),
+      ("of no VPS", vec![sps, pps0, idr0], false),
+      ("of another VPS", vec![vps1, sps, pps0, idr0], false),
+      ("of no PPS", vec![vps0, sps, idr0], false),
+      ("of no sets", vec![aud, idr0], false),
+      (
+        "a slice reading another PPS",
+        vec![vps0, sps, pps0, idr1],
+        false,
+      ),
+      ("that PPS", vec![vps0, sps, pps1, idr1], true),
+      (
+        "a later slice that breaks",
+        vec![vps0, sps, pps0, idr0, &[0x26, 0x01]],
+        false,
+      ),
+    ],
+  );
+  // VVC: SPSs of VPS 0 and of VPS 2; VPS 2; PPSs 0 and 1 naming SPS 0;
+  // IDR slices holding their picture headers, reading PPS 0 or 1; a
+  // picture header unit reading PPS 0, and a slice that holds none. No
+  // unit ends in a zero byte, which Annex B's reading takes for a
+  // trailing zero.
+  let (sps, sps_of_vps): (&[u8], &[u8]) = (&[0, 0x79, 0x00, 0x80], &[0, 0x79, 0x02, 0x80]);
+  let vps: &[u8] = &[0, 0x71, 0x20];
+  let (pps0, pps1): (&[u8], &[u8]) = (&[0, 0x81, 0x00, 0x08], &[0, 0x81, 0x04, 0x08]);
+  let (idr0, idr1): (&[u8], &[u8]) = (&[0, 0x41, 0xC4], &[0, 0x41, 0xC2]);
+  let (ph, bare): (&[u8], &[u8]) = (&[0, 0x99, 0x88], &[0, 0x41, 0x40]);
+  check(
+    nal::Sets::Vvc,
+    &[
+      ("its sets", vec![sps, pps0, idr0], true),
+      ("of no sets", vec![idr0], false),
+      ("its SPS alone", vec![sps, idr0], false),
+      ("a slice reading another PPS", vec![sps, pps0, idr1], false),
+      ("that PPS", vec![sps, pps1, idr1], true),
+      ("its picture header a unit", vec![sps, pps0, ph, bare], true),
+      (
+        "its picture header a unit, of no PPS",
+        vec![sps, ph, bare],
+        false,
+      ),
+      ("no unit naming a PPS", vec![sps, pps0, bare], false),
+      (
+        "an SPS naming a VPS not carried",
+        vec![sps_of_vps, pps0, idr0],
+        false,
+      ),
+      ("that VPS carried", vec![vps, sps_of_vps, pps0, idr0], true),
+      (
+        "a later slice that breaks",
+        vec![sps, pps0, idr0, &[0, 0x41]],
+        false,
+      ),
+    ],
+  );
+}
