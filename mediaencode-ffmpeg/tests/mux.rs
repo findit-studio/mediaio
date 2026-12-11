@@ -3778,7 +3778,15 @@ fn l40_hdr_metadata_reaches_matroska_only_whole() {
     .write_video(with(2, Vec::new()))
     .map_err(|error| error.map_packet(drop))
     .expect("a packet");
-  assert!(muxer.report().is_empty(), "{:?}", muxer.report());
+  // The decode times Matroska writes none of, its blocks holding the
+  // presentation times alone, and nothing else.
+  assert_eq!(
+    muxer.report().uncarried(),
+    [Uncarried::Rewritten {
+      track: TrackIndex::new(0),
+      rewrite: Rewrite::DecodeTimes,
+    }]
+  );
   muxer.finish().expect("finished");
   let read = side_data_of(&target);
   assert!(
@@ -6970,7 +6978,11 @@ fn l74_each_raw_stream_round_trips_through_its_muxer() {
       "ivf",
       picture("vp8.webm", "libvpx"),
       TrackKind::Video,
-      rewritten(&[Rewrite::Durations, Rewrite::SyncFromBitstream]),
+      rewritten(&[
+        Rewrite::Durations,
+        Rewrite::SyncFromBitstream,
+        Rewrite::DecodeTimes,
+      ]),
     ),
   ] {
     let target = output(&corpus, &format!("l74.{container}"));
@@ -7298,10 +7310,11 @@ fn video_sized(
 /// **L77 — IVF refuses a dimension past its 16-bit field, and reports the
 /// decode times and the side data it does not write** (table H;
 /// `ivfenc.c` 54–88): a width of 65536 refused at open
-/// ([`MuxOpenError::Dimensions`]), nothing written; a packet decoded
-/// before it is presented reported at that packet
-/// ([`Rewrite::DecodeTimes`]), read back at its presentation time; side
-/// data reported dropped, by name.
+/// ([`MuxOpenError::Dimensions`]), nothing written; the decode times it
+/// writes none of reported at the first packet, whatever its two times
+/// ([`Rewrite::DecodeTimes`]), and once; a packet decoded before it is
+/// presented read back at its presentation time; side data reported
+/// dropped, by name.
 ///
 /// PLANT: the dimension unjudged opens the track.
 #[test]
@@ -7343,16 +7356,19 @@ fn l77_ivf_refuses_a_dimension_past_its_field() {
     .write_video(video_at(&video_of(&frames[0]), Some(0), 0))
     .map_err(|error| error.map_packet(drop))
     .expect("the first frame");
-  assert!(
+  assert_eq!(
     lines(muxer.report(), |line| matches!(
       line,
       Uncarried::Rewritten {
         rewrite: Rewrite::DecodeTimes,
         ..
       }
-    ))
-    .is_empty(),
-    "times that agree: nothing"
+    )),
+    vec![Uncarried::Rewritten {
+      track,
+      rewrite: Rewrite::DecodeTimes,
+    }],
+    "times that agree: the decode times all the same"
   );
   let mut late = video_of(&frames[1])
     .with_pts(Some(ms(80)))
@@ -7373,15 +7389,15 @@ fn l77_ivf_refuses_a_dimension_past_its_field() {
       } | Uncarried::SideData { .. }
     )),
     vec![
+      Uncarried::Rewritten {
+        track,
+        rewrite: Rewrite::DecodeTimes,
+      },
       Uncarried::SideData {
         track,
         kind: T::AV_PKT_DATA_A53_CC as i32,
         name: Some("A53 Closed Captions"),
         fate: SideDataFate::Dropped,
-      },
-      Uncarried::Rewritten {
-        track,
-        rewrite: Rewrite::DecodeTimes,
       },
     ]
   );
@@ -27298,5 +27314,121 @@ fn l257_a_vvc_sps_of_subpictures_is_read_as_h266_codes_it_in_every_container() {
         "{what}: FFmpeg's record, the pure layer's but for the depth"
       );
     }
+  }
+}
+
+/// **L259 — a container that writes one of a packet's two times reports
+/// the other's loss** (Codex's final review of 843c176, 9; a gap of every
+/// codec's, not #94's): Matroska and WebM write a block's presentation
+/// time and no decode time (`matroskaenc.c` 3136), and IVF likewise
+/// (`ivfenc.c` 75–88), so that every packet's decode time, which every
+/// packet states, is lost — reported once, at the track's first packet,
+/// though its two times are one ([`Rewrite::DecodeTimes`]); Matroska's
+/// video in VFW mode — JPEG 2000 — writes the decode time and not the
+/// presentation time (2072–2081), reported at the first packet whose two
+/// differ ([`Rewrite::PresentationTimes`]), and no decode times lost. The
+/// review's VVC in Matroska, of times 0, 40, 160 and 200 ms, among the
+/// first: its decode times reported.
+///
+/// PLANT: the report of the first packet whose two times differ, as
+/// before: WebM's packets of one time report nothing.
+#[test]
+fn l259_a_container_that_writes_one_time_reports_the_others_loss() {
+  let Some(corpus) = Corpus::new() else { return };
+  let decode_times = |track: usize| Uncarried::Rewritten {
+    track: TrackIndex::new(track),
+    rewrite: Rewrite::DecodeTimes,
+  };
+  let times = |report: &mediaencode_ffmpeg::MuxReport| {
+    lines(report, |line| {
+      matches!(
+        line,
+        Uncarried::Rewritten {
+          rewrite: Rewrite::DecodeTimes | Rewrite::PresentationTimes,
+          ..
+        }
+      )
+    })
+  };
+  #[rustfmt::skip]
+  let vp8 = generated(&corpus, "l259-vp8.webm", &[
+    "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=25:duration=0.12", "-c:v", "libvpx",
+  ]);
+  for (container, name) in [
+    ("webm", "l259.webm"),
+    ("matroska", "l259.mkv"),
+    ("ivf", "l259.ivf"),
+  ] {
+    let (table, frames) = first_track(&vp8, TrackKind::Video, 3);
+    let target = output(&corpus, name);
+    let mut muxer = muxer_into(&target, ContainerName::new(container), table);
+    for (at, frame) in frames.iter().enumerate() {
+      let at = 40 * at as i64;
+      muxer
+        .write_video(video_at(&video_of(frame), Some(at), at))
+        .map_err(|error| error.map_packet(drop))
+        .expect("a frame");
+      assert_eq!(
+        times(muxer.report()),
+        [decode_times(0)],
+        "{container}: once"
+      );
+    }
+    muxer.finish().expect("finished");
+  }
+
+  #[rustfmt::skip]
+  let j2k = generated(&corpus, "l259-j2k.mkv", &[
+    "-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=0.12", "-c:v", "jpeg2000",
+  ]);
+  let (table, frames) = first_track(&j2k, TrackKind::Video, 3);
+  let target = output(&corpus, "l259-vfw.mkv");
+  let mut muxer = muxer_into(&target, ContainerName::new("matroska"), table);
+  for (frame, (pts, dts), reported) in [
+    (&frames[0], (0, 0), &[][..]),
+    (
+      &frames[1],
+      (80, 40),
+      &[Uncarried::Rewritten {
+        track: TrackIndex::new(0),
+        rewrite: Rewrite::PresentationTimes,
+      }][..],
+    ),
+    (
+      &frames[2],
+      (120, 80),
+      &[Uncarried::Rewritten {
+        track: TrackIndex::new(0),
+        rewrite: Rewrite::PresentationTimes,
+      }][..],
+    ),
+  ] {
+    muxer
+      .write_video(video_at(&video_of(frame), Some(pts), dts))
+      .map_err(|error| error.map_packet(drop))
+      .expect("a frame");
+    assert_eq!(times(muxer.report()), reported, "VFW at {pts}");
+  }
+  muxer.finish().expect("finished");
+
+  // The review's VVC in Matroska, its stream the corpus's, at 0, 40, 160
+  // and 200 ms.
+  #[cfg(feature = "test-support")]
+  {
+    let stream = Encoded::vvenc(&corpus);
+    let target = output(&corpus, "l259-vvc.mkv");
+    let mut muxer = muxer_into(
+      &target,
+      ContainerName::new("matroska"),
+      vec![(stream.row)(None)],
+    );
+    for (at, packet) in [0, 40, 160, 200].into_iter().zip(&stream.packets) {
+      muxer
+        .write_video(video_at(packet.packet(), Some(at), at))
+        .map_err(|error| error.map_packet(drop))
+        .expect("a VVC frame");
+    }
+    assert_eq!(times(muxer.report()), [decode_times(0)]);
+    muxer.finish().expect("finished");
   }
 }

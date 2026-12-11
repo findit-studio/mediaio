@@ -3965,15 +3965,21 @@ pub enum Rewrite {
   /// read back as another colour. Reported at open (R10, Codex R9 2).
   PaletteMoved,
   /// The container writes a packet's presentation time and not its decode
-  /// time, which a reader takes to be the presentation time: IVF
-  /// (`ivf_write_packet`, `ivfenc.c` 75–88). Reported at the first packet
-  /// whose two times differ, where the stream counts them.
+  /// time, which every packet states: Matroska and WebM, whose block holds
+  /// a timecode of the presentation time alone (`mkv_write_block`,
+  /// `matroskaenc.c` 2848–2930), and IVF (`ivf_write_packet`, `ivfenc.c`
+  /// 75–88). A reader's decode times are its own — Matroska's and IVF's
+  /// demuxers hand none, or the presentation time — not the ones given.
+  /// Reported once, at the track's first packet, whatever its two times: a
+  /// stream whose packets' two times are one loses its decode times as
+  /// much as one whose differ.
   DecodeTimes,
   /// The container writes a packet's decode time and not its presentation
   /// time, which a reader takes to be the decode time — FLV but for the
   /// composition time of H.264, HEVC, VVC and MPEG-4 Part 2 (table H of the
-  /// census). Reported at the first packet whose two times differ, where
-  /// the stream counts them.
+  /// census), and Matroska's video track in VFW mode (`matroskaenc.c`
+  /// 2072–2081, 3136). Reported at the first packet whose two times differ,
+  /// where the stream counts them.
   PresentationTimes,
   /// AAC into ADTS, or into MPEG-TS, a configured track's raw frames
   /// framed by this muxer as its nested ADTS muxer would frame them
@@ -6473,6 +6479,16 @@ const MATROSKA_NATIVE_VIDEO: [CodecId; 23] = [
 const SMPTE_2038: CodecId =
   CodecId::from_raw(ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_SMPTE_2038 as i32);
 
+/// Whether Matroska writes a track of `kind` and `codec` in VFW mode, of
+/// its decode times: a video codec of no native id
+/// ([`MATROSKA_NATIVE_VIDEO`]) nor QuickTime's ([`MATROSKA_QT_VIDEO`];
+/// `matroskaenc.c` 2063–2081, 3136).
+fn matroska_vfw(kind: TrackKind, codec: CodecId) -> bool {
+  kind == TrackKind::Video
+    && !MATROSKA_NATIVE_VIDEO.contains(&codec)
+    && !MATROSKA_QT_VIDEO.contains(&codec)
+}
+
 /// The video codecs of no native Matroska id that Matroska writes in
 /// QuickTime mode, of their presentation times (`matroskaenc.c` 2063–2071
 /// in FFmpeg 9.0.1): those `ff_codec_movvideo_tags` names (`isom_tags.c`)
@@ -6670,6 +6686,16 @@ struct PacketRules {
   /// What the container writes of each packet beside its bytes, where its
   /// rules are table H's ([`Audited::written`]).
   fields: Option<Written>,
+  /// Whether the container writes a packet's presentation time and not
+  /// its decode time, which every packet states: Matroska and WebM, whose
+  /// block holds a timecode of the presentation time alone (`ts`,
+  /// `matroskaenc.c` 3136), but a video track in VFW mode; and IVF
+  /// (`ivf_write_packet`, `ivfenc.c` 75–88) — [`Rewrite::DecodeTimes`].
+  decode_times_dropped: bool,
+  /// Matroska's video track in VFW mode, whose block holds a timecode of
+  /// the decode time alone (`matroskaenc.c` 2072–2081, 3136) —
+  /// [`Rewrite::PresentationTimes`].
+  presentation_times_dropped: bool,
   /// ADTS: the configuration the track states, as the muxer starts.
   adts: Option<AdtsMirror>,
   /// WAV: the most bytes of packets the file takes before its size passes
@@ -8577,6 +8603,8 @@ impl PacketRules {
       writer,
       sample_configures: mp4 && id == CodecId::VP9 && codec.extradata().is_empty(),
       fields: audited.written(kind, id),
+      decode_times_dropped: audited == Audited::Ivf || (either_matroska && !matroska_vfw(kind, id)),
+      presentation_times_dropped: either_matroska && matroska_vfw(kind, id),
       adts: (audited == Audited::Adts).then(|| AdtsMirror {
         configured: !codec.extradata().is_empty(),
         pce: adts_configuration(codec.extradata()).map_or(0, |config| config.pce),
@@ -8619,9 +8647,7 @@ impl PacketRules {
         Some(EndSum::Matroska {
           delay: matroska_codec_delay(kind, codec, time_base),
           top: None,
-          by_dts: kind == TrackKind::Video
-            && !MATROSKA_NATIVE_VIDEO.contains(&id)
-            && !MATROSKA_QT_VIDEO.contains(&id),
+          by_dts: matroska_vfw(kind, id),
           tag: i128::from(matroska_tag_room(time_base)),
         })
       } else if flv && matches!(kind, TrackKind::Video | TrackKind::Audio) {
@@ -14050,28 +14076,35 @@ where
         },
       )?;
     }
-    if let Some(fields) = state.rules.fields
+    // The decode time every packet states, which a container that writes
+    // the presentation time alone drops: reported once, at the track's
+    // first packet, whatever its two times — a reader's decode times are
+    // its own, not the caller's.
+    let decode_times = Uncarried::Rewritten {
+      track,
+      rewrite: Rewrite::DecodeTimes,
+    };
+    if state.rules.decode_times_dropped
+      && step.owns
+      && !self.report.uncarried.contains(&decode_times)
+    {
+      try_push(&mut uncarried, decode_times)?;
+    }
+    if (state
+      .rules
+      .fields
+      .is_some_and(|fields| fields.dts && !fields.pts)
+      || state.rules.presentation_times_dropped)
       && step.owns
       && pts_ticks.is_some_and(|pts| pts != dts_ticks)
     {
-      if fields.pts && !fields.dts {
-        try_push(
-          &mut uncarried,
-          Uncarried::Rewritten {
-            track,
-            rewrite: Rewrite::DecodeTimes,
-          },
-        )?;
-      }
-      if fields.dts && !fields.pts {
-        try_push(
-          &mut uncarried,
-          Uncarried::Rewritten {
-            track,
-            rewrite: Rewrite::PresentationTimes,
-          },
-        )?;
-      }
+      try_push(
+        &mut uncarried,
+        Uncarried::Rewritten {
+          track,
+          rewrite: Rewrite::PresentationTimes,
+        },
+      )?;
     }
 
     // The shift, once a packet before the earliest makes it certain,
