@@ -4007,28 +4007,40 @@ pub enum Rewrite {
   /// holds is refused by name ([`MuxOpenError::ConfigurationRecord`]).
   /// Reported at open, or at the packet whose new configuration holds them.
   ConfigurationUnitsDropped,
-  /// A VVC configuration whose record this muxer makes (#94) holds a
-  /// prefix APS, which `vvcC` carries (ISO/IEC 14496-15, 11.2.4.2) and
-  /// FFmpeg's decoder reads in band alone: it reads the record through
-  /// CBS, keeping the parameter sets, and decodes none of its units itself
-  /// (`vvc/dec.c` 1280–1284, 1023–1027), so that a picture that reads an
-  /// APS the record alone holds is refused. The record's APSs are written
-  /// in band too, in every container that holds the record — MP4, Matroska
-  /// and FLV — before the first picture under the record (the track's
-  /// first, or the packet that brings the configuration as new extradata)
-  /// and before every IRAP picture after it, so that a reader that seeks
-  /// there has them (L267), after the AUD and OPI its access unit opens on
-  /// (H.266, 7.4.2.4.3). Each APS is copied but one of a key — its type and
+  /// A VVC configuration whose record this muxer makes (#94) holds a prefix
+  /// APS, which `vvcC` carries (ISO/IEC 14496-15, 11.2.4.2) and FFmpeg's
+  /// decoder reads in band alone: it reads the record through CBS, keeping the
+  /// parameter sets, and decodes none of its units itself (`vvc/dec.c`
+  /// 1280–1284, 1023–1027), so that a picture that reads an APS the record
+  /// alone holds is refused. The record's APSs are written in band too, in
+  /// every container that holds the record — MP4, Matroska and FLV — before the
+  /// first picture under the record (the track's first, or the packet that
+  /// brings the configuration as new extradata) and before every IRAP picture
+  /// after it — and every GDR picture, which opens a sequence too, by H.266's
+  /// reading alone (7.4.2.2): no law has a GDR stream — so that a reader that
+  /// seeks there has them (L267), after the AUD and OPI its access unit opens
+  /// on (H.266, 7.4.2.4.3). Each APS is copied but one of a key — its type and
   /// identifier — the picture holds a prefix APS of, which it reads instead
   /// (H.266, 7.4.3.5), and, at an IRAP picture, one a packet has replaced in
-  /// band before, whose replacement the copy would undo; the others are
-  /// copied still (Claude's review of 9672356, 26; L271, L272). A reader that
-  /// seeks to an IRAP picture after such a replacement has the record's
-  /// older bytes of that key, as of the Annex B source, which is no more
-  /// seekable there. The sample grows by them, which `vvc1` and `vvi1`
-  /// allow (their APS arrays are not declared complete). Reported at the
-  /// first packet written with a copy, once a track: of a stream whose
-  /// pictures each hold their own, never (Claude's review of 9672356, 28).
+  /// band before, whose replacement the copy would undo; the others are copied
+  /// still (Claude's review of 9672356, 26; L271, L272). A key a later packet
+  /// brings the record's content of again, prefix or suffix, is restored, and
+  /// copied again from the next IRAP picture (Claude's review of 33d2977, O1;
+  /// L274). While a key stands replaced, a reader that seeks to an IRAP picture
+  /// has the record's older bytes of it only where it reads the record's APSs:
+  /// FFmpeg's decoder reads none of them, so that it has no APS of that key,
+  /// and fails there until an IRAP picture that carries one — as of the Annex B
+  /// source, which is no more seekable there (Claude's review of 33d2977, 30).
+  /// An APS of a reserved `aps_params_type`, above 2, is copied at each such
+  /// picture whatever the packet holds: no conforming stream holds one and
+  /// decoders ignore it (H.266, 7.4.3.5), and the 128 bits a copy is keyed by
+  /// hold the three types H.266 defines, not the eight three bits may name — so
+  /// that a picture unit may then hold two of one type and identifier of
+  /// different content (Claude's review of 33d2977, 31). The sample grows by
+  /// them, which `vvc1` and `vvi1` allow (their APS arrays are not declared
+  /// complete). Reported at the first packet written with a copy, once a track:
+  /// of a stream whose pictures each hold their own, never (Claude's review of
+  /// 9672356, 28).
   ParameterSetsInBand,
   /// An HEVC configuration whose record this muxer makes (#94) states a
   /// `min_spatial_segmentation_idc` past the 4095 H.265 allows (E.3.1): the
@@ -5697,10 +5709,12 @@ struct TrackState {
   /// replaced in band, by type and identifier ([`nal::stated_aps_replaced`]):
   /// no later IRAP picture is written with the record's of such a key, which
   /// would undo the replacement for the pictures after it, and each other is
-  /// copied still (Claude's review of 9672356, 26). A reader that seeks to
-  /// such a picture has the record's older bytes of a replaced key, or none
-  /// — as of the Annex B source, which is no more seekable there: the
-  /// replacement is not held.
+  /// copied still (Claude's review of 9672356, 26). A key a later packet brings
+  /// the record's content of, prefix or suffix, is restored, and copied again
+  /// from the next IRAP picture (Claude's review of 33d2977, O1; L274). A
+  /// reader that seeks to an IRAP picture while a key stands replaced has the
+  /// record's older bytes of it, or none — as of the Annex B source, which is
+  /// no more seekable there: the replacement is not held.
   aps_replaced: u128,
   /// Whether a packet marked a key frame has reached the container.
   keyed: bool,
@@ -7840,17 +7854,19 @@ fn in_band_prefix(brought: bool, new_len: u64, state: &TrackState, bytes: &[u8])
   }
 }
 
-/// The in-band units of the record in use after a packet of `bytes` that it
-/// replaces in band ([`TrackState::aps_replaced`]): of the record it brings,
-/// where it brings one (`brought`, its replacements `new`), those alone;
-/// else the record in use's, with those replaced before.
+/// The in-band units of the record in use that stand replaced in band after
+/// a packet of `bytes` ([`TrackState::aps_replaced`]): of the record it
+/// brings, where it brings one (`brought`, its replacements `new`), those
+/// alone; else the record in use's, those replaced before taken on — a
+/// key the packet brings the record's content of restored (the review of
+/// 33d2977, O1; [`nal::stated_aps_replaced`]).
 fn aps_replaced(brought: bool, new: u128, state: &TrackState, bytes: &[u8]) -> u128 {
   if brought {
     new
   } else if state.in_band.is_empty() {
     0
   } else {
-    state.aps_replaced | nal::stated_aps_replaced(&state.in_band, bytes)
+    nal::stated_aps_replaced(&state.in_band, state.aps_replaced, bytes)
   }
 }
 
@@ -19287,7 +19303,7 @@ fn length_prefixed(family: Family, codec: CodecId, extradata: &[u8]) -> bool {
 /// | MP4's `avc1` and `vvc1`, a packet's parameter sets | kept in the sample, where 14496-15 holds them out of band (5.1 of its 2010 edition; 11.2.4.2.3) | each the description's record holds byte for byte dropped, as `hvc1`'s; one it does not hold refused ([`PayloadRule::ParameterSetChanged`]) |
 /// | MP4's `hvc1`, a packet's parameter sets | every one dropped by its type, whatever it holds: a changed one lost, the pictures after it decoded by the description's (`hevc.c` 1203–1250) | as `avc1`'s |
 /// | FLV's VVC record | its arrays declared complete (`flvenc.c` 891), its packets keeping their sets | declared incomplete, as the packets are |
-/// | VVC, a record's prefix APS | dropped from the record (`vvc.c` 898–927) | kept in the record, and written in band — after a leading AUD and OPI — before the first picture under it and every IRAP picture after, which FFmpeg's decoder reads it from alone, in every container, key by key: not one of a type and identifier the picture holds a prefix APS of, nor one replaced in band before; said at the first packet written with a copy ([`Rewrite::ParameterSetsInBand`]) |
+/// | VVC, a record's prefix APS | dropped from the record (`vvc.c` 898–927) | kept in the record, and written in band — after a leading AUD and OPI — before the first picture under it and every IRAP picture after, which FFmpeg's decoder reads it from alone, in every container, key by key: not one of a type and identifier the picture holds a prefix APS of, nor one replaced in band and not restored since; said at the first packet written with a copy ([`Rewrite::ParameterSetsInBand`]) |
 /// | MP4's `vvc1`, a set a packet's new extradata brings | a new sample description, whose sets FFmpeg's VVC decoder never reads | refused, as a changed set is ([`PayloadRule::ParameterSetChanged`]) |
 /// | `avc1`, `hvc1`, `vvc1`, the packets after a changed set | written under the description in use, decoded wrong | refused under the same name until an IRAP picture that carries every set it reads, each one the description holds, or that brings new extradata a record is made of |
 ///

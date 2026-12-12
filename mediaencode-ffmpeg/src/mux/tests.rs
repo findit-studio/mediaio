@@ -5818,19 +5818,24 @@ fn the_units_an_access_unit_opens_on_stay_first() {
 }
 
 /// **A record's APS a packet replaces in band is named by its type and
-/// identifier** (Claude's review of 66572c8, 23; H.266, 7.3.2.6,
-/// 7.4.3.5): a prefix or suffix APS of a record APS's `aps_params_type`
-/// and `aps_adaptation_parameter_set_id` whose bytes differ replaces it —
-/// its bit, of type `t` and identifier `i`, at `t * 32 + i` — so that no
-/// later IRAP picture is written with the record's copy; one of the same
-/// bytes, of another identifier or type, or of a reserved type decoders
-/// ignore, replaces none.
+/// identifier** (Claude's review of 66572c8, 23; H.266, 7.3.2.6, 7.4.3.5): a
+/// prefix or suffix APS of a record APS's `aps_params_type` and
+/// `aps_adaptation_parameter_set_id` whose content, the bytes after its header,
+/// differs replaces it — its bit, of type `t` and identifier `i`, at
+/// `t * 32 + i` — so that no later IRAP picture is written with the record's
+/// copy; one of the same content, of another identifier or type, or of a
+/// reserved type decoders ignore, replaces none. One of the record's content,
+/// prefix or suffix, restores a key replaced before (Claude's review of
+/// 33d2977, O1), the packet's APSs taken in order; the other keys replaced
+/// before stay so.
 #[test]
 fn a_records_aps_a_packet_replaces_is_named_by_type_and_identifier() {
   let aps =
     |kind: u8, params: u8, id: u8, body: u8| vec![0, kind << 3 | 1, params << 5 | id, body, 0x80];
   let stated = length_prefixed(&[&aps(17, 0, 3, 0x11), &aps(17, 1, 0, 0x22)]);
-  let replaced = |units: &[&[u8]]| nal::stated_aps_replaced(&stated, &start_coded(units));
+  let after =
+    |before: u128, units: &[&[u8]]| nal::stated_aps_replaced(&stated, before, &start_coded(units));
+  let replaced = |units: &[&[u8]]| after(0, units);
   let picture: &[u8] = &[0, 7 << 3 | 1, 0x5A, 0x80];
   assert_eq!(replaced(&[picture]), 0);
   assert_eq!(
@@ -5844,6 +5849,11 @@ fn a_records_aps_a_packet_replaces_is_named_by_type_and_identifier() {
     1 << 3,
     "a suffix APS"
   );
+  assert_eq!(
+    replaced(&[picture, &aps(18, 0, 3, 0x11)]),
+    0,
+    "a suffix APS of the record's content"
+  );
   assert_eq!(replaced(&[&aps(17, 1, 0, 0x23)]), 1 << 32, "LMCS's");
   assert_eq!(
     replaced(&[&aps(17, 0, 3, 0x12), &aps(17, 1, 0, 0x23)]),
@@ -5853,8 +5863,45 @@ fn a_records_aps_a_packet_replaces_is_named_by_type_and_identifier() {
   assert_eq!(replaced(&[&aps(17, 2, 3, 0x12)]), 0, "another type");
   assert_eq!(replaced(&[&aps(17, 7, 3, 0x12)]), 0, "a reserved type");
   assert_eq!(
-    nal::stated_aps_replaced(&[], &start_coded(&[&aps(17, 0, 3, 0x12)])),
+    nal::stated_aps_replaced(&[], 0, &start_coded(&[&aps(17, 0, 3, 0x12)])),
     0
+  );
+  // Replaced before: restored by the record's content, prefix or suffix;
+  // kept by another content, or by none.
+  let both = 1 << 3 | 1 << 32;
+  assert_eq!(after(both, &[picture]), both, "kept");
+  assert_eq!(
+    after(both, &[&aps(17, 0, 3, 0x11), picture]),
+    1 << 32,
+    "restored, the other kept"
+  );
+  assert_eq!(
+    after(1 << 3, &[picture, &aps(18, 0, 3, 0x11)]),
+    0,
+    "restored by a suffix APS"
+  );
+  assert_eq!(
+    after(1 << 3, &[&aps(17, 0, 3, 0x13), picture]),
+    1 << 3,
+    "replaced again"
+  );
+  assert_eq!(
+    after(1 << 3, &[&aps(17, 0, 4, 0x11), &aps(17, 2, 3, 0x11)]),
+    1 << 3,
+    "another identifier or type of the record's content"
+  );
+  assert_eq!(
+    after(0, &[&aps(17, 0, 3, 0x12), picture, &aps(18, 0, 3, 0x11)]),
+    0,
+    "replaced, then restored"
+  );
+  assert_eq!(
+    after(
+      1 << 3,
+      &[&aps(17, 0, 3, 0x11), picture, &aps(18, 0, 3, 0x12)]
+    ),
+    1 << 3,
+    "restored, then replaced"
   );
 }
 

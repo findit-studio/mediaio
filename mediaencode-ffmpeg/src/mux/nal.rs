@@ -299,9 +299,9 @@ impl Record<'_> {
     aps.into_iter().flatten()
   }
 
-  /// [`aps_replaced`] of [`Self::in_band`]'s units.
+  /// [`aps_replaced`] of [`Self::in_band`]'s units, none replaced before.
   pub(super) fn aps_replaced(&self, bytes: &[u8]) -> u128 {
-    aps_replaced(bytes, || self.in_band())
+    aps_replaced(0, bytes, || self.in_band())
   }
 
   /// The bytes [`Self::in_band`]'s units take in a sample, each behind its
@@ -401,11 +401,16 @@ pub(super) fn rewritten_len(bytes: &[u8], kept: Kept) -> u64 {
 }
 
 /// The key of a VVC APS, prefix or suffix (types 17 and 18): its
-/// `aps_params_type` `t` and `aps_adaptation_parameter_set_id` `i`, the
-/// byte after its header (H.266, 7.3.2.6), at `t * 32 + i` — the two
-/// spaces of identifiers apart by type, and one space of prefix and suffix
-/// APSs (7.4.3.5). `None` of any other unit, and of a reserved type, which
-/// decoders ignore (7.4.3.5): at most 95, a bit of a `u128`.
+/// `aps_params_type` `t` and `aps_adaptation_parameter_set_id` `i`, the byte
+/// after its header (H.266, 7.3.2.6), at `t * 32 + i` — the two spaces of
+/// identifiers apart by type, and one space of prefix and suffix APSs
+/// (7.4.3.5). `None` of any other unit, and of a reserved type, above 2, which
+/// no conforming stream holds and decoders ignore (7.4.3.5): at most 95, a bit
+/// of a `u128`, which could not key the eight types three bits name. A record's
+/// APS of a reserved type is so copied whatever a packet holds ([`copied`]),
+/// and a picture unit may then hold two of one type and identifier of
+/// different content (Claude's review of 33d2977, 31) — of a type no decoder
+/// reads.
 fn aps_key(unit: &[u8]) -> Option<u32> {
   let kind = unit.get(1)? >> 3;
   let first = *unit.get(2)?;
@@ -445,21 +450,31 @@ where
     .sum()
 }
 
-/// The record's APSs `held` that the Annex B packet `bytes` replaces in
-/// band: an APS, prefix or suffix, of one's key ([`aps_key`]) whose bytes
-/// differ, a bit each. A copy of the record's put before a later IRAP
-/// picture would undo such a replacement for the pictures after it, which
-/// a decoder that reads on from before holds otherwise
-/// ([`write_prefixed`]): of that key alone, the others copied still.
-/// Nothing is allocated.
-fn aps_replaced<'a, I>(bytes: &[u8], held: impl Fn() -> I) -> u128
+/// The record's APSs `held` that stand replaced in band after the Annex B
+/// packet `bytes`, those of `before` replaced before it, a bit each: the
+/// packet's APSs, prefix or suffix, taken in order, each of one's key
+/// ([`aps_key`]) — one whose content, the bytes after its 2-byte header (H.266,
+/// 7.3.1.1), differs from the record's replaces it; one whose content is the
+/// record's restores it (Claude's review of 33d2977, O1), as a suffix APS of
+/// the record's content does too, prefix and suffix APSs sharing one space of
+/// identifiers (7.4.3.5). A copy of the record's put before a later IRAP
+/// picture would undo a replacement for the pictures after it, which a decoder
+/// that reads on from before holds otherwise ([`write_prefixed`]): of that key
+/// alone, the others copied still; once restored, the copy is the content in
+/// use again, and is written. Nothing is allocated.
+fn aps_replaced<'a, I>(before: u128, bytes: &[u8], held: impl Fn() -> I) -> u128
 where
   I: Iterator<Item = &'a [u8]>,
 {
   annexb::units(bytes)
     .filter_map(|unit| Some((aps_key(unit)?, unit)))
-    .filter(|&(at, unit)| held().any(|held| aps_key(held) == Some(at) && held != unit))
-    .fold(0, |replaced, (at, _)| replaced | 1 << at)
+    .fold(before, |replaced, (at, unit)| {
+      match held().find(|held| aps_key(held) == Some(at)) {
+        Some(held) if held.get(2..) == unit.get(2..) => replaced & !(1 << at),
+        Some(_) => replaced | 1 << at,
+        None => replaced,
+      }
+    })
 }
 
 /// The in-band units `stated`, each behind its 4-byte length
@@ -476,9 +491,9 @@ fn stated_units(stated: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// [`aps_replaced`] of the in-band units `stated`
-/// ([`Record::write_in_band`]).
-pub(super) fn stated_aps_replaced(stated: &[u8], bytes: &[u8]) -> u128 {
-  aps_replaced(bytes, || stated_units(stated))
+/// ([`Record::write_in_band`]), those of `before` replaced before.
+pub(super) fn stated_aps_replaced(stated: &[u8], before: u128, bytes: &[u8]) -> u128 {
+  aps_replaced(before, bytes, || stated_units(stated))
 }
 
 /// [`Record::in_band_len`] of the in-band units `stated`.

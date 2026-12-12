@@ -119,19 +119,26 @@ crate moves only when it changes.
   with its new extradata, or the old sequence's next, its sets repeated
   or its configuration brought as new extradata where its encoder writes
   its sets once. An IRAP picture of no sets, or of some of those it
-  reads, is refused under the same name (L266). FFmpeg's conversion
-  keeps them in `avc1`'s and `vvc1`'s samples and drops every one by its type under `hvc1`, a
-  changed one lost and the pictures after it decoded by the description's.
+  reads, is refused under the same name, as is any picture that opens
+  nothing, the description's own sets before it or not (L266). FFmpeg's
+  conversion keeps them in `avc1`'s and `vvc1`'s samples and drops every
+  one by its type under `hvc1`, a changed one lost and the pictures after
+  it decoded by the description's.
   `avc3`, `hev1`, `vvi1`, Matroska and FLV keep them in band; FLV's VVC
   record no longer declares its arrays complete. VVC's prefix APSs, which
   `vvcC` now holds and FFmpeg's decoder reads in band alone
   (`vvc/dec.c` 1280–1284), are also written in band, in MP4, Matroska
   and FLV alike, before the first picture under each record and every
-  IRAP picture after it — after the AUD and OPI its access unit opens on
-  (H.266, 7.4.2.4.3) — key by key, a key being `aps_params_type` and
-  identifier: each APS is copied unless the picture holds a prefix APS of
-  its key, or, at a later IRAP picture, a packet has replaced its key in
-  band before; the other keys are copied still (L271, L272). The copy is said at the first packet written with one
+  IRAP picture after it, and every GDR picture by H.266's reading alone
+  (untested: no GDR stream is at hand) — after the AUD and OPI its access
+  unit opens on (H.266, 7.4.2.4.3) — key by key, a key being
+  `aps_params_type` and identifier: each APS is copied unless the picture
+  holds a prefix APS of its key, or, at a later IRAP picture, a packet has
+  replaced its key in band before; the other keys are copied still (L271,
+  L272). A key a later packet brings the record's content of again,
+  prefix or suffix, is copied again (L274). An APS of a reserved type,
+  which decoders ignore, is copied whatever the packet holds. The copy is
+  said at the first packet written with one
   (`Rewrite::ParameterSetsInBand`; L260, L267, L269), no longer at open,
   where a stream whose pictures hold their own APSs has none. FLV's tag
   counts the copy within its 24-bit size (`PayloadRule::TagSize`; L273).
