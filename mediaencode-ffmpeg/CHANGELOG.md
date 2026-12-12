@@ -133,11 +133,15 @@ crate moves only when it changes.
   (untested: no GDR stream is at hand) — after the AUD and OPI its access
   unit opens on (H.266, 7.4.2.4.3) — key by key, a key being
   `aps_params_type` and identifier: each APS is copied unless the picture
-  holds a prefix APS of its key, or, at a later IRAP picture, a packet has
-  replaced its key in band before; the other keys are copied still (L271,
-  L272). A key a later packet brings the record's content of again,
-  prefix or suffix, is copied again (L274). An APS of a reserved type,
-  which decoders ignore, is copied whatever the packet holds. The copy is
+  holds a prefix APS of its key, or, at a later IRAP picture, a packet
+  before it has replaced its key in band — the packet's own APSs, a
+  suffix APS among them, take effect after its picture (L274); the other
+  keys are copied still (L271, L272). A key a later packet brings the
+  record's content of again, prefix or suffix, is copied again (L274),
+  an APS whose `nuh_reserved_zero_bit` is 1 counting as the APS it names,
+  as FFmpeg reads it; a new record restarts the replaced keys (L269). An
+  APS of a reserved type, which decoders ignore, is copied whatever the
+  packet holds. The copy is
   said at the first packet written with one
   (`Rewrite::ParameterSetsInBand`; L260, L267, L269), no longer at open,
   where a stream whose pictures hold their own APSs has none. FLV's tag

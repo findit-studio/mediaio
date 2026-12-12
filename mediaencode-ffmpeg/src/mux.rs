@@ -4026,21 +4026,27 @@ pub enum Rewrite {
   /// still (Claude's review of 9672356, 26; L271, L272). A key a later packet
   /// brings the record's content of again, prefix or suffix, is restored, and
   /// copied again from the next IRAP picture (Claude's review of 33d2977, O1;
-  /// L274). While a key stands replaced, a reader that seeks to an IRAP picture
-  /// has the record's older bytes of it only where it reads the record's APSs:
-  /// FFmpeg's decoder reads none of them, so that it has no APS of that key,
-  /// and fails there until an IRAP picture that carries one — as of the Annex B
-  /// source, which is no more seekable there (Claude's review of 33d2977, 30).
-  /// An APS of a reserved `aps_params_type`, above 2, is copied at each such
-  /// picture whatever the packet holds: no conforming stream holds one and
-  /// decoders ignore it (H.266, 7.4.3.5), and the 128 bits a copy is keyed by
-  /// hold the three types H.266 defines, not the eight three bits may name — so
-  /// that a picture unit may then hold two of one type and identifier of
-  /// different content (Claude's review of 33d2977, 31). The sample grows by
-  /// them, which `vvc1` and `vvi1` allow (their APS arrays are not declared
-  /// complete). Reported at the first packet written with a copy, once a track:
-  /// of a stream whose pictures each hold their own, never (Claude's review of
-  /// 9672356, 28).
+  /// L274) — an APS whose `nuh_reserved_zero_bit` is 1 among them, which H.266
+  /// has a decoder ignore (7.4.2.2) and FFmpeg reads as the APS it names
+  /// (`h2645_parse.c` 402–425): followed as FFmpeg reads it, so that its whole
+  /// read stays the raw stream's and its seek finds the copy (Claude's review
+  /// of 9a8979a, 34). A packet's own APSs take effect after its picture: the
+  /// copy before an IRAP picture is judged by the keys replaced before its
+  /// packet (Claude's review of 9a8979a, 33; L274). While a key stands
+  /// replaced, a reader that seeks to an IRAP picture has the record's older
+  /// bytes of it only where it reads the record's APSs: FFmpeg's decoder reads
+  /// none of them, so that it has no APS of that key, and fails there until an
+  /// IRAP picture that carries one — as of the Annex B source, which is no more
+  /// seekable there (Claude's review of 33d2977, 30). An APS of a reserved
+  /// `aps_params_type`, above 2, is copied at each such picture whatever the
+  /// packet holds: no conforming stream holds one and decoders ignore it
+  /// (H.266, 7.4.3.5), and the 128 bits a copy is keyed by hold the three types
+  /// H.266 defines, not the eight three bits may name — so that a picture unit
+  /// may then hold two of one type and identifier of different content
+  /// (Claude's review of 33d2977, 31). The sample grows by them, which `vvc1`
+  /// and `vvi1` allow (their APS arrays are not declared complete). Reported at
+  /// the first packet written with a copy, once a track: of a stream whose
+  /// pictures each hold their own, never (Claude's review of 9672356, 28).
   ParameterSetsInBand,
   /// An HEVC configuration whose record this muxer makes (#94) states a
   /// `min_spatial_segmentation_idc` past the 4095 H.265 allows (E.3.1): the
@@ -7830,7 +7836,10 @@ enum Prefix {
 /// ([`nal::own_aps`]), and at an IRAP picture but one a packet has
 /// replaced in band before ([`TrackState::aps_replaced`]), whose copy
 /// would undo the replacement for a reader that reads on — key by key, the
-/// others copied still (Claude's review of 9672356, 26; L271). None where
+/// others copied still (Claude's review of 9672356, 26; L271). Replaced
+/// before this packet: its own APSs, a suffix APS among them, take effect
+/// after its picture, which reads the key as the packets before left it
+/// (H.266, 7.4.3.5, NOTE 3; Claude's review of 9a8979a, 33; L274). None where
 /// none is left. Every route whose records are this muxer's — MP4,
 /// Matroska and FLV — writes them (16; L260).
 fn in_band_prefix(brought: bool, new_len: u64, state: &TrackState, bytes: &[u8]) -> (Prefix, u64) {
@@ -7857,9 +7866,11 @@ fn in_band_prefix(brought: bool, new_len: u64, state: &TrackState, bytes: &[u8])
 /// The in-band units of the record in use that stand replaced in band after
 /// a packet of `bytes` ([`TrackState::aps_replaced`]): of the record it
 /// brings, where it brings one (`brought`, its replacements `new`), those
-/// alone; else the record in use's, those replaced before taken on — a
-/// key the packet brings the record's content of restored (the review of
-/// 33d2977, O1; [`nal::stated_aps_replaced`]).
+/// alone, none of the record before it inherited, its keys restarted
+/// (Claude's review of 9a8979a, O1m; L269); else the record in use's,
+/// those replaced before taken on — a key the packet brings the record's
+/// content of restored (the review of 33d2977, O1;
+/// [`nal::stated_aps_replaced`]).
 fn aps_replaced(brought: bool, new: u128, state: &TrackState, bytes: &[u8]) -> u128 {
   if brought {
     new

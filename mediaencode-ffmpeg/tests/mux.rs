@@ -29726,11 +29726,22 @@ fn l268_avc1s_samples_hold_no_sps_extension() {
 /// pictures thrice. Matroska
 /// ignores a packet's new extradata of VVC (`mkv_check_new_extra_data`,
 /// `matroskaenc.c` 3114–3118), as it did.
+/// A new record restarts the keys a packet replaced under the one before it
+/// (Claude's review of 9a8979a, O1m: its `review7_new_record_resets`): the
+/// stream thrice over, its first packet bringing the SPS, the PPS and the
+/// APS 7, its fourth picture replacing APS 7 in band with VVenC's other
+/// stream's, its second IDR bringing a second record, of APS 7 and APS 6,
+/// and holding both itself: the copy of APS 7 before the first IDR, the
+/// second's own APSs 7 and 6, and the copies of both before the third,
+/// whose pictures FFmpeg's decoder makes whole as the raw stream's and
+/// fresh from the third IDR.
 ///
 /// PLANT: the new record's APS never in band: no picture; the record in
 /// use left the stated one: no APS before the second IDR; the new
 /// record's copied whatever the picture holds: two APSs of one key in one
-/// sample, the packet built short of its copy.
+/// sample, the packet built short of its copy; a new record inheriting
+/// the keys replaced before it (O1m): no APS 7 before the third IDR, no
+/// picture from it.
 #[cfg(feature = "test-support")]
 #[test]
 fn l269_a_new_records_apss_are_written_before_the_picture_that_brings_it() {
@@ -29826,6 +29837,90 @@ fn l269_a_new_records_apss_are_written_before_the_picture_that_brings_it() {
         back.pictures,
         [&expected[..], &expected[..], &expected[..]].concat(),
         "{road}: the source's pictures thrice"
+      );
+    }
+  }
+  // A new record restarts the replaced keys (O1m): the raw stream holds
+  // the first record, VVenC's other stream's APS 7 before the fourth
+  // picture, and what the second record holds before the second IDR.
+  let mut other_seven = six.clone();
+  other_seven[2] = 7;
+  let pictures = &all[3..];
+  let (second, third) = (pictures.len(), 2 * pictures.len());
+  let access_unit = |index: usize| -> Vec<&[u8]> {
+    match index {
+      3 => vec![&other_seven[..], pictures[index % second]],
+      _ if index == second => vec![seven, &six[..], pictures[0]],
+      _ => vec![pictures[index % second]],
+    }
+  };
+  let mut raw: Vec<&[u8]> = all[..3].to_vec();
+  for index in 0..3 * second {
+    raw.extend(access_unit(index));
+  }
+  let restart = output(&corpus, "l269-restart.266");
+  std::fs::write(&restart, start_coded(&raw)).expect("the raw stream");
+  let expected = read_back(&restart).map(|back| back.pictures);
+  if let Some(expected) = &expected {
+    assert_eq!(expected.len(), 3 * second, "the premise: decoded");
+  }
+  for (road, container, tag, _) in roads(VVC) {
+    if road == "mkv" {
+      continue;
+    }
+    let target = output(&corpus, &format!("l269-restart.{road}"));
+    let mut muxer = muxer_into(
+      &target,
+      container,
+      vec![restated(&row, VVC, &stated, tag, None)],
+    );
+    for index in 0..3 * second {
+      let flags = if index % second == 0 {
+        PacketFlags::KEY
+      } else {
+        PacketFlags::empty()
+      };
+      let mut packet =
+        video_holding(&frames[0], &start_coded(&access_unit(index))).with_flags(flags);
+      if index == 0 {
+        packet.extra_mut().set_side_data(vec![side(NEW, &brought)]);
+      } else if index == second {
+        packet.extra_mut().set_side_data(vec![side(NEW, &again)]);
+      }
+      let at = 40 * index as i64;
+      wrote(
+        muxer.write_video(video_at(&packet, Some(at), at)),
+        "a picture of the restarted stream",
+      );
+    }
+    muxer.finish().expect("finished");
+    if let Some(expected) = &expected {
+      if let Some(back) = read_back(&target) {
+        assert_eq!(
+          &back.pictures, expected,
+          "{road}: the raw stream's pictures"
+        );
+      }
+      if let Some(back) = read_back_from(&target, Some(40_000 * third as i64)) {
+        assert_eq!(
+          back.pictures,
+          expected[third..],
+          "{road}: from the third IDR, the raw stream's pictures"
+        );
+      }
+    }
+    let samples = packets_of_track(&target, 0);
+    assert_eq!(samples.len(), 3 * second, "{road}: every picture");
+    assert_eq!(
+      sample_apss(&samples[0]),
+      [(7, seven)],
+      "{road}: the first record's APS 7 before the first IDR"
+    );
+    for at in [second, third] {
+      assert_eq!(
+        sample_apss(&samples[at]),
+        [(7, seven), (6, &six[..])],
+        "{road}: the second record's APSs 7 and 6 before the IDR at {at}"
       );
     }
   }
@@ -30325,11 +30420,23 @@ fn l273_flvs_tag_holds_the_copy_of_a_records_apss_within_its_size() {
 /// IDR picture alone, the pictures whole as the raw stream's. Of 33d2977's
 /// files, whose replaced key no packet restored, FFmpeg's decoder made no
 /// picture from the second IDR.
+/// A packet's own suffix APS takes effect after its picture, which reads the
+/// key as the packets before it left it (H.266, 7.4.3.5, NOTE 3), so that the
+/// copy before an IRAP picture is judged by the keys replaced before its
+/// packet (Claude's review of 9a8979a, 33): the second IDR's own suffix APS 7
+/// of the record's content, after the fourth picture's replacement, no copy
+/// before it and one before the third, whose pictures read back whole and
+/// fresh from the third; the first IDR's own suffix APS 7 of other content,
+/// the copy before it and before neither later IDR, whole; the second IDR's
+/// own, the copy before the first two, whole and fresh from the second.
 ///
 /// PLANT: a key never restored: no picture from the second IDR; restored
 /// by any APS of its key: the replacement undone, the pictures after the
 /// second IDR not the raw stream's; restored only by a unit of the
-/// record's bytes: the suffix APS not, no picture from the second IDR.
+/// record's bytes: the suffix APS not, no picture from the second IDR;
+/// the copy judged by the keys after its packet (O1l): the second IDR's
+/// pictures read with the record's APS where the raw stream's read
+/// another, no picture of the first, none from the second.
 #[cfg(feature = "test-support")]
 #[test]
 fn l274_a_key_restored_to_the_records_content_is_copied_again() {
@@ -30341,6 +30448,8 @@ fn l274_a_key_restored_to_the_records_content_is_copied_again() {
     other[2] = 7;
     let mut suffix = seven.to_vec();
     suffix[1] = 18 << 3 | (seven[1] & 0x07);
+    let mut other_suffix = other.clone();
+    other_suffix[1] = 18 << 3 | (other[1] & 0x07);
     let copied = || vec![(7, seven.to_vec())];
     vec![
       KeyCase {
@@ -30354,9 +30463,33 @@ fn l274_a_key_restored_to_the_records_content_is_copied_again() {
       KeyCase {
         case: "restored-by-a-suffix",
         record: vec![seven.to_vec()],
-        brought: vec![(3, other.clone()), (5, suffix)],
+        brought: vec![(3, other.clone()), (5, suffix.clone())],
         idr: vec![copied(), copied(), copied()],
         seek: &[1, 2],
+        said: true,
+      },
+      KeyCase {
+        case: "restored-by-an-irap-suffix",
+        record: vec![seven.to_vec()],
+        brought: vec![(3, other.clone()), (second, suffix)],
+        idr: vec![copied(), vec![], copied()],
+        seek: &[2],
+        said: true,
+      },
+      KeyCase {
+        case: "replaced-by-the-first-suffix",
+        record: vec![seven.to_vec()],
+        brought: vec![(0, other_suffix.clone())],
+        idr: vec![copied(), vec![], vec![]],
+        seek: &[],
+        said: true,
+      },
+      KeyCase {
+        case: "replaced-by-an-irap-suffix",
+        record: vec![seven.to_vec()],
+        brought: vec![(second, other_suffix)],
+        idr: vec![copied(), copied(), vec![]],
+        seek: &[1],
         said: true,
       },
       KeyCase {

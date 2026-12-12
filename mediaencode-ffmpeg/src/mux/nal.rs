@@ -408,9 +408,16 @@ pub(super) fn rewritten_len(bytes: &[u8], kept: Kept) -> u64 {
 /// no conforming stream holds and decoders ignore (7.4.3.5): at most 95, a bit
 /// of a `u128`, which could not key the eight types three bits name. A record's
 /// APS of a reserved type is so copied whatever a packet holds ([`copied`]),
-/// and a picture unit may then hold two of one type and identifier of
-/// different content (Claude's review of 33d2977, 31) — of a type no decoder
-/// reads.
+/// and a picture unit may then hold two of one type and identifier of different
+/// content (Claude's review of 33d2977, 31) — of a type no decoder reads. The
+/// first header byte is not read: an APS whose `nuh_reserved_zero_bit` is 1,
+/// which H.266 has a decoder "ignore (i.e. remove from the bitstream and
+/// discard)" (7.4.2.2), is the APS it names, as FFmpeg reads it — its parser
+/// skips the bit and decodes the unit (`h2645_parse.c` 402–425 in FFmpeg 9.0.2)
+/// — and so replaces or restores a key ([`aps_replaced`]; Claude's review of
+/// 9a8979a, 34): FFmpeg's whole read is then the raw stream's, and its read
+/// from a later IRAP picture finds the copy the unit restored, where taking it
+/// for no APS would leave that picture's reader none.
 fn aps_key(unit: &[u8]) -> Option<u32> {
   let kind = unit.get(1)? >> 3;
   let first = *unit.get(2)?;
@@ -461,7 +468,9 @@ where
 /// picture would undo a replacement for the pictures after it, which a decoder
 /// that reads on from before holds otherwise ([`write_prefixed`]): of that key
 /// alone, the others copied still; once restored, the copy is the content in
-/// use again, and is written. Nothing is allocated.
+/// use again, and is written. An APS whose `nuh_reserved_zero_bit` is 1 counts
+/// as the APS it names, as FFmpeg reads it ([`aps_key`]; Claude's review of
+/// 9a8979a, 34). Nothing is allocated.
 fn aps_replaced<'a, I>(before: u128, bytes: &[u8], held: impl Fn() -> I) -> u128
 where
   I: Iterator<Item = &'a [u8]>,
