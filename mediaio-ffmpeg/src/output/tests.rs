@@ -1586,6 +1586,12 @@ const ALLOCATION_CHILD: &str = "MEDIAIO_FFMPEG_OUTPUT_ALLOCATION_CHILD";
 ///   language's copy (`av_dict_set`): the context failed, libavformat's
 ///   error kept and answered again at the hand-back, nothing asked of the
 ///   sink;
+/// - a stream's extradata written anew refused
+///   (`write_stream_extradata`), and a packet written in place
+///   (`OutputPacket::VideoWritten`; findit-studio/mediaio#94): refused
+///   before anything is touched, the context as it was — the stream
+///   holding the configuration it held, the next packet written — and the
+///   file written of both;
 /// - a chapter's own allocation refused, and its title's copy: refused,
 ///   the context as it was, still being built; the chapters' array's
 ///   growth refused, at the fifth chapter (`av_dynarray_add_nofree`, each
@@ -1688,6 +1694,82 @@ fn allocation_failures_in_a_process_of_their_own() {
       assert_eq!(reached(&tally), (0, 0), "{what}, {road}: nothing asked");
     }
   }
+
+  // A stream's extradata written anew: refused before the stream is
+  // touched, the context still being built and the stream holding what it
+  // held — which the file is then written of.
+  let stated = b"the configuration the stream was added with";
+  let mut output = Output::open(Cursor::new(Vec::new()), "matroska").expect("open");
+  let stream = output
+    .add_stream(&StreamSpec::new(&ticket, millis()).with_extradata(Some(stated)))
+    .expect("a stream");
+  let called = std::cell::Cell::new(false);
+  let write = |room: &mut [u8]| {
+    called.set(true);
+    room.fill(0x5A);
+    true
+  };
+  capped(200_000);
+  let written = output.write_stream_extradata(stream, InPlace::new(300_000, &write));
+  uncapped();
+  assert!(
+    matches!(written, Err(OutputError::Ffmpeg(code)) if code == enomem),
+    "the extradata written anew: {written:?}"
+  );
+  assert!(!called.get(), "no room, and nothing written");
+  assert_eq!(output.phase(), OutputPhase::Building, "as it was");
+  assert_eq!(
+    output.stream_codec(stream).expect("the codec").extradata(),
+    stated,
+    "the stream holds what it held"
+  );
+  output.write_header().expect("the header");
+
+  // A packet written in place: its one allocation refused, nothing handed
+  // to libavformat, the context writing still — and the next packet
+  // written.
+  let payload = vec![0x5A_u8; 300_000];
+  let fill = |room: &mut [u8]| {
+    room.copy_from_slice(&payload[..room.len()]);
+    true
+  };
+  let video = VideoPacket::new(
+    FfmpegBytes::copy_from_slice(b"its own"),
+    VideoPacketExtra::new(0),
+  );
+  let in_place = |len: usize| OutputPacket::VideoWritten {
+    packet: &video,
+    payload: InPlace::new(len, &fill),
+    new_extradata: None,
+  };
+  capped(200_000);
+  let refused = output.write_packet::<crate::Owned>(
+    stream,
+    in_place(300_000),
+    times(0),
+    PacketLimits::default(),
+  );
+  uncapped();
+  assert!(
+    matches!(
+      refused,
+      Err(OutputError::Build(PacketBuildError::Ffmpeg(code))) if code == enomem
+    ),
+    "the packet's allocation: {refused:?}"
+  );
+  assert_eq!(output.phase(), OutputPhase::Writing, "as it was");
+  output
+    .write_packet::<crate::Owned>(stream, in_place(16), times(0), PacketLimits::default())
+    .expect("the next packet");
+  output.write_trailer().expect("the trailer");
+  let bytes = output.into_sink().expect("the sink back").into_inner();
+  let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+  assert!(
+    holds(stated),
+    "the file written of the stated configuration"
+  );
+  assert!(holds(&[0x5A; 16]), "and of the packet written");
+  assert!(!holds(&[0x5A; 17]), "and of nothing of the one refused");
 
   // A chapter's own allocation, its title's copy, and the array's growth.
   let sink = Tallied::default();
@@ -2187,4 +2269,155 @@ fn the_write_hook_runs_around_each_packets_take() {
     *calls.lock().expect("the calls"),
     vec![true, false, true, false, true, false]
   );
+}
+
+/// **A stream's extradata written anew takes the place of the one it was
+/// added with, whole or not at all** (findit-studio/mediaio#94). The muxer
+/// makes a track's configuration record of the Annex B it states, and
+/// writes it once into the stream ([`Output::write_stream_extradata`]): the
+/// room is the record's size, zeroed, handed to the writer once; a writer
+/// that does not fill it, a stream not in the context, and a context past
+/// its building each leave the stream holding what it held; and the file's
+/// header is written of the new bytes.
+///
+/// PLANT: the room attached before its writer has answered.
+#[test]
+fn a_streams_extradata_written_anew_is_whole_or_not_at_all() {
+  ffmpeg_next::init().expect("ffmpeg init");
+  let ticket = subrip();
+  let stated = b"the configuration the stream was added with";
+  let anew = b"the record made of it";
+  let mut output = Output::open(Cursor::new(Vec::new()), "matroska").expect("open");
+  let stream = output
+    .add_stream(&StreamSpec::new(&ticket, millis()).with_extradata(Some(stated)))
+    .expect("a stream");
+  let held = |output: &Output<Cursor<Vec<u8>>>| {
+    output
+      .stream_codec(stream)
+      .expect("the codec")
+      .extradata()
+      .to_vec()
+  };
+  assert_eq!(held(&output), stated);
+
+  // A writer that writes and answers no: the stream as it was.
+  let unfilled = |room: &mut [u8]| {
+    room.fill(0xEE);
+    false
+  };
+  let refused = output.write_stream_extradata(stream, InPlace::new(anew.len(), &unfilled));
+  assert!(
+    matches!(refused, Err(OutputError::Ffmpeg(ffmpeg_next::Error::Bug))),
+    "{refused:?}"
+  );
+  assert_eq!(held(&output), stated, "not written, the stream as it was");
+  assert_eq!(output.phase(), OutputPhase::Building);
+  // A stream not in the context, asked before any room is made.
+  let rooms = std::cell::RefCell::new(Vec::new());
+  let write = |room: &mut [u8]| {
+    rooms
+      .borrow_mut()
+      .push((room.len(), room.iter().all(|&byte| byte == 0)));
+    room.copy_from_slice(anew);
+    true
+  };
+  let absent = output.write_stream_extradata(stream + 1, InPlace::new(anew.len(), &write));
+  assert!(
+    matches!(absent, Err(OutputError::NoSuchStream { stream: asked }) if asked == stream + 1),
+    "{absent:?}"
+  );
+  assert!(rooms.borrow().is_empty(), "no room made");
+
+  output
+    .write_stream_extradata(stream, InPlace::new(anew.len(), &write))
+    .expect("written");
+  assert_eq!(
+    *rooms.borrow(),
+    [(anew.len(), true)],
+    "the room the record's, zeroed, handed over once"
+  );
+  assert_eq!(held(&output), anew);
+  // SAFETY: the stream is live and its `codecpar` its own; the extradata
+  // is the allocation just attached, its padding past its size.
+  let padding = unsafe {
+    let par = (*output.stream(stream).expect("the stream")).codecpar;
+    core::slice::from_raw_parts((*par).extradata.add(anew.len()), PADDING)
+  };
+  assert!(padding.iter().all(|&byte| byte == 0), "the padding zeroed");
+
+  output.write_header().expect("the header");
+  let late = output.write_stream_extradata(stream, InPlace::new(anew.len(), &write));
+  assert!(
+    matches!(
+      late,
+      Err(OutputError::OutOfOrder {
+        call: OutputCall::StreamExtradata,
+        phase: OutputPhase::Writing
+      })
+    ),
+    "{late:?}"
+  );
+  output.write_trailer().expect("the trailer");
+  let bytes = output.into_sink().expect("the sink back").into_inner();
+  let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+  assert!(holds(anew), "the header written of the record");
+  assert!(!holds(stated), "and not of what the stream was added with");
+}
+
+/// **A video packet written in place reaches libavformat as the bytes its
+/// caller wrote** (findit-studio/mediaio#94): into a raw H.264 file, which
+/// is its packets and nothing else — the packet's own bytes not among
+/// them, and untouched.
+#[test]
+fn a_video_packet_written_in_place_reaches_libavformat_as_written() {
+  ffmpeg_next::init().expect("ffmpeg init");
+  let mut parameters = ffmpeg_next::codec::Parameters::new();
+  // SAFETY: `Parameters::new` allocated a live `AVCodecParameters` (it is
+  // checked non-null first) that nothing else holds; the enums are written
+  // as the integers they are stored as, the picture's size plain fields.
+  unsafe {
+    let par = parameters.as_mut_ptr();
+    assert!(!par.is_null(), "avcodec_parameters_alloc");
+    write_unaligned(
+      addr_of_mut!((*par).codec_type).cast::<i32>(),
+      ffmpeg_next::ffi::AVMediaType::AVMEDIA_TYPE_VIDEO as i32,
+    );
+    write_unaligned(
+      addr_of_mut!((*par).codec_id).cast::<i32>(),
+      CodecId::H264.raw(),
+    );
+    (*par).width = 64;
+    (*par).height = 64;
+  }
+  let ticket = CodecTicket::mirror(&parameters, 0, 1 << 20).expect("a ticket");
+  let mut output = Output::open(Cursor::new(Vec::new()), "h264").expect("open");
+  let stream = output
+    .add_stream(&StreamSpec::new(&ticket, millis()))
+    .expect("a stream");
+  output.write_header().expect("the header");
+  let own = [0_u8, 0, 1, 0x65, 0x88, 0x84];
+  let written = [0_u8, 0, 0, 3, 0x65, 0x88, 0x84];
+  let packet = VideoPacket::new(FfmpegBytes::copy_from_slice(&own), VideoPacketExtra::new(0))
+    .with_pts(Some(ms(0)))
+    .with_dts(Some(ms(0)));
+  let write = |room: &mut [u8]| {
+    room.copy_from_slice(&written);
+    true
+  };
+  output
+    .write_packet::<crate::Owned>(
+      stream,
+      OutputPacket::VideoWritten {
+        packet: &packet,
+        payload: InPlace::new(written.len(), &write),
+        new_extradata: None,
+      },
+      times(0),
+      PacketLimits::default(),
+    )
+    .expect("a packet written in place");
+  output.write_trailer().expect("the trailer");
+  let bytes = output.into_sink().expect("the sink back").into_inner();
+  assert_eq!(bytes, written, "the bytes written, and no others");
+  assert_eq!(packet.data().as_ref(), own, "the caller's bytes untouched");
 }

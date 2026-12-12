@@ -1561,6 +1561,54 @@ fn muxer_into(
   .0
 }
 
+/// A muxer for `container` into `target`, over `table`, libavformat left
+/// its own conversion of an Annex B stream (the open's hook): the road
+/// every release before findit-studio/mediaio#94 took, and the one a track
+/// left to libavformat takes still.
+#[cfg(feature = "test-support")]
+fn muxer_converting(
+  target: &Path,
+  container: ContainerName,
+  table: Vec<TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket>>,
+) -> FfmpegOwnedMuxer<File> {
+  FfmpegOwnedMuxer::open_hooked(
+    File::create(target).expect("create"),
+    container,
+    table,
+    &[],
+    MuxOptions::new(),
+    mediaencode_ffmpeg::mux::OpenHooks::default().with_ffmpeg_conversion(),
+  )
+  .expect("open")
+  .0
+}
+
+/// A muxer for `container` into `target`, over `table`, as `options` say,
+/// libavformat left its own conversion of an Annex B stream (the open's
+/// hook), and its report: the road a law of FFmpeg's conversion holds —
+/// FLV's `extract_extradata` of an H.264, HEVC or VVC track of no
+/// configuration, which this muxer refuses at open where it makes the
+/// track's records ([`MuxOpenError::ConfigurationMissing`];
+/// findit-studio/mediaio#94), and the buffers libavformat rewrites a packet
+/// in, which a packet this muxer rewrites never meets.
+#[cfg(feature = "test-support")]
+fn converting_with(
+  target: &Path,
+  container: ContainerName,
+  table: Vec<TrackDescription<Ffmpeg, FfmpegBytes, CodecTicket>>,
+  options: MuxOptions,
+) -> (FfmpegOwnedMuxer<File>, mediaencode_ffmpeg::MuxReport) {
+  FfmpegOwnedMuxer::open_hooked(
+    File::create(target).expect("create"),
+    container,
+    table,
+    &[],
+    options,
+    mediaencode_ffmpeg::mux::OpenHooks::default().with_ffmpeg_conversion(),
+  )
+  .expect("open")
+}
+
 /// A muxer for `container` into `target`, over `table`, as `options` say.
 fn muxer_with(
   target: &Path,
@@ -3756,7 +3804,15 @@ fn l40_hdr_metadata_reaches_matroska_only_whole() {
     .write_video(with(2, Vec::new()))
     .map_err(|error| error.map_packet(drop))
     .expect("a packet");
-  assert!(muxer.report().is_empty(), "{:?}", muxer.report());
+  // The decode times Matroska writes none of, its blocks holding the
+  // presentation times alone, and nothing else.
+  assert_eq!(
+    muxer.report().uncarried(),
+    [Uncarried::Rewritten {
+      track: TrackIndex::new(0),
+      rewrite: Rewrite::DecodeTimes,
+    }]
+  );
   muxer.finish().expect("finished");
   let read = side_data_of(&target);
   assert!(
@@ -5622,6 +5678,8 @@ fn l64_the_filters_open_decides_are_named_at_open() {
     .collect::<Vec<_>>()
   };
   let mkv = corpus.multi_track_mkv();
+  // A track of no configuration stays on libavformat's own conversion,
+  // as it was (Claude's review of 66572c8, 18; [`OwnRecords`] lists it).
   let bare = table_of(&mkv, TrackKind::Video)
     .into_iter()
     .map(|row| row.with_extradata(Some(bytes_of(&[]))))
@@ -6948,7 +7006,11 @@ fn l74_each_raw_stream_round_trips_through_its_muxer() {
       "ivf",
       picture("vp8.webm", "libvpx"),
       TrackKind::Video,
-      rewritten(&[Rewrite::Durations, Rewrite::SyncFromBitstream]),
+      rewritten(&[
+        Rewrite::Durations,
+        Rewrite::SyncFromBitstream,
+        Rewrite::DecodeTimes,
+      ]),
     ),
   ] {
     let target = output(&corpus, &format!("l74.{container}"));
@@ -7276,10 +7338,11 @@ fn video_sized(
 /// **L77 — IVF refuses a dimension past its 16-bit field, and reports the
 /// decode times and the side data it does not write** (table H;
 /// `ivfenc.c` 54–88): a width of 65536 refused at open
-/// ([`MuxOpenError::Dimensions`]), nothing written; a packet decoded
-/// before it is presented reported at that packet
-/// ([`Rewrite::DecodeTimes`]), read back at its presentation time; side
-/// data reported dropped, by name.
+/// ([`MuxOpenError::Dimensions`]), nothing written; the decode times it
+/// writes none of reported at the first packet, whatever its two times
+/// ([`Rewrite::DecodeTimes`]), and once; a packet decoded before it is
+/// presented read back at its presentation time; side data reported
+/// dropped, by name.
 ///
 /// PLANT: the dimension unjudged opens the track.
 #[test]
@@ -7321,16 +7384,19 @@ fn l77_ivf_refuses_a_dimension_past_its_field() {
     .write_video(video_at(&video_of(&frames[0]), Some(0), 0))
     .map_err(|error| error.map_packet(drop))
     .expect("the first frame");
-  assert!(
+  assert_eq!(
     lines(muxer.report(), |line| matches!(
       line,
       Uncarried::Rewritten {
         rewrite: Rewrite::DecodeTimes,
         ..
       }
-    ))
-    .is_empty(),
-    "times that agree: nothing"
+    )),
+    vec![Uncarried::Rewritten {
+      track,
+      rewrite: Rewrite::DecodeTimes,
+    }],
+    "times that agree: the decode times all the same"
   );
   let mut late = video_of(&frames[1])
     .with_pts(Some(ms(80)))
@@ -7351,15 +7417,15 @@ fn l77_ivf_refuses_a_dimension_past_its_field() {
       } | Uncarried::SideData { .. }
     )),
     vec![
+      Uncarried::Rewritten {
+        track,
+        rewrite: Rewrite::DecodeTimes,
+      },
       Uncarried::SideData {
         track,
         kind: T::AV_PKT_DATA_A53_CC as i32,
         name: Some("A53 Closed Captions"),
         fate: SideDataFate::Dropped,
-      },
-      Uncarried::Rewritten {
-        track,
-        rewrite: Rewrite::DecodeTimes,
       },
     ]
   );
@@ -9167,6 +9233,8 @@ fn l106_flvs_annex_b_rewrite_is_reported_where_the_configuration_makes_it() {
     // (`av_packet_add_side_data`, `libavcodec/packet.c` 197–212).
     ("l106-replaced.flv", Some(Vec::new()), Some(avcc)),
   ] {
+    // Of no configuration, `extract_extradata`'s road: libavformat's own
+    // conversion, as it was (Claude's review of 66572c8, 18).
     let row = table_of(&annexb, TrackKind::Video)
       .remove(0)
       .with_extradata(stated.map(|bytes| bytes_of(&bytes)));
@@ -10012,8 +10080,16 @@ fn configuration_law(
         PacketLimits::default(),
       );
       if *refused {
+        // Refused by name: the record this muxer makes, by what refuses
+        // it, where it makes the track's records (#94); the writer's,
+        // where libavformat does.
         assert!(
-          matches!(opened, Err(MuxOpenError::ConfigurationInvalid { .. })),
+          matches!(
+            opened,
+            Err(
+              MuxOpenError::ConfigurationInvalid { .. } | MuxOpenError::ConfigurationRecord { .. }
+            )
+          ),
           "{what}: {:?}",
           opened.map(drop)
         );
@@ -10515,6 +10591,11 @@ fn recoded_law(
   );
 }
 
+/// The HEVC laws' frame: an IDR slice, Annex B.
+fn hevc_slice() -> Vec<u8> {
+  start_coded(&[&escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42])])
+}
+
 /// An HEVC law: `cases` against `ff_isom_write_hvcc` in `containers`, of
 /// the tag `tag` where given, after a track stating `base` on the packet
 /// road where `packets`.
@@ -10526,12 +10607,15 @@ fn hvcc_law(
   cases: &[(&str, Vec<u8>, bool)],
 ) {
   let Some(corpus) = Corpus::new() else { return };
-  let slice = start_coded(&[&escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42])]);
   recoded_law(
     &corpus,
     law,
     containers,
-    (ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC, tag, &slice),
+    (
+      ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC,
+      tag,
+      &hevc_slice(),
+    ),
     (base, packets),
     cases,
   );
@@ -10556,22 +10640,96 @@ fn matroska() -> Vec<(ContainerName, &'static str)> {
 }
 
 /// **L115a — an HEVC configuration of fewer than 6 bytes is refused**
-/// (`hevc.c` 1294–1296; `movenc.c` 1639–1652; `flvenc.c` 889); one of
-/// its parameter sets taken.
+/// (`hevc.c` 1300–1302; `movenc.c` 1639–1652; `flvenc.c` 889), whatever it
+/// holds — a unit of one byte, no unit, a start code alone, of 4 bytes or
+/// 3, one and a byte — at open and as new extradata, in MP4, under `hvc1`
+/// too, and in FLV, whose track's records are this muxer's: `hvcC`'s writer
+/// refuses it unread, though the pure layer makes a record of no array of
+/// a configuration of no unit, so that none is made of it (review 2, 12).
+/// One of 6 bytes and no unit is FFmpeg's `hvcC` of no array: taken at
+/// open, and in FLV as new extradata, which MP4 refuses as one that
+/// changes how the packets after it are written (L43). Matroska's header
+/// answers the writer's refusal itself, nothing written, and ignores a
+/// packet's (`mkv_check_new_extra_data`, `matroskaenc.c` 3114–3118). One
+/// of its parameter sets taken.
 ///
-/// PLANT: the length unjudged opens, and takes FLV's packet.
+/// PLANT: the length unjudged opens, and takes FLV's packet; FLV's record
+/// made of a configuration under 6 bytes, at open and of a packet's.
 #[test]
 fn l115a_an_hevc_configuration_of_fewer_than_6_bytes_is_refused() {
+  use ffmpeg_next::ffi::{AVCodecID::AV_CODEC_ID_HEVC as HEVC, AVPacketSideDataType as T};
+  let short = [
+    ("five bytes", vec![0, 0, 0, 1, 0x40]),
+    ("five bytes of no unit", vec![0, 0, 0, 1, 0]),
+    ("a start code", vec![0, 0, 0, 1]),
+    ("a short start code", vec![0, 0, 1]),
+    ("a start code and a byte", vec![0, 0, 1, 9]),
+  ];
+  let six = ("six bytes of no unit", vec![0, 0, 0, 1, 0, 0]);
+  let mut cases: Vec<_> = short
+    .iter()
+    .map(|(name, config)| (*name, config.clone(), true))
+    .collect();
+  cases.push(("its parameter sets", hevc_base(), false));
+  hvcc_law("l115a", &mp4_and_flv(), None, (&hevc_base(), true), &cases);
   hvcc_law(
-    "l115a",
-    &mp4_and_flv(),
+    "l115a-hvc1",
+    &[(ContainerName::MP4, "mp4")],
+    Some(b"hvc1"),
+    (&hevc_base(), true),
+    &cases,
+  );
+  let six = [(six.0, six.1, false)];
+  hvcc_law(
+    "l115a-six",
+    &[(ContainerName::new("flv"), "flv")],
     None,
     (&hevc_base(), true),
-    &[
-      ("five bytes", vec![0, 0, 0, 1, 0x40], true),
-      ("its parameter sets", hevc_base(), false),
-    ],
+    &six,
   );
+  hvcc_law(
+    "l115a-six-open",
+    &[
+      (ContainerName::MP4, "mp4"),
+      (ContainerName::MATROSKA, "mkv"),
+    ],
+    None,
+    (&hevc_base(), false),
+    &six,
+  );
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames) = recoded_fixture(&corpus, &hevc_slice());
+  let track = |config: &[u8]| restated(&row, HEVC, config, None, None);
+  for (index, (name, config)) in short.iter().enumerate() {
+    let what = format!("l115a {name}, mkv");
+    let opened = opened_in(
+      &corpus,
+      &format!("l115a-{index}.mkv"),
+      "matroska",
+      vec![track(config)],
+    );
+    assert!(
+      matches!(&opened, Err(MuxOpenError::Fault(fault)) if fault.stage() == MuxStage::Header),
+      "{what}: {opened:?}"
+    );
+    let target = output(&corpus, &format!("l115a-{index}-new.mkv"));
+    let mut muxer = muxer_into(&target, ContainerName::MATROSKA, vec![track(&hevc_base())]);
+    for (at, frame) in frames.iter().enumerate() {
+      let mut frame = frame.clone();
+      if at == 0 {
+        frame
+          .extra_mut()
+          .set_side_data(vec![side(T::AV_PKT_DATA_NEW_EXTRADATA, config)]);
+      }
+      muxer
+        .write_video(VideoTrackPacket::new(TrackIndex::new(0), frame))
+        .map_err(|error| error.map_packet(drop))
+        .unwrap_or_else(|error| panic!("{what}, new: {error:?}"));
+    }
+    muxer
+      .finish()
+      .unwrap_or_else(|error| panic!("{what}, new: {error:?}"));
+  }
 }
 
 /// **L115b — an `hvcC` of fewer than 23 bytes is refused** (`hevc.c`
@@ -10777,55 +10935,164 @@ fn l115i_an_alpha_layers_sps_of_no_vps_is_refused() {
   );
 }
 
-/// **L115j — an HEVC SPS of 32 long-term reference pictures is refused**
-/// (`hevc.c` 724–733): the standard allows 32, libavcodec reads 32
-/// (`hevc/ps.c` 1522–1528), and `ff_isom_write_hvcc` refuses more than 31;
-/// 31 taken.
+/// L115j's configuration: a VPS, an SPS of `count` long-term reference
+/// pictures, and a PPS, Annex B.
+fn long_term_pictures(count: u32) -> Vec<u8> {
+  start_coded(&[
+    &hevc_vps(0, None),
+    &hevc_sps(0, 0, 1, Some(count)),
+    &hevc_pps(),
+  ])
+}
+
+/// **L115j — an HEVC SPS of 32 long-term reference pictures is taken where
+/// the record is this muxer's** (findit-studio/mediaio#94). The standard
+/// allows 32 (H.265 7.4.3.2.1), libavcodec reads 32 (`hevc/ps.c`
+/// 1522–1528), and the pure layer makes its record. `ff_isom_write_hvcc`
+/// refuses more than 31 only as it parses an Annex B configuration's SPS
+/// (`hevc.c` 749–751); handed a record, it parses no parameter set
+/// (917–919). So MP4 — under `hev1` and `hvc1` — FLV and Matroska take it,
+/// at open and as a packet's new extradata, and finish the file, as they
+/// take 31. Where libavformat converts, MP4 and FLV refuse it
+/// (`l115j_where_libavformat_converts_mp4_and_flv_refuse_it`).
 ///
-/// PLANT: the count unjudged opens, and takes the packet.
+/// PLANT: the record judged of the stated Annex B, as the conversion
+/// reads it: MP4 and FLV refuse 32 at open.
 #[test]
-fn l115j_an_hevc_sps_of_32_long_term_pictures_is_refused() {
-  let with = |count: u32| {
-    start_coded(&[
-      &hevc_vps(0, None),
-      &hevc_sps(0, 0, 1, Some(count)),
-      &hevc_pps(),
-    ])
-  };
+fn l115j_an_hevc_sps_of_32_long_term_pictures_is_taken_where_the_record_is_this_muxers() {
+  let cases = [
+    ("32", long_term_pictures(32), false),
+    ("31", long_term_pictures(31), false),
+  ];
   hvcc_law(
     "l115j",
-    &mp4_and_flv(),
+    &[mp4_and_flv(), matroska()].concat(),
     None,
     (&hevc_base(), true),
-    &[("32", with(32), true), ("31", with(31), false)],
+    &cases,
+  );
+  hvcc_law(
+    "l115j-hvc1",
+    &[(ContainerName::MP4, "mp4")],
+    Some(b"hvc1"),
+    (&hevc_base(), true),
+    &cases,
   );
 }
 
-/// **L122 — the trust model's boundary: an HEVC SPS of 65 short-term
-/// reference picture sets is taken** (`hevc.c` 714–716): the standard
-/// caps them at 64, and `ff_isom_write_hvcc` refuses more, an SPS no
-/// stream the standards allow holds — the parse stops there, unrefused,
-/// as the module's documentation states the class.
+/// **L115j, where libavformat converts** — the open's hook leaving it the
+/// conversion of the Annex B its caller states: MP4 and FLV refuse the SPS
+/// of 32 long-term reference pictures by name, of which its writer would
+/// write the record empty (`hevc.c` 749–751), nothing written; 31 taken,
+/// and the file finished.
 ///
-/// PLANT: the trust model's stop refused refuses it at open.
+/// PLANT: the track's records judged this muxer's whatever the hook: 32
+/// opens, and its `hvcC` is written empty.
+#[cfg(feature = "test-support")]
 #[test]
-fn l122_an_hevc_sps_past_the_standards_cap_rests_on_the_trust_model() {
+fn l115j_where_libavformat_converts_mp4_and_flv_refuse_it() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC as HEVC;
+  let Some(corpus) = Corpus::new() else { return };
+  let slice = start_coded(&[&escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42])]);
+  let (row, frames) = recoded_fixture(&corpus, &slice);
+  for (container, extension) in mp4_and_flv() {
+    for (count, refused) in [(32, true), (31, false)] {
+      let what = format!("l115j converted {count}, {extension}");
+      let target = output(&corpus, &format!("l115j-converted-{count}.{extension}"));
+      let opened = FfmpegOwnedMuxer::open_hooked(
+        File::create(&target).expect("create"),
+        container.clone(),
+        vec![restated(&row, HEVC, &long_term_pictures(count), None, None)],
+        &[],
+        MuxOptions::new(),
+        mediaencode_ffmpeg::mux::OpenHooks::default().with_ffmpeg_conversion(),
+      );
+      if refused {
+        assert!(
+          matches!(opened, Err(MuxOpenError::ConfigurationInvalid { .. })),
+          "{what}: {:?}",
+          opened.map(drop)
+        );
+        assert_eq!(
+          std::fs::metadata(&target).expect("the file").len(),
+          0,
+          "{what}: nothing written"
+        );
+        continue;
+      }
+      let (mut muxer, _) = opened.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+      assert_eq!(
+        muxer.records_made(),
+        [None],
+        "{what}: the premise: the track's records libavformat's"
+      );
+      for frame in &frames {
+        wrote(
+          muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone())),
+          &what,
+        );
+      }
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+    }
+  }
+}
+
+/// **L122 — an HEVC SPS past the standard's cap is refused by name**
+/// (findit-studio/mediaio#94; `hevc.c` 714–716): an SPS of 65 short-term
+/// reference picture sets, which the standard caps at 64.
+/// `ff_isom_write_hvcc` refuses it, its answer ignored, and the `hvcC` was
+/// written empty — where libavformat converts, the mirror's parse stops
+/// there unrefused, the trust model's boundary (R8). This muxer reads the
+/// SPS itself to make the record, and names what it cannot read: refused
+/// at open and as new extradata, nothing written; 64 sets taken.
+///
+/// PLANT: the record's refusal dropped opens on an SPS it did not read.
+#[test]
+fn l122_an_hevc_sps_past_the_standards_cap_is_refused_by_name() {
+  let with =
+    |sets: u32| start_coded(&[&hevc_vps(0, None), &hevc_sps(0, 0, sets, None), &hevc_pps()]);
   hvcc_law(
     "l122",
     &mp4_and_flv(),
     None,
     (&hevc_base(), true),
-    &[(
-      "65 sets",
-      start_coded(&[&hevc_vps(0, None), &hevc_sps(0, 0, 65, None), &hevc_pps()]),
-      false,
-    )],
+    &[("65 sets", with(65), true), ("64 sets", with(64), false)],
   );
 }
 
-/// A VVC NAL unit of `kind`, of a byte past its header.
+/// A VVC NAL unit of `kind`: a VPS or an SPS as H.266 writes one, to the
+/// fields a `vvcC` is made of — this muxer makes the record, and refuses a
+/// parameter set that ends before them (findit-studio/mediaio#94) — and
+/// any other of a byte past its header.
 fn vvc_unit(kind: u8) -> Vec<u8> {
-  vec![0x00, (kind << 3) | 1, 0x80]
+  match kind {
+    // A VPS of one layer and one sub-layer (7.3.2.3): its id, its layers
+    // and sub-layers less one, its layer's id and the alignment's zeros;
+    // then its profile, tier and level (7.3.3.1) — the profile and tier,
+    // the level, the frame-only and multilayer flags, no constraint
+    // information, the alignment's zeros, and no sub-profile.
+    14 => {
+      let syntax = Syntax::default()
+        .u(1, 4)
+        .u(0, 6)
+        .u(0, 3)
+        .u(0, 6)
+        .u(0, 5)
+        .u(1, 7)
+        .u(0, 1)
+        .u(51, 8)
+        .u(1, 1)
+        .u(0, 1)
+        .u(0, 1)
+        .u(0, 5)
+        .u(0, 8);
+      escaped(&[0x00, (14 << 3) | 1], &syntax.rbsp())
+    }
+    15 => vvc_sps_of(64, 64, 0, false),
+    _ => vec![0x00, (kind << 3) | 1, 0x80],
+  }
 }
 
 /// A VVC law: `cases` against `ff_isom_write_vvcc` in `containers`.
@@ -10835,16 +11102,35 @@ fn vvcc_law(
   (base, packets): (&[u8], bool),
   cases: &[(&str, Vec<u8>, bool)],
 ) {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
   let Some(corpus) = Corpus::new() else { return };
   let frame = start_coded(&[&vvc_unit(8)]);
-  recoded_law(
-    &corpus,
-    law,
-    containers,
-    (ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC, None, &frame),
-    (base, packets),
-    cases,
-  );
+  for (container, extension) in containers {
+    let one = [(container.clone(), *extension)];
+    // MP4's under `vvc1`, its tag by default, at open; and on the packet
+    // road under `vvi1`, whose samples keep their sets: `vvc1` refuses a
+    // new configuration of sets its description does not hold, whatever it
+    // brings (L265).
+    let mp4 = *extension == "mp4";
+    recoded_law(
+      &corpus,
+      law,
+      &one,
+      (VVC, None, &frame),
+      (base, packets && !mp4),
+      cases,
+    );
+    if mp4 && packets {
+      recoded_law(
+        &corpus,
+        &format!("{law}-vvi1"),
+        &one,
+        (VVC, Some(b"vvi1"), &frame),
+        (base, true),
+        cases,
+      );
+    }
+  }
 }
 
 /// The VVC laws' Annex B configuration: `vps` VPSs, `sps` SPSs, `pps`
@@ -11611,12 +11897,17 @@ fn l120c_a_vc1_configuration_of_no_sequence_header_is_refused() {
 /// new extradata; then the packets of sets the writer takes, taken.
 ///
 /// PLANT: each refusal removed takes the packet.
+///
+/// On libavformat's own conversion ([`converting_with`]): FLV's
+/// `extract_extradata` of a track of no configuration is FFmpeg's, which
+/// this muxer refuses at open where it makes the track's records (#94).
+#[cfg(feature = "test-support")]
 #[test]
 fn l121_flvs_filter_makes_a_configuration_the_writer_must_take() {
   let Some(corpus) = Corpus::new() else { return };
   let (row, frames, sps, pps) = h264_fixture(&corpus);
   let target = output(&corpus, "l121.flv");
-  let mut muxer = muxer_with(
+  let mut muxer = converting_with(
     &target,
     ContainerName::new("flv"),
     vec![restated(
@@ -11627,7 +11918,8 @@ fn l121_flvs_filter_makes_a_configuration_the_writer_must_take() {
       None,
     )],
     filters(true),
-  );
+  )
+  .0;
   let frame = frames[0].data().as_ref().to_vec();
   // A unit behind a 4-byte length no start code lies in.
   let prefixed = vec![0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x10];
@@ -11673,7 +11965,7 @@ fn l121_flvs_filter_makes_a_configuration_the_writer_must_take() {
   );
   // HEVC: a packet of no unit split off, refused alike.
   let target = output(&corpus, "l121-hevc.flv");
-  let mut muxer = muxer_with(
+  let mut muxer = converting_with(
     &target,
     ContainerName::new("flv"),
     vec![restated(
@@ -11684,7 +11976,8 @@ fn l121_flvs_filter_makes_a_configuration_the_writer_must_take() {
       None,
     )],
     filters(true),
-  );
+  )
+  .0;
   let offered = VideoTrackPacket::new(
     TrackIndex::new(0),
     video_holding(&frames[0], &[0, 0, 0, 3, 0x26, 0x01, 0xAF]),
@@ -11695,6 +11988,7 @@ fn l121_flvs_filter_makes_a_configuration_the_writer_must_take() {
 }
 
 /// The NAL units of an Annex B `bytes`, each after its start code.
+#[cfg(feature = "test-support")]
 fn nal_units_of(bytes: &[u8]) -> Vec<&[u8]> {
   let starts: Vec<usize> = (0..bytes.len().saturating_sub(3))
     .filter(|&at| bytes[at..at + 3] == [0, 0, 1])
@@ -14990,19 +15284,24 @@ fn l159_a_packet_refused_by_any_rule_allocates_nothing() {
     payload(PayloadRule::DynamicHdrPlus),
     "read back otherwise"
   );
-  // MP4's rewrite of an Annex B track past the largest packet.
-  let (table, video) = first_track(&corpus.transport_stream(), TrackKind::Video, 1);
-  let mut muxer = muxer_with(
-    &output(&corpus, "l159-rewritten.mp4"),
-    ContainerName::MP4,
-    table,
-    MuxOptions::new().with_lowered_sum_bound(16),
-  );
-  let (refusal, _) = by_container(refusing!(muxer.write_video(VideoTrackPacket::new(
-    TrackIndex::new(0),
-    video_of(&video[0])
-  ))));
-  assert_eq!(refusal, payload(PayloadRule::RewrittenSize));
+  // MP4's rewrite of an Annex B track past the largest packet, on
+  // libavformat's own conversion (#94: this muxer's own meets no such
+  // bound).
+  #[cfg(feature = "test-support")]
+  {
+    let (table, video) = first_track(&corpus.transport_stream(), TrackKind::Video, 1);
+    let (mut muxer, _) = converting_with(
+      &output(&corpus, "l159-rewritten.mp4"),
+      ContainerName::MP4,
+      table,
+      MuxOptions::new().with_lowered_sum_bound(16),
+    );
+    let (refusal, _) = by_container(refusing!(muxer.write_video(VideoTrackPacket::new(
+      TrackIndex::new(0),
+      video_of(&video[0])
+    ))));
+    assert_eq!(refusal, payload(PayloadRule::RewrittenSize));
+  }
   // TTML's document past the largest packet.
   let ttml = ttml_mp4(&corpus);
   let (mut table, cues) = first_track(&ttml, TrackKind::Subtitle, 1);
@@ -15765,24 +16064,29 @@ fn l164_in_a_process_of_its_own() {
     payload(PayloadRule::PgsSegments),
     "PGS's cut segment"
   );
-  // MP4's rewrite of an Annex B track past the largest packet.
-  let (table, frames) = first_track(&corpus.transport_stream(), TrackKind::Video, 1);
-  let mut muxer = muxer_with(
-    &output(&corpus, "l164-rewritten.mp4"),
-    ContainerName::MP4,
-    table,
-    MuxOptions::new().with_lowered_sum_bound(16),
-  );
-  let offered = VideoTrackPacket::new(TrackIndex::new(0), video_of(&frames[0]));
-  let result = {
-    let _starved = Starved::new();
-    muxer.write_video(offered)
-  };
-  assert_eq!(
-    by_container(result).0,
-    payload(PayloadRule::RewrittenSize),
-    "MP4's Annex B rewrite"
-  );
+  // MP4's rewrite of an Annex B track past the largest packet, on
+  // libavformat's own conversion (#94: this muxer's own meets no such
+  // bound).
+  #[cfg(feature = "test-support")]
+  {
+    let (table, frames) = first_track(&corpus.transport_stream(), TrackKind::Video, 1);
+    let (mut muxer, _) = converting_with(
+      &output(&corpus, "l164-rewritten.mp4"),
+      ContainerName::MP4,
+      table,
+      MuxOptions::new().with_lowered_sum_bound(16),
+    );
+    let offered = VideoTrackPacket::new(TrackIndex::new(0), video_of(&frames[0]));
+    let result = {
+      let _starved = Starved::new();
+      muxer.write_video(offered)
+    };
+    assert_eq!(
+      by_container(result).0,
+      payload(PayloadRule::RewrittenSize),
+      "MP4's Annex B rewrite"
+    );
+  }
   // TTML's document past the largest packet.
   let ttml = ttml_mp4(&corpus);
   let (mut table, cues) = first_track(&ttml, TrackKind::Subtitle, 1);
@@ -16517,6 +16821,7 @@ fn l173_a_write_that_failed_is_not_gone_on_from() {
 
 /// The read-back configuration of `path`'s first track of `kind`: the
 /// record its writer made.
+#[cfg(feature = "test-support")]
 fn record_of(path: &Path, kind: TrackKind) -> Vec<u8> {
   let (table, _) = first_track(path, kind, 0);
   stream_extradata_of(&table[0])
@@ -16536,8 +16841,16 @@ fn record_of(path: &Path, kind: TrackKind) -> Vec<u8> {
 /// within an SEI of 3000 bytes the record leaves out, after the SPS and the
 /// PPS, the record reads back whole; within it before the PPS, refused.
 ///
+/// That buffer is libavformat's, met on its own conversion alone (the
+/// open's hook): where this muxer makes the track's record (#94), the
+/// writer is handed the record and rewrites nothing, so that the bound
+/// refuses nothing — the same record read back a byte below it, and of the
+/// PPS the buffer would cut (Codex final review, 10).
+///
 /// PLANT: the rewrite unjudged, judged a byte early, or not FLV's; the cut
-/// refused whatever it takes.
+/// refused whatever it takes; the buffer judged of a record this muxer
+/// makes.
+#[cfg(feature = "test-support")]
 #[test]
 fn l174_a_configurations_annex_b_rewrite_is_held_to_its_buffer() {
   let Some(corpus) = Corpus::new() else { return };
@@ -16560,12 +16873,13 @@ fn l174_a_configurations_annex_b_rewrite_is_held_to_its_buffer() {
     (ContainerName::new("flv"), "flv"),
     (ContainerName::MATROSKA, "mkv"),
   ] {
-    let open = |name: &str, bound: Option<u64>| {
+    let open = |name: &str, bound: Option<u64>, converting: bool| {
       let target = output(&corpus, &format!("{name}.{extension}"));
       let options = bound.map_or_else(MuxOptions::new, |bytes| {
         MuxOptions::new().with_lowered_rewrite_bound(bytes)
       });
-      let opened = FfmpegOwnedMuxer::open_with(
+      let hooks = mediaencode_ffmpeg::mux::OpenHooks::default();
+      let opened = FfmpegOwnedMuxer::open_hooked(
         File::create(&target).expect("create"),
         container.clone(),
         vec![restated(
@@ -16577,11 +16891,16 @@ fn l174_a_configurations_annex_b_rewrite_is_held_to_its_buffer() {
         )],
         &[],
         options,
+        if converting {
+          hooks.with_ffmpeg_conversion()
+        } else {
+          hooks
+        },
       );
       (target, opened)
     };
-    let record = |name: &str, bound: Option<u64>| {
-      let (target, opened) = open(name, bound);
+    let record = |name: &str, bound: Option<u64>, converting: bool| {
+      let (target, opened) = open(name, bound, converting);
       let (mut muxer, _) = opened.unwrap_or_else(|error| panic!("{name}.{extension}: {error:?}"));
       for frame in &frames {
         muxer
@@ -16594,14 +16913,19 @@ fn l174_a_configurations_annex_b_rewrite_is_held_to_its_buffer() {
         .unwrap_or_else(|error| panic!("{name}.{extension}: {error:?}"));
       record_of(&target, TrackKind::Video)
     };
-    let written = record("l174", None);
+    let written = record("l174", None, false);
     assert_eq!(written[0], 1, "{extension}: the premise, an avcC read back");
     assert_eq!(
-      record("l174-at", Some(rewritten)),
+      record("l174-owned-below", Some(rewritten - 1), false),
+      written,
+      "{extension}: the record this muxer makes, no buffer of libavformat's met"
+    );
+    assert_eq!(
+      record("l174-at", Some(rewritten), true),
       written,
       "{extension}: at the bound, the same record"
     );
-    let (refused, opened) = open("l174-below", Some(rewritten - 1));
+    let (refused, opened) = open("l174-below", Some(rewritten - 1), true);
     match opened {
       Err(MuxOpenError::ConfigurationInvalid { track, codec }) => {
         assert_eq!(track, TrackIndex::new(0), "{extension}");
@@ -16624,8 +16948,9 @@ fn l174_a_configurations_annex_b_rewrite_is_held_to_its_buffer() {
     let walked = |end: u64| (end + 63) / 1024 * 1024 - 64;
     let after = [&config[..], &sei].concat();
     let cut = walked(rewritten + 4 + 3000);
-    let opened = |name: &str, config: &[u8], bound: u64| {
-      FfmpegOwnedMuxer::open_with(
+    let opened = |name: &str, config: &[u8], bound: u64, converting: bool| {
+      let hooks = mediaencode_ffmpeg::mux::OpenHooks::default();
+      FfmpegOwnedMuxer::open_hooked(
         File::create(output(&corpus, &format!("{name}.{extension}"))).expect("create"),
         container.clone(),
         vec![restated(
@@ -16637,20 +16962,27 @@ fn l174_a_configurations_annex_b_rewrite_is_held_to_its_buffer() {
         )],
         &[],
         MuxOptions::new().with_lowered_rewrite_bound(bound),
+        if converting {
+          hooks.with_ffmpeg_conversion()
+        } else {
+          hooks
+        },
       )
       .map(drop)
     };
-    opened("l174-cut-sei", &after, cut)
+    opened("l174-cut-sei", &after, cut, true)
       .unwrap_or_else(|error| panic!("{extension}: an SEI cut, {error:?}"));
     let before = [&[0, 0, 0, 1][..], &sps, &sei, &[0, 0, 1], &pps].concat();
     let cut = walked(4 + sps.len() as u64 + 4 + 3000);
     assert!(
       matches!(
-        opened("l174-cut-pps", &before, cut),
+        opened("l174-cut-pps", &before, cut, true),
         Err(MuxOpenError::ConfigurationInvalid { .. })
       ),
       "{extension}: the PPS cut away"
     );
+    opened("l174-owned-cut-pps", &before, cut, false)
+      .unwrap_or_else(|error| panic!("{extension}: no buffer of libavformat's, {error:?}"));
   }
 }
 
@@ -17614,6 +17946,7 @@ fn l182_mpeg_ts_refuses_an_opus_padding_its_int_cannot_count() {
 
 /// The OBUs of the AV1 unit `bytes`, or `None` where one has no size field
 /// or runs past the unit.
+#[cfg(feature = "test-support")]
 fn sized_obus_of(bytes: &[u8]) -> Option<usize> {
   let (mut at, mut count) = (0, 0);
   while at < bytes.len() {
@@ -17658,6 +17991,11 @@ fn sized_obus_of(bytes: &[u8]) -> Option<usize> {
 ///
 /// PLANT: the list unjudged; the positions unjudged; the seams' limits not
 /// passed; AV1's list unjudged; the failure named as the filter's drop.
+///
+/// On libavformat's own conversion ([`converting_with`]): FLV's
+/// `extract_extradata` of a track of no configuration is FFmpeg's, which
+/// this muxer refuses at open where it makes the track's records (#94).
+#[cfg(feature = "test-support")]
 #[test]
 fn l183_flvs_filter_split_is_held_to_what_libavcodec_allocates() {
   let Some(corpus) = Corpus::new() else { return };
@@ -17668,7 +18006,7 @@ fn l183_flvs_filter_split_is_held_to_what_libavcodec_allocates() {
                  options: MuxOptions|
    -> Result<Vec<u8>, FfmpegMuxRefusal> {
     let target = output(&corpus, &format!("l183-{name}.flv"));
-    let mut muxer = muxer_with(&target, ContainerName::new("flv"), vec![row], options);
+    let mut muxer = converting_with(&target, ContainerName::new("flv"), vec![row], options).0;
     let offered = VideoTrackPacket::new(TrackIndex::new(0), video_holding(frame, bytes));
     match refusing!(muxer.write_video(offered.clone())) {
       Ok(()) => {}
@@ -19901,8 +20239,19 @@ fn l199_the_mov_familys_track_header_holds_a_subtitles_dimensions() {
 /// of 3000 bytes at the packet's end, written, its sample counted as
 /// written; within it before an SEI, refused, untouched.
 ///
+/// Those are libavformat's rewriters', met on its own conversion alone
+/// (the open's hook). Where this muxer makes the track's records (#94) it
+/// rewrites the packet itself, into the one packet libavformat is handed,
+/// judged of the bytes it keeps against the packet's own bounds (Codex
+/// final review, 10): H.264 a byte below the `int`'s bound, written; HEVC
+/// under `hvc1`, its sample entry's own sets repeated before an SEI at a
+/// rewrite bound far below them, written, its sample counted as written —
+/// and a PPS of 3000 bytes its record does not hold refused by name, the
+/// entry naming `hev1` (finding 2), untouched.
+///
 /// PLANT: the rewrite's upper bound counted; under `hvc1` the cut refused
-/// whatever it takes; under `hvc1` the cut unjudged.
+/// whatever it takes; under `hvc1` the cut unjudged; libavformat's buffers
+/// judged of a packet this muxer rewrites.
 #[test]
 fn l200_mp4s_packet_rewrites_are_held_to_what_their_rewriter_counts() {
   let Some(corpus) = Corpus::new() else { return };
@@ -19943,15 +20292,28 @@ fn l200_mp4s_packet_rewrites_are_held_to_what_their_rewriter_counts() {
       .sum::<u64>()
   };
   let exact = rewritten(frame.data().as_ref());
-  let again = table_of(&corpus.transport_stream(), TrackKind::Video);
-  for (name, bound, taken, table) in [
-    ("l200-at.mp4", exact, true, table),
-    ("l200-below.mp4", exact - 1, false, again),
+  // This muxer's rewrite: the `int` libavformat's rewriter counts in is
+  // never met.
+  let mut muxer = muxer_with(
+    &output(&corpus, "l200-owned-below.mp4"),
+    ContainerName::MP4,
+    table,
+    MuxOptions::new().with_lowered_sum_bound(exact - 1),
+  );
+  wrote(
+    muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone())),
+    "this muxer's rewrite, a byte below libavformat's bound",
+  );
+  muxer.finish().expect("finished");
+  #[cfg(feature = "test-support")]
+  for (name, bound, taken) in [
+    ("l200-at.mp4", exact, true),
+    ("l200-below.mp4", exact - 1, false),
   ] {
-    let mut muxer = muxer_with(
+    let (mut muxer, _) = converting_with(
       &output(&corpus, name),
       ContainerName::MP4,
-      table,
+      table_of(&corpus.transport_stream(), TrackKind::Video),
       MuxOptions::new().with_lowered_sum_bound(bound),
     );
     let offered = VideoTrackPacket::new(TrackIndex::new(0), frame.clone());
@@ -19985,42 +20347,83 @@ fn l200_mp4s_packet_rewrites_are_held_to_what_their_rewriter_counts() {
   let walked = |end: u64| (end + 63) / 1024 * 1024 - 64;
   let ends = [first.data().as_ref(), &pps].concat();
   let cut = walked(rewritten(&ends));
-  let target = output(&corpus, "l200-hvc1.mp4");
+  // This muxer's `hvc1` sample: the entry's own sets dropped, the SEI
+  // kept, at a rewrite bound below them all.
+  let sets = stream_extradata_of(&hvc1()[0]);
+  let repeated = [&sets[..], first.data().as_ref(), &sei].concat();
+  let target = output(&corpus, "l200-owned-hvc1.mp4");
   let (mut muxer, _) = FfmpegOwnedMuxer::open_with(
     File::create(&target).expect("create"),
     ContainerName::MP4,
     hvc1(),
     &[],
-    MuxOptions::new().with_lowered_rewrite_bound(cut),
+    MuxOptions::new().with_lowered_rewrite_bound(16),
   )
   .expect("open");
   wrote(
     muxer.write_video(VideoTrackPacket::new(
       TrackIndex::new(0),
-      video_holding(&first, &ends),
+      video_holding(&first, &repeated),
     )),
-    "a PPS cut",
+    "the entry's own sets repeated",
   );
   let counted: Vec<(u128, i128)> = muxer.bit_rate_counts().into_iter().flatten().collect();
   muxer.finish().expect("finished");
   assert_eq!(counted, written_counts(&target), "the sample as written");
-  let before = [first.data().as_ref(), &pps, &sei].concat();
   let (mut muxer, _) = FfmpegOwnedMuxer::open_with(
-    File::create(output(&corpus, "l200-hvc1-sei.mp4")).expect("create"),
+    File::create(output(&corpus, "l200-owned-hvc1-pps.mp4")).expect("create"),
     ContainerName::MP4,
     hvc1(),
     &[],
     MuxOptions::new().with_lowered_rewrite_bound(cut),
   )
   .expect("open");
-  let offered = VideoTrackPacket::new(TrackIndex::new(0), video_holding(&first, &before));
+  let offered = VideoTrackPacket::new(
+    TrackIndex::new(0),
+    video_holding(&first, &[&ends[..], &sei].concat()),
+  );
   let (refusal, back) = by_container(refusing!(muxer.write_video(offered.clone())));
   assert_eq!(
     refusal,
-    payload(PayloadRule::RewrittenSize),
-    "an SEI cut away"
+    payload(PayloadRule::ParameterSetChanged { in_band: "hev1" }),
+    "a PPS the entry's record does not hold"
   );
   untouched!(offered, back);
+  #[cfg(feature = "test-support")]
+  {
+    let target = output(&corpus, "l200-hvc1.mp4");
+    let (mut muxer, _) = converting_with(
+      &target,
+      ContainerName::MP4,
+      hvc1(),
+      MuxOptions::new().with_lowered_rewrite_bound(cut),
+    );
+    wrote(
+      muxer.write_video(VideoTrackPacket::new(
+        TrackIndex::new(0),
+        video_holding(&first, &ends),
+      )),
+      "a PPS cut",
+    );
+    let counted: Vec<(u128, i128)> = muxer.bit_rate_counts().into_iter().flatten().collect();
+    muxer.finish().expect("finished");
+    assert_eq!(counted, written_counts(&target), "the sample as written");
+    let before = [first.data().as_ref(), &pps, &sei].concat();
+    let (mut muxer, _) = converting_with(
+      &output(&corpus, "l200-hvc1-sei.mp4"),
+      ContainerName::MP4,
+      hvc1(),
+      MuxOptions::new().with_lowered_rewrite_bound(cut),
+    );
+    let offered = VideoTrackPacket::new(TrackIndex::new(0), video_holding(&first, &before));
+    let (refusal, back) = by_container(refusing!(muxer.write_video(offered.clone())));
+    assert_eq!(
+      refusal,
+      payload(PayloadRule::RewrittenSize),
+      "an SEI cut away"
+    );
+    untouched!(offered, back);
+  }
 }
 
 /// **L201 — MP4 holds the duration libavformat hands it, its guess
@@ -21798,12 +22201,21 @@ fn l218_in_a_process_of_its_own() {
 /// buffer — stay under the cap. Named: track 0's sample sizes, their sum
 /// short by the packet's bytes, which the same file written without the cap
 /// holds.
+///
+/// The road is libavformat's own rewrite, which a track left to it takes
+/// still, taken here through the open's hook. **The muxer's own rewrite
+/// retires it** (findit-studio/mediaio#94): the packet is rewritten at its
+/// write, into the one packet libavformat is handed, so the trailer's
+/// flush rewrites nothing — under the same cap the file finishes, and is
+/// the file libavformat's rewrite writes uncapped, byte for byte.
+#[cfg(feature = "test-support")]
 #[test]
 fn l224_an_hvc1_packet_its_rewrite_buffer_could_not_hold_is_named() {
   in_its_own_process("l224_in_a_process_of_its_own");
 }
 
 /// L224's body, alone in its process.
+#[cfg(feature = "test-support")]
 #[test]
 fn l224_in_a_process_of_its_own() {
   if !alone_for("l224_in_a_process_of_its_own") {
@@ -21812,7 +22224,7 @@ fn l224_in_a_process_of_its_own() {
   let Some(corpus) = Corpus::new() else { return };
   let hevc = hevc_annexb(&corpus);
   let aac = audio_file(&corpus, "l224.aac", "aac");
-  let write = |target: &Path, capped: bool| {
+  let write = |target: &Path, capped: bool, converting: bool| {
     let (mut table, frames) = whole_track(&hevc, TrackKind::Video);
     let row = table.remove(0);
     table.push(reticketed(row, |par| {
@@ -21820,7 +22232,11 @@ fn l224_in_a_process_of_its_own() {
     }));
     let (audio, sounds) = whole_track(&aac, TrackKind::Audio);
     table.extend(audio);
-    let mut muxer = muxer_into(target, ContainerName::MP4, table);
+    let mut muxer = if converting {
+      muxer_converting(target, ContainerName::MP4, table)
+    } else {
+      muxer_into(target, ContainerName::MP4, table)
+    };
     let video = |frame: &Video, at: i64| {
       VideoTrackPacket::new(
         TrackIndex::new(0),
@@ -21860,14 +22276,14 @@ fn l224_in_a_process_of_its_own() {
     finished
   };
   let whole = output(&corpus, "l224-whole.mp4");
-  write(&whole, false).expect("the file, whole");
+  write(&whole, false, true).expect("the file, whole");
   let sizes = &written_tables(&whole)[0].1;
   let (sum, last) = (
     sizes.iter().map(|&size| u64::from(size)).sum::<u64>(),
     u64::from(*sizes.last().expect("a sample")),
   );
   assert!(last > 4_096, "the premise: the last sample of {last} bytes");
-  let fault = write(&output(&corpus, "l224.mp4"), true).expect_err("the sample of no bytes");
+  let fault = write(&output(&corpus, "l224.mp4"), true, true).expect_err("the sample of no bytes");
   assert_eq!(fault.stage(), MuxStage::Trailer);
   assert_eq!(
     written(&fault),
@@ -21877,9 +22293,18 @@ fn l224_in_a_process_of_its_own() {
       Finding::Length(sum - last, sum)
     ))
   );
+  // The muxer's own rewrite, under the same cap: finished, and the file
+  // libavformat's rewrite writes uncapped.
+  let own = output(&corpus, "l224-own.mp4");
+  write(&own, true, false).expect("the muxer's own rewrite, finished under the cap");
+  assert!(
+    std::fs::read(&own).expect("the file") == std::fs::read(&whole).expect("the file"),
+    "the muxer's own rewrite writes the file libavformat's does"
+  );
 }
 
 /// `packet` decoded and presented at `at` milliseconds.
+#[cfg(feature = "test-support")]
 fn audio_of_at(packet: &Audio, at: i64) -> Audio {
   packet.clone().with_pts(Some(ms(at))).with_dts(Some(ms(at)))
 }
@@ -22196,6 +22621,14 @@ fn planting(
 /// written of no byte, success answered. Named: track 0's description 0 —
 /// `avcC` and `hvcC` of no byte against the length the whole file's holds;
 /// `vvcC` of its header alone, left out, its length not mirrored.
+///
+/// The road is libavformat's own conversion, which a track left to it
+/// takes still, taken here through the open's hook. **The muxer's own
+/// record retires it** (findit-studio/mediaio#94): the record is made at
+/// open, movenc's writer opens no buffer over a record, and the same cap
+/// leaves it whole — the record libavformat's conversion writes uncapped,
+/// byte for byte — whatever else the cap costs the trailer.
+#[cfg(feature = "test-support")]
 #[test]
 fn l221_a_record_movenc_writes_empty_is_named() {
   in_its_own_process("l221_in_a_process_of_its_own");
@@ -22204,6 +22637,7 @@ fn l221_a_record_movenc_writes_empty_is_named() {
 /// L221's tracks, each Annex B: H.264 of the corpus's SPS and PPS, start
 /// coded; HEVC of x265's in MPEG-TS; VVC of an SPS and a PPS — and their
 /// frames.
+#[cfg(feature = "test-support")]
 fn l221_track(corpus: &Corpus, name: &str) -> (Described, Vec<Video>) {
   use ffmpeg_next::ffi::AVCodecID as Id;
   match name {
@@ -22231,6 +22665,7 @@ fn l221_track(corpus: &Corpus, name: &str) -> (Described, Vec<Video>) {
 }
 
 /// L221's body, alone in its process.
+#[cfg(feature = "test-support")]
 #[test]
 fn l221_in_a_process_of_its_own() {
   if !alone_for("l221_in_a_process_of_its_own") {
@@ -22242,9 +22677,13 @@ fn l221_in_a_process_of_its_own() {
     ("hevc", *b"hvcC", true),
     ("vvc", *b"vvcC", false),
   ] {
-    let write = |target: &Path, capped: bool| {
+    let write = |target: &Path, capped: bool, converting: bool| {
       let (row, frames) = l221_track(&corpus, name);
-      let mut muxer = muxer_into(target, ContainerName::MP4, vec![row]);
+      let mut muxer = if converting {
+        muxer_converting(target, ContainerName::MP4, vec![row])
+      } else {
+        muxer_into(target, ContainerName::MP4, vec![row])
+      };
       for frame in &frames {
         wrote(
           muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone())),
@@ -22259,10 +22698,15 @@ fn l221_in_a_process_of_its_own() {
       finished
     };
     let whole = output(&corpus, &format!("l221-{name}.mp4"));
-    write(&whole, false).unwrap_or_else(|fault| panic!("{name}, whole: {fault:?}"));
-    let len = written_record(&whole, &record).expect("the record").len() as u64;
-    let fault = write(&output(&corpus, &format!("l221-{name}-capped.mp4")), true)
-      .expect_err("the record written empty, not passed");
+    write(&whole, false, true).unwrap_or_else(|fault| panic!("{name}, whole: {fault:?}"));
+    let held = written_record(&whole, &record).expect("the record");
+    let len = held.len() as u64;
+    let fault = write(
+      &output(&corpus, &format!("l221-{name}-capped.mp4")),
+      true,
+      true,
+    )
+    .expect_err("the record written empty, not passed");
     assert_eq!(fault.stage(), MuxStage::Trailer, "{name}");
     let found = if exact {
       Finding::Length(0, len)
@@ -22278,6 +22722,22 @@ fn l221_in_a_process_of_its_own() {
       )),
       "{name}: its record whole of {len} bytes"
     );
+    // The muxer's own record, under the same cap: whole, and the one
+    // libavformat's conversion writes. What the cap costs the trailer
+    // besides — its `udta`'s buffer — is not the record's.
+    let own = output(&corpus, &format!("l221-{name}-own.mp4"));
+    let finished = write(&own, true, false);
+    assert_eq!(
+      written_record(&own, &record),
+      Some(held),
+      "{name}: the muxer's own record, whole under the cap"
+    );
+    if let Err(fault) = finished {
+      assert!(
+        !matches!(written(&fault), Some((_, WrittenPart::Configuration(_), _))),
+        "{name}: the record named: {fault:?}"
+      );
+    }
   }
 }
 
@@ -22850,26 +23310,42 @@ fn r8_written(
   Some(written_record(&target, record))
 }
 
-/// **R8 — `hvcC` at its trust stop is judged not at all**: an HEVC SPS of
-/// 65 short-term reference picture sets, past the standard's 64, which the
-/// muxer takes (L122); FFmpeg refuses it and writes the `hvcC` empty
-/// (`hevc.c` 739–740), success answered. `finish` answers `Ok`.
+/// **R8 — `hvcC` at its trust stop is judged not at all**, where
+/// libavformat converts: an HEVC SPS of 65 short-term reference picture
+/// sets, past the standard's 64, which the mirror of libavformat's writer
+/// takes; FFmpeg refuses it and writes the `hvcC` empty (`hevc.c` 739–740),
+/// success answered. `finish` answers `Ok`. The road is a track's left to
+/// libavformat, taken here through the open's hook: the muxer's own
+/// record refuses the SPS by name (L122).
 ///
-/// PLANT P625: the predicate removed — L122 red.
+/// PLANT P625: the predicate removed — the audit names the empty record.
+#[cfg(feature = "test-support")]
 #[test]
 fn r8_an_hvcc_at_its_trust_stop_is_judged_not_at_all() {
+  let Some(corpus) = Corpus::new() else { return };
   let config = start_coded(&[&hevc_vps(0, None), &hevc_sps(0, 0, 65, None), &hevc_pps()]);
   let slice = start_coded(&[&escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42])]);
-  let Some(record) = r8_written(
-    "hvcc",
+  let (row, frames) = recoded_fixture(&corpus, &slice);
+  let row = restated(
+    &row,
     ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC,
-    (&config, &slice),
-    b"hvcC",
-  ) else {
-    return;
-  };
+    &config,
+    None,
+    None,
+  );
+  let target = output(&corpus, "r8-hvcc.mp4");
+  let mut muxer = muxer_converting(&target, ContainerName::MP4, vec![row]);
+  for frame in &frames {
+    wrote(
+      muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone())),
+      "a frame",
+    );
+  }
+  muxer
+    .finish()
+    .unwrap_or_else(|fault| panic!("the trust stop judged: {fault:?}"));
   assert_eq!(
-    record,
+    written_record(&target, b"hvcC"),
     Some(Vec::new()),
     "the hvcC FFmpeg writes there, empty"
   );
@@ -23747,6 +24223,13 @@ fn flv_sequence_starts(path: &Path) -> Vec<Vec<u8>> {
 /// ignored (`flvenc.c` 886–899): the sequence header written of no record.
 /// Named: track 0's configuration, its record 0 bytes against the `hvcC`
 /// its uncapped twin writes.
+///
+/// The road is libavformat's own conversion, which a track left to it
+/// takes still, taken here through the open's hook. **The muxer's own
+/// record retires it** (findit-studio/mediaio#94): made before the header,
+/// it is a record FLV's writer opens no buffer over, and under the same
+/// cap the file finishes — the file libavformat's conversion writes
+/// uncapped, byte for byte.
 #[cfg(feature = "test-support")]
 #[test]
 fn l234_a_sequence_header_flv_writes_of_no_record_is_named() {
@@ -23762,7 +24245,7 @@ fn l234_in_a_process_of_its_own() {
   }
   let Some(corpus) = Corpus::new() else { return };
   let hevc = hevc_annexb(&corpus);
-  let write = |name: &str, capped: bool| {
+  let write = |name: &str, capped: bool, converting: bool| {
     let (table, packets) = first_track(&hevc, TrackKind::Video, 2);
     // The row restated to name its matrix, which FLV states (L143).
     let config = stream_extradata_of(&table[0]);
@@ -23774,6 +24257,9 @@ fn l234_in_a_process_of_its_own() {
       None,
     )];
     let mut hooks = mediaencode_ffmpeg::mux::OpenHooks::default();
+    if converting {
+      hooks = hooks.with_ffmpeg_conversion();
+    }
     if capped {
       hooks = hooks.with_header(|before| if before { cap(1_000) } else { uncap() });
     }
@@ -23794,10 +24280,10 @@ fn l234_in_a_process_of_its_own() {
     }
     muxer.finish()
   };
-  write("l234-twin.flv", false).expect("the twin, finished");
+  write("l234-twin.flv", false, true).expect("the twin, finished");
   let record = flv_sequence_starts(&output(&corpus, "l234-twin.flv"))[0].len() as u64 - 5;
   assert!(record > 0, "the premise: an hvcC");
-  let fault = write("l234.flv", true).expect_err("the record left out, not passed");
+  let fault = write("l234.flv", true, true).expect_err("the record left out, not passed");
   assert_eq!(fault.stage(), MuxStage::Trailer);
   assert_eq!(
     written(&fault),
@@ -23806,6 +24292,14 @@ fn l234_in_a_process_of_its_own() {
       WrittenPart::Configuration(0),
       Finding::Length(0, record)
     ))
+  );
+  // The muxer's own record, under the same cap: finished, and the file
+  // libavformat's conversion writes uncapped.
+  write("l234-own.flv", true, false).expect("the muxer's own record, finished under the cap");
+  assert!(
+    std::fs::read(output(&corpus, "l234-own.flv")).expect("the file")
+      == std::fs::read(output(&corpus, "l234-twin.flv")).expect("the file"),
+    "the muxer's own record writes the file libavformat's conversion does"
   );
 }
 
@@ -23821,6 +24315,13 @@ fn l234_in_a_process_of_its_own() {
 /// none of the frame (`flvenc.c` 1318–1355, 1452–1454; `nal.c` 133–144).
 /// Named: the file's structure, the walk ending inside that tag, at its
 /// offset.
+///
+/// The road is libavformat's own rewrite, which a track left to it takes
+/// still, taken here through the open's hook. **The muxer's own rewrite
+/// retires it** (findit-studio/mediaio#94): the packet libavformat is
+/// handed is the rewritten one, made before the cap, and FLV rewrites
+/// nothing of it — under the same cap the file finishes, and is the file
+/// libavformat's rewrite writes uncapped, byte for byte.
 #[cfg(feature = "test-support")]
 #[test]
 fn l235_a_tag_of_a_failed_rewrite_is_named() {
@@ -23847,27 +24348,50 @@ fn l235_in_a_process_of_its_own() {
   let filler = [vec![0x0C], vec![0xFF; 5_000], vec![0x80]].concat();
   let grown = [frames[0].data().as_ref(), &start_coded(&[&filler])].concat();
   let target = output(&corpus, "l235.flv");
-  let hooks = mediaencode_ffmpeg::mux::OpenHooks::default()
-    .with_packets(|before| if before { cap(2_000) } else { uncap() });
-  let (mut muxer, _) = FfmpegOwnedMuxer::open_hooked(
-    File::create(&target).expect("create"),
-    ContainerName::new("flv"),
-    vec![row],
-    &[],
-    MuxOptions::new(),
-    hooks,
-  )
-  .expect("open");
-  wrote(
-    muxer.write_video(VideoTrackPacket::new(
-      TrackIndex::new(0),
-      video_holding(&frames[0], &grown),
-    )),
-    "the grown frame",
+  let write = |target: &Path, capped: bool, converting: bool| {
+    let row = restated(
+      &row,
+      ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_H264,
+      &config,
+      None,
+      None,
+    );
+    let mut hooks = mediaencode_ffmpeg::mux::OpenHooks::default();
+    if converting {
+      hooks = hooks.with_ffmpeg_conversion();
+    }
+    if capped {
+      hooks = hooks.with_packets(|before| if before { cap(2_000) } else { uncap() });
+    }
+    let (mut muxer, _) = FfmpegOwnedMuxer::open_hooked(
+      File::create(target).expect("create"),
+      ContainerName::new("flv"),
+      vec![row],
+      &[],
+      MuxOptions::new(),
+      hooks,
+    )
+    .expect("open");
+    wrote(
+      muxer.write_video(VideoTrackPacket::new(
+        TrackIndex::new(0),
+        video_holding(&frames[0], &grown),
+      )),
+      "the grown frame",
+    );
+    muxer.finish()
+  };
+  // The muxer's own rewrite, under the same cap: finished, and the file
+  // libavformat's rewrite writes uncapped.
+  let whole = output(&corpus, "l235-whole.flv");
+  write(&whole, false, true).expect("the file, whole");
+  let own = output(&corpus, "l235-own.flv");
+  write(&own, true, false).expect("the muxer's own rewrite, finished under the cap");
+  assert!(
+    std::fs::read(&own).expect("the file") == std::fs::read(&whole).expect("the file"),
+    "the muxer's own rewrite writes the file libavformat's does"
   );
-  let fault = muxer
-    .finish()
-    .expect_err("the tag's rewrite failed, not passed");
+  let fault = write(&target, true, true).expect_err("the tag's rewrite failed, not passed");
   let bytes = std::fs::read(&target).expect("the file");
   let at = flv_tags(&target)
     .into_iter()
@@ -23952,6 +24476,15 @@ fn h264_into_flv(
     None,
   );
   let target = output(corpus, name);
+  // Of no configuration, `extract_extradata`'s road: libavformat's own
+  // conversion, this muxer refusing the track where it makes its records.
+  #[cfg(feature = "test-support")]
+  let mut muxer = if config.is_empty() {
+    converting_with(&target, ContainerName::new("flv"), vec![row], filters(true)).0
+  } else {
+    muxer_with(&target, ContainerName::new("flv"), vec![row], filters(true))
+  };
+  #[cfg(not(feature = "test-support"))]
   let mut muxer = muxer_with(&target, ContainerName::new("flv"), vec![row], filters(true));
   for (index, (bytes, new)) in frames.iter().enumerate() {
     let at = index as i64 * 40;
@@ -24015,6 +24548,11 @@ fn r12_the_callers_new_extradata_writes_a_header_only_where_it_differs() {
 ///
 /// PLANT P632: R12's comparison removed, a header expected at every new
 /// configuration.
+///
+/// On libavformat's own conversion ([`converting_with`]): FLV's
+/// `extract_extradata` of a track of no configuration is FFmpeg's, which
+/// this muxer refuses at open where it makes the track's records (#94).
+#[cfg(feature = "test-support")]
 #[test]
 fn r12_extract_extradatas_made_sets_write_a_header_where_they_differ() {
   let Some(corpus) = Corpus::new() else { return };
@@ -24055,6 +24593,11 @@ fn r12_extract_extradatas_made_sets_write_a_header_where_they_differ() {
 /// changing at every frame — a sequence header each — or the same at every
 /// frame — none after the first: the bytes their writes after the first
 /// allocate, by this lane's counting allocator, are the same.
+///
+/// On libavformat's own conversion ([`converting_with`]): FLV's
+/// `extract_extradata` of a track of no configuration is FFmpeg's, which
+/// this muxer refuses at open where it makes the track's records (#94).
+#[cfg(feature = "test-support")]
 #[test]
 fn r12_the_comparison_allocates_nothing() {
   let Some(corpus) = Corpus::new() else { return };
@@ -24080,12 +24623,13 @@ fn r12_the_comparison_allocates_nothing() {
       None,
       None,
     );
-    let mut muxer = muxer_with(
+    let mut muxer = converting_with(
       &output(&corpus, name),
       ContainerName::new("flv"),
       vec![row],
       filters(true),
-    );
+    )
+    .0;
     let packets: Vec<_> = (0..24_i64)
       .map(|index| {
         let pps = if changing && index % 2 == 1 {
@@ -24218,6 +24762,10 @@ fn hevc_bt709(corpus: &Corpus) -> PathBuf {
 /// alone.
 ///
 /// PLANT P633: `trusted` never set — L122 red at its FLV open road.
+///
+/// On libavformat's own conversion ([`converting_with`]): FLV's
+/// `extract_extradata` of a track of no configuration is FFmpeg's, which
+/// this muxer refuses at open where it makes the track's records (#94).
 #[cfg(feature = "test-support")]
 #[test]
 fn r13_made_sets_past_the_trust_stop_turn_the_track_trusted() {
@@ -24232,7 +24780,7 @@ fn r13_made_sets_past_the_trust_stop_turn_the_track_trusted() {
   );
   let slice = escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42]);
   let target = output(&corpus, "r13-made-sets.flv");
-  let mut muxer = muxer_with(&target, ContainerName::new("flv"), vec![row], filters(true));
+  let mut muxer = converting_with(&target, ContainerName::new("flv"), vec![row], filters(true)).0;
   let mut seen = Vec::new();
   for (index, sets) in [1, 1, 65].into_iter().enumerate() {
     let units = start_coded(&[
@@ -24965,4 +25513,4993 @@ fn l248_in_a_process_of_its_own() {
       Finding::Length(4, 2_052)
     ))
   );
+}
+
+// ---------------------------------------------------------------------------
+//  The records and the length prefixes this muxer makes itself
+//  (findit-studio/mediaio#94): each held to libavformat's own conversion.
+// ---------------------------------------------------------------------------
+
+/// A VVC stream VVenC 1.13.1 made, Annex B, whole: an SPS, a PPS, an IDR
+/// picture and three pictures after it, of 176x144 —
+/// `vvencapp -s 176x144 -r 25 -f 4 --qp 51 --preset faster`, over frames of
+/// FFmpeg's `testsrc2`. Held here as text: the corpus is made by the
+/// `ffmpeg` CLI, which no build this lane meets holds libvvenc in, and
+/// nothing binary is committed.
+#[cfg(feature = "test-support")]
+const VVENC_STREAM: &str = "00000001007900ab0220800000805880911a801cdffeb084d958c10209c00ca0c5842183110819220d487a3d\
+  5a92f249a92c9116a22f1126a22452444992224d4659210b5085e10bd5a92f25ea19418b100c588081081010\
+  2a102020690810102c408081104040b2080812101064081108102c8408122041a081241070832045a1049087\
+  10d09723950cc118f1400000030040000006462000000001008100002c404888907d040000010039c40d0101\
+  8478b45fa3ccec83d2dfbb2b9f79928e60754d05f0ef91c477339cbf8a31ad161b961d87a9017c2128ba5adf\
+  0398d1378d958bc03763cb9eb30d2a712d3193073c891e337afeb0c943f41b618e6f6cf7539137b3a313f96a\
+  7945ae5daba8857f2c74dddfbc2e2441359c413bd7cc7c81e506174a4341642ca08d962a9bf2d5143225bf4c\
+  cf1056e4c44625de6dc82215848875ed2459ab486f6aab0a53aed6bb4bca7ec94484345a2f9913e23165f51c\
+  97a27782435d046553792d2cc2ce40524a550f5be8884792a3ccb20b864492bd19535d6c00b7e80754a9d85f\
+  0721d35856e7b846bca03f195cb454aa50257bb939651cd4b8223327cc6eae301dbb593783eb3fee40b58659\
+  f97b5a787f5812bcfe4aa0b8a258f810d5d7ef7ce49fb8955eb3c515ddba51ff04fb07f57309340e90b660e0\
+  2a498696726e9f201a048ade0866e9df37a84874f1bb916a5ad7d47b6ad1bab966872a5ff0ef5c7417c2e0c5\
+  8dcd4698b021b776b9f06dc2e5a08d23fb5583d32d01a207a874abb280b2d98e47b6bd251eb804e9e7e1a212\
+  67104672c5e4e599da0d77a95762f0cdffd994db5a7e4ef94046e9c91c62795caf4c5ea8bd397190c32255ef\
+  0580a9c64fac9ead0ce794643cd73f0564b45df0934c415eb1498a4a58956cbae15b8890f72ba2adfc81c5d3\
+  68999409ff3f5660b608a4db1773bc1c5befff18de0fe87ca12215f9fddecefb100000000100159405d12240\
+  3e308f576da53a91c80000000100169401d1c8e420f8c23c55743380000000010016940991e8e56040308f25\
+  60";
+
+/// `text`'s bytes, two hexadecimal digits each.
+#[cfg(feature = "test-support")]
+fn unhex(text: &str) -> Vec<u8> {
+  (0..text.len() / 2)
+    .map(|at| u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).expect("hexadecimal"))
+    .collect()
+}
+
+/// A VVC stream VVenC made at its default preset, Annex B, whole, of
+/// 176x144: an SPS, a PPS, an adaptive loop filter's prefix APS (type 17),
+/// an IDR picture and eleven pictures after it, which read the APS — the
+/// stream of the Codex final review's finding 1 (`vvenc_default.266`),
+/// held as text as [`VVENC_STREAM`] is.
+#[cfg(feature = "test-support")]
+const VVENC_ALF_STREAM: &str = "00000001007900ab0220800000805880911a801cdffeb084d958c10209c00ca0c5842183110819220d487a3d\
+  5a92f249a92c9116a22f1126a22452444992224d4659210b5085e10bd5a92f25ea19418b100c588081081010\
+  2a102020690810102c408081104040b2080812101064081108102c8408122041a081241070832045a1049087\
+  10d09723950cc118f1400000030040000006462000000001008100002c404888907d0400000001008907f18b\
+  4048001300cb42194a2dcc06c4d52a8baf45fe8d177681d1dd15e529d42321ca200000010039c41cd3ffe689\
+  e04fbf0e1ce701e548cfdec57df0f72da65984007545f1d363d20123be2a432963bff2f9f5b2c0a8fbcc7417\
+  ddf3907ed4560db54c528c524b5b726582ec6d5a26eb874f24b05d258e6a86feffad11d0214a9f9d09cc754b\
+  cfc2da7830ab5c8321d0dc43d59d0ff63dd4133e294e69d53742f69723abb8ce691946b5af8608a73b1d82e1\
+  3dfea6f1c6d9ae4fbbcf4e895109aee9b317adaa248013346b192f01167bf46d05896bf3e80a3baf6103c901\
+  511220e35c53885588000b4d6d4dd1257688ea41f66662648a1cc9badec063e97d720dc1acb4a232c66352f8\
+  ff653235ae52068c45c81c286612971c40012d427b932ed833f3041c830cd2d1cc68fcba8ebcf6a4b74a75ac\
+  0700bc378e6eb09d269b8a2f8b21e8823a5c31d6eedb160962a62bbc2373121ea541d9c935d8e296ecfcf934\
+  87fe9649af69d2f4f14dddffa2fb064c9da617653bee95918143027f5b0f4c188bdee15f72816c7d48e96f11\
+  2fe2b8c59052d40dff07c328fbe9a4d47a2d4c0d6b9dde403c10d6061c63cc9d66f706400d8d5def62f1b6eb\
+  d805578829429d21aca20f2601a382861fc367ffffffde21a78787fc5ce70ffffd4d449f834900ec2a612a52\
+  e552e7f0e55fd96c92effb4acb20d66ad54c5621e963a3700c975dad06767c901b5d8b441360a78eb770fe00\
+  b6406dc8812a6bbf13c951d3e57ab8b1cde7c43eb848b9298d02242fe3cb34bf72ccf02a798ded96981bf310\
+  3a950c35f8542676f2aa649a413a0c8f475a1ab7c6b4ad84d238499e5c4fe9cfc0b829a5beaf684c76f89399\
+  e06e90bd3ca39797d0fa0c8538f15bba3ca395305a355fa7a5f9b25b8f4da18c87ffcdbc78d4db95f6d81c7b\
+  a0e07ea17a29d5c4c34a76b209e0a0d3a9d2c2a855728f98a68b5e14f0fce4aa54551006cdbe7a081aefd446\
+  c10d30f99104d0a1100f1b225f549be17c48c6e8bc16d76fc6d6feab94136e8ae05afc56072688d6eb4f85f3\
+  06f140f42a2b41ff8aec1d589d36f65e1fe9c7e03bcb551a79259c87cd4db5520a3b93382ee4e5ffdd25c77e\
+  76aba927224ff6880eb34ccb452d2d44fdd066eac74d837abf39e0ac5fd3f9441bdb47778360cc0722d4acb4\
+  9e517bce772d0a3deeb085e8d11c446dc5544669ae1f80a3bdd82861310e5eee76b2168984937972072fab9f\
+  66afb9fd419dfb57e3565255b6c25eca29efdb70534588bf2dbe7673098ac54692c0f2e2c2105628b445fd69\
+  c836f95fc0f04e59cba5000230164c59a19324385b400faa22eb5de8762fc5f4061574027e3beba9273430c6\
+  d8967455dbeeca000e04c43cc9c48943e61c05dbd923b4fc9b8452c286fd0874b29523f622f9385ea928c40b\
+  5beb9f2a39ca71f87165cb26a0e64bb11b3d8d376a8eeb359b3cfbf6166df6bd5467e6b0d023b3ac0ef0893c\
+  8a4c22e95a2aacaa87cbf26dbf13d0cea2bc62e839b38154f3317a9856b710a4a2165b947dcfd65be97a3f09\
+  6b1d0f14c471996697f50664ab0ddc5ad5f4d6b2f5c1055ba2255a91057b2e29a1c375d99f8ef14d633b61cc\
+  6974d2e70e51214c8199644bc3c9bd0f2aba37e47f0d6501b3de984cc49c9c8a3045d44101fd9ceab5415a90\
+  915923f3e03715d6db796ff23a50e7874dcf29559d71cce1636cabd16a8b8a1430da09d67caaceea4f86905d\
+  f46687fe5145353815751b4bb90697c8ec5e85ee5e7699fed9e7c52fecbd5c8dcde73aab3c6377c0ff5f6ff3\
+  cc727f813ad5cf8e72b32a965edc3145e68facdabfd020295dd4d5e8e1ee4f3a010e16b74c58c426f2057fd2\
+  d727ed876582e4068cf2a58e0cc28ff002fb330f261145a6a66cc565eb110fe7cc16cc19d3791e9e1d704aa2\
+  e74203b317f4291c99b66927936f0b38f58e5c17c7214b50b3206760a69477de29673508c92059a9380dcb32\
+  13089f2ee6c5873943e8a25740007554130cd7fa8f646c97818e48cc325d2271d16bde7e21eefaeee7b137c8\
+  ddecd8b0a4a9fb874036f7d420bf9f4c712110257954e378185f1ff43f6d96fa83bcf1a0f839c903268173cd\
+  343d29284b9245bd8379a5edfdb9638f25f6b477928835d8e6e0ec0de06162961e5079bf0fccfeb10af8aea1\
+  bf15bf8717d7fca57a1e04044e402b8f13b56b249341d039f5e4110e3037ff847247d98f86c3d42b5733d856\
+  6655f4e2f7a443031cdf06bedfbf761268b5ef33a9aff485ea71d003caccceda7428cdc7e698f3c9b36d81b0\
+  838db811d11b6b30ca953eb8000000010014940dd1108804086ffef2ff5d3da81861afe015c3ae59184ce638\
+  03fb9914c782edd54ed66f3fb62c808d73f9bb196cddb69b0cbe707ffd5842816829fe5f2ff9b0461abd82ff\
+  dfed584cd00930bf50b77e2787b2fec163227974fcbced82acb379eeba76ee44f3a082f64538796cc42a71c5\
+  7ae1ee5b3a3a3d1f8293969275360d2bc8bc553d6693bdc702f0008881bcf34bcf6a3429c13bd09dadd82581\
+  f8237b79e306a5ffb448dd45813991f33d37d2e30c8de35e96ee0d1502eb42c9ea445073c54982b89678f971\
+  bbf4bdb22bdab4344223673942d95a1c3f6d6998f540978226bd959993167a0f63e76c7125d8dd484e238baf\
+  6f24da09b2b486d198a001e1312f15bd672c92a2921e8b9655a7d1be7cf09da1027214bc3886861c4a0af860\
+  1021469cc8136e13051462d1aea04bdbcc635230600000000100159405d1a10d08214308f0f996b10623c8b5\
+  21923c9005ddb28f55a4fa65fffcdff8e94d97d29d2d22a1facac7bc30e12b35073282a7f8ebca1008394d5f\
+  1d478d17b6bd3b2427a38af8b2d3d80e97b96ddba0930a06630f1c2795ca1a9a1194220fcbed6fa3c135c192\
+  51b2df1aababbbbafcf72dc6872f53bee6c0a1fd9bb3bc4a26dc149d6d404db90639ce16c696f1aee58fe221\
+  38cf6bcaec3141f2861e08da2f1ff086f02dd7da6604f5ecb18b900fb7d05c9f1e9064905c249b0a249b6639\
+  dcc67f05823bbac28c3284687cfc6d84802ae00000000100169401d1c84908214308f0feff8efadd8b96e239\
+  63a8b05e0bc602b213eca18603d1b1f673ae859b7517e6a285e8560da33d528c75eaaca4af5222e3270778e0\
+  5cb5fc6c8b0604688495854182ad3d0f7c9d8677f03828ad2d0b3db30570d36b6922b87c1051dc481948a1f1\
+  20d3831211e413e8e2ea47f8e50381cf79d01d73ea5d47008e9e2a08e169ac4a899d06afe047e090460a2242\
+  783019000000010016940991e8e21850c23ccefff8fffe39308050a3ed6b05237282f7ebed882129f62bb4c2\
+  c2c04d12c9f269c8a0814820e0000000010015941591a90d09614308f0e2d93ff2bef5368923b97518229209\
+  1c5a299b74afde88213ec398472f7f8032b41144ff592fa75f484209911e40ddeb03713d09d681d4106887b6\
+  eda69c82565037e48a23a1d893ccbf9ded4597cf5d3ee830e006501a08069dad57c091606a993c2d7cfaaefa\
+  eca0437f68fb8683a270d8618b4e5879c4644c0b636900ecd0f8a847818a3d21a191cde05d1459272d5fcf1f\
+  f78fa8878b331596ef000e3524000000010016941191e8e4216308f0d46ffffe3ffffd72f80c84c00ffa9488\
+  74aa079ce268871387a7bb93973bfb3f6925a378326d4905fe2f04eb7f7e4e59d1fe3b610188741ba3cc8d36\
+  7b93afdee1ed035ef6fecec7dc9061ce217b97d9f6e037fe7c11f0000000010016941991eae5616308f0f19c\
+  844d0dadc8b900cd48af2fcb33bce1531b9dc0c9abbd02d18976c37b8c9c772c4ede10147bca41e877921871\
+  e318c9d36d40040d2258520556375800fc60204f6ebffffc7ffffc26dee7beba96d37ee207c6400948000000\
+  01000c942dd1128904086ffefe6ffcf4f656cb74ec70621865af2c6338085bb92ff54c7604838822b70b961d\
+  ca8e9104833aa40188fe104f3300582eb8e7bed07833f056491163d67e553ec3ee85a192ffe15cde6177ff89\
+  330b7142c6f4b603b71d7e9d6716d66233bb5fa106bb7607bf81c33434e0a80f738ce2e5c4123cf48a068c52\
+  f84689d22a304e7b35696422ca02e4f30415ecf05218ab6c2d6a95d770ff01d74ad08785233309740b0e8691\
+  0ed29b5c17524583e2cdbd66777116e987ba4d20c09432036db0798f8d84b525d59b06ceda217f06aacaf491\
+  ee33da0fc213a6dcf5c3a972762e84f5655e4f64da3f302f4cb48ee01a255ad0cea48a7ce490c680876a4d2d\
+  12f95e32b67b4cdd87c30051aae37e03127f545fa79c4f3eed873ddf86199242c98dbc49cc853f7d54cb7da7\
+  ea9aa2b11ed5d8dabc74cc56d61173ccea9b31b346b9984d217a49bfdc7bd4f459ab7e7dac7c104df5c57e27\
+  00000001000d942591a90d09214308f0fee3fef9a125903b67001972307bf9aed4d458ee85cfb0b8ce4283df\
+  39dcbc4cb99abf1bf9eb09b32d4caf761b1dbdc47745104bc725bc178e63a757e9d126a7f98c34d483c8aa19\
+  2572ef2f5559e90946069db503ca160d3513244a1b024c38896474a5e457bf7e20576918fabbc07f310edb90\
+  ff1858bd0c8a443cb558c3c10a67bba03add94ff9c251b7296853965f30bfc895ea55db1112995c020200000\
+  0001000e942191e8e4216308f0cdfff14cd73af03495cc6d2d3e96f0a3ffffffccd2423560aeb80000000100\
+  0e942991eae5616102bcf17c06f40831e2e79e54fd69ea18899716e96bd606ff524c2bca3dbe8c221ae6c54a\
+  0c4166f650651b43a4e5af7d94e46734dd1fff96897efd01f9";
+
+/// VVenC's stream of eight pictures, 176x144: an SPS, a PPS, an adaptive
+/// loop filter's APS and an IDR picture, three after it; then the SPS and
+/// PPS again, an APS of other filters and a CRA picture, three leading
+/// pictures after it. Annex B as VVenC wrote it, held as text as
+/// [`VVENC_STREAM`] is (Claude's review of 66572c8, 17: `sw-vvc-a.266`).
+#[cfg(feature = "test-support")]
+const VVC_SWITCH_A: &str = "00000001007900ab0220800000805880911a8011fffac213656304082700a896a43d1ea544b425c8e5433046\
+  3c50000003001000000301918800000001008100002c404888907d0400000001008907d0835abe4025c0bb30\
+  5c45448c091d04a51ec868b1ea3860c7fffd7d2d90c2bb06019d1ca01a3a0000010039c40cd3cf513c9f75ae\
+  465353aadfc28b0e8ac8776483f0af7ff1f1890254264f6826fb9862943a72e1ee3e89f9f2a367ca75a803f7\
+  f21464c5317bcb2d4fa11a9fd930529560422be1654ba0963f6c78d9c5b2a90ec56bd135e7dc2cd72f3bbddb\
+  ba84b9d199244e3489d54a2d60cc1fc7c89f5c7fc01b60a3f0c2fe4e480d1b4f635a42e43decb92e69eb346e\
+  69851aee409705beda63b3d9e665b80f8fab16a9ce39281c1c7d0470396b9be6d34e8b7bd39e088c16edb630\
+  37e2445b47e760472c979f591cd4866f13cc85d450c357b15905c5d536ff3464cb13b64919e3bd4e9bd96c68\
+  6f686176ebbc719b60f09f2814234ed643f5edb2b1018d5d6f76f77a951ab88b1839a13c466a0f5c44bd2544\
+  b7b4ee9ce923834f6f772ee9375017cb7647238d262d34ef1a48e538b1186b7211318fb1c486a34259049a8f\
+  772fde883806eb3c81a9263ab577aafe79cb1287f9f3679850ae63c724bb65e2858369cd21b35386c18388cb\
+  7855f150a181a011de613fe3d40627768cf9d39be34aa44863ac7f3fd4da627c68cad5baf00449e8a96a771e\
+  4d6696db64c7bc47687b808ed9f477f234ad100bd2bd7df35280152593cf4cf32fa7364359e5c3d2d34ad467\
+  a80b8f0e42432cca4026cdafecb8923354ba086a3e7cd684554e68540ab515b90124b69c189423aeb2358983\
+  7cd8f7325286e0c65e623e34846f73f34a2e475b958763c8dd9d671045b8d3b1fbf6dc99913b7bbef3ea210b\
+  8d1c65d8a068ff9fa9e55b642b370a412e1b8eea9a0dd4b2799c0221ccc886574142904c07cc8b89fe252cc3\
+  feec7e7871d783f2f06ca00241c90bf78fbd1742073939457c56c000e1b107c61639a071d577cf6b349125e4\
+  c85d18797e330d7be64bbc78d47d43f5399947d5c5123e783865d6eb5798111dc4f17b135221f91d880b278e\
+  8f00be4229aae8ce53c5711f9ac2dc16a36947bda51985e8eddfea074a681a722efef0abc4f8d23c91f35e6f\
+  d2dd8c5011ed11176b41516fa45527dec7752742df531cadca6f1e46dad4b119dd08fe3708472d66d3029b78\
+  7b05037e32daf3483ae19863230fb706c54605a7488d4bcdc723e97bd28a19f4c0b3f8caa589ae93169eabf4\
+  ecae1362d4e91be395010a8f5d46c5b196fb8f182d234e3b3ecd1030a9b04be2d7f2bb25d24ca2b45f376c5f\
+  03034bccc520b49e236255f89a320d083b65002b203a2aba411b437c27ffca82f14dc8b248c2b2787a071fcf\
+  462d082063375c627ae0e68f49be1871f4ea6093b2a3f4da717e3f158a149bc8c4f0080abba5625ca8cc9b0b\
+  0fa43940b00defa7a6f195845dc20bdf49d63f410747d53e85110990f84462f003da35a593db8db49cf9cecd\
+  2d20dc0612d7feaf7a62e40539784d43a7e21ab7afc5f76644591b7cd2cb53ca9681c084b3342351e556c723\
+  426334ba8a0a85ed2a55fd02685e6b5e18bf4bbff068b5136bdce9e3746d538c6adde72f2e6f078f2a6ddc51\
+  1dd0b63091aa0652f0912e890de4a017f0952fb987487560a4ddf1085c3dbcb9d68007ec67b5bbc71e63196d\
+  bce9224e4e21c022883eb2af57115c0696a05d37fa1ba78641a10271d7bdedcfbe41eb6bf1062d472962509d\
+  ecc072bfae472a5cec8bdaa2586bec637ec1226b4f8f7e62b385401278103ff8d33a28ed60dc4cf1f6e406d6\
+  9c0d7a8dd4dff8c54821cad524508315360126cb5d10081b552fbdaee4f5a036357b4a8df8cc6dabda5a7b2b\
+  d4ee2b4795ecba104c45d8a721d32321f053f5bbdc02048c9a758ac1adf8d24e7f07b95e87287821f23ef28b\
+  4fe7a280f242edab2a116771eae92e02399cf1d1858ffbedc9968daf500570ad1b76e81627c1101bd56e9cf3\
+  1a98e9e412a9fdfe50e9697480ff31a914093b4d3513e10322c5aa806068589f1fb0c021f83e3e05aa850674\
+  e6745fd0557376a80217a319ee3911d4054e49c13ab7c6e07dc9ecb33fb9d2272159db4ed77de9ac75ec272c\
+  1a155a53535433faec904189a448214e565bf1640d461d0f49c85fffa9e762ac6e1c634d32e2f4f5f13b293d\
+  ff6a009cf243516018c0c20103f87c119cbb65be0fd0b738116a91503e079d3c8242212119c3651646db69bb\
+  5a220000000100159405d122406040affa0ae4c7f1451d602f642647fff1ffc74567eb7251f718e705b8ca69\
+  308b1d5c51c98718c2d61fba4a856aba8e4ec77b530756b48aa782087f01bccc6d98167207681f8c364a1c70\
+  1591efd03cd26167803d7232aab402a31bc6591daec8b6c0ba9d49fd3ab1d2f3d4f25857bbeed4607b406d19\
+  3f1644429a0a6e5d5b9f291fffffffe4fffe1c0ccaff79a406772db09c254e45e800a3800000000100169401\
+  d1c8e4218102bcfd7ffff89b16ffffd97fff62886032fac27d2aa642331c3e797745dab89e5431537544dd35\
+  4b4f43a4ed7ad5a85c9eebb8ffe33a617d04ae8f48fac9e12f735f5c0d69c137a44f475771be407ca1f0d90a\
+  18d0000000010016940991e8e561a102bcd33f1ffdec7256a38c6c8361237c2ebb1348c01870000000010079\
+  00ab0220800000805880911a8011fffac213656304082700a896a43d1ea544b425c8e54330463c5000000300\
+  1000000301918800000001008100002c404888907d0400000001008907f9832150000b003530ba8a20a88027\
+  15fff54d2a89a95d4809591cc32a93938734630000030306a46c6e88f0ca196603200000010049c41cd3fffe\
+  e89e9f7c3e00aa6bc8d2b7f57cde1feedb4c750002b25e8390c64ca90f3e496bb894473637e67da22408eec3\
+  5e2a763440e6ab9f56f0dd0b62fc9ffaf6fd9979ec7328d97ca6b065ddd169fe9996128199f52d0598cf2cb0\
+  c5c136c6ce292a9483ab58089ba560bb1a6f398c529ca6ba784f7989cce78dfcacdcd3470bf37e14a7d2550f\
+  bd8cdf3fb1aebd91025d450462f730a2b6593e41894c4f0a85c69ccc13d8572908e8a39ef81565ecc0f3e707\
+  96469ce8bfc2aaeb3c8b43fb944afaabd469874ed2ea898871d5668633445e33e17c73ecf50c89333b008ad9\
+  1d7a398c404bab8560212beff1b0a61f8d6f29d4c0347ab8e81c7a0dc41b1cf87b80bdcb9ed5481028e10f45\
+  50eae3d614f85363d55703a1751f32bd0b9299c1c5840a29a3a5530e06c38c4f91ed6c3b2cadf7f21c20b9b8\
+  0592ca7f42de4fe57452d7551e584b9483f8a59974f8e776a628b4ffbb072c4c10771ee584a0c42d6c28c4ba\
+  c8d1dcc5bf27b01cba22763bcaddc5f67287f5b9a6013d801949aa91f0751244e80a2dff24b8fdcc762a4bee\
+  5c09696c42a07fb6ebb2a5f776b9d327ed5e29fc18a591e44949613f84abda66a0e6226423c9443c868bff48\
+  ea4b07196b35419383901b29d79164e54f2d7f2d841c219c0ee3a399dd75625aa24ab2392d7aaf37bc5d7592\
+  c72eaa2c941a26ece1a283216e383d97238bfb5966a3d31003c742c39c4dfd5963f5e101415ade9dffa145cd\
+  5ddeae3cb926d4e5c130a869f57909c31a0628573dd8555075dd53f5d82faea326c0b43dddb3b698f809d530\
+  6f0f02c1560f6a5b6e1aa17efcb79baac44b4a00d283d74df9c3f65476b8cc060870679466f1ae2fcb102277\
+  45039433f1ca9043c390f79a2069533d16667f79494399290f17771fbc50c7b6ba3c03837c673bcd42bd3eca\
+  4c779ab28bb22b94f035ff96484ebce841d5f4de0b802657d946eb5c2afd255d2825fdd9092ee23a15c5fc7f\
+  19f601ce69ccab5b82b9acc6a2ece25e3215c7ba44624e6364a2802d7e40a47f8ebb774fafd9fcd50ea31a92\
+  3ffd2154d1fb0e17edca4edcf014889f35fd0c492eb1b050bbc083c553e338e1dcc3b5d2d6ee9a9b5c9ec636\
+  a0999f5e9bb88b80ddc4be4b3495879ebf45af3a2911fd45fb074c15cc5f77d6cb43e4eef2e6cd5c5fb33ee5\
+  043a7a556466a6ad655541753875540dd38ef057c98b301d58387affe381cd88703a448ee9ce86fd7fde59ad\
+  2becfa845ef9bc1e6ed361a7fd610faf2f0bb5dcf87f03516c8ac351aaa1238177569a46f5743e52a26fbbd1\
+  9f09e228bef0a1ea6417e1aeb53d629417e879cb9f2d7b1cbb7b6cb1879bb3e274909f70991b69ad7e00c2f5\
+  f1c4e0a4b67326194ccbcd5b50cfbfcd7b97b13a88e3cf23afa734470f97daa912868da7ee85fe915f312a48\
+  e73b0b7ed2145f3fa03f2326fc55145d4c0aa07e4b05f78861d53ebe80fd72ebafe9c0b5252ce0de0efb77ad\
+  b454c848889107b740096a89fbe3da7c0abdc5adb518c90e0c4290d9ed4211b15a2bf0b9d42d9922bdf55440\
+  40f5f6e8a5b8d5d0630ddba8749531fd163f1ce3f740ef11e87599fa5935f1de1740cab27efc684811adeb1b\
+  7fc146ad59b37c95a4d57646e0cd70bf70db6db3424e2731ba314885bfebb96b0ae8e9cdddc2590beeeedb42\
+  72f93f98c2b5bd674494a8340807cf36440dcb5af3a29a8b55cca70c75588eaaca25108b641ceafd056d231d\
+  ab10b933c9c7bf4b02aed6d38621930c974626839de00135d06686805b59a0787fe5865dcfaa000ef024e8e6\
+  dc35b5ed09903f5e171464f1ca2b73fa3f7ea714ed1a556dcaac0b5664505b36fb3eb01e3a9f9ef6156ebe5f\
+  30893208bf87053f51eaa14233a23a7bc3df0d2fbafbaa0acea5c15eec06c6cb27ecdef4c26a4285428ca427\
+  defcb31e0753d60f8142fc50f108916c684fb8e90d5780c765590b9ded5bb5ec1a6ab48bd1b56666cea1bb86\
+  98e80cdee17c77dcd0bcab4243a26a5bbd86a54714e338d1ae780a5ab00e23cdb4fc418835b5678df535caab\
+  a6666c39663faa6be195466bcf823196c06432a6b4cfc1389438b406055b8beaa366d7683400000001001d94\
+  15d122406040aff992cc68b228b2990d1e17617d444944b35baa03fffbb7fac8d155456a97846cd0d2dbfa16\
+  292451e2cc12c1c29c330835a0b7c09192c2cb01a8be1715cc48b516d068d59cb56d9c9d47eca7506218a5c7\
+  91f102dccac3f42c865037e9acee4ffdf3826e005fd4ef1375a3f4131ce969445416c5a67e4d30c6da1b2384\
+  fec37f9a2b9992a5bdaea16560e3b27dd5d975aa2eb667090f8311868859395a4b24901b79d44016f0000000\
+  01001e9411d1c8e421a102bcf34d593e183fe227dc788fa00226933bc341a35bd2d88160a37ccb2de1beeead\
+  4ed89a8ca61d1dbdc43bc15b45e5cfec590648fc01bf94c22af2f5f64cf44c264ad77a1c0e28c684421786f4\
+  61919afd130397e3df250b72aca7fa8f153cb08af6faf299555e737d036dec00000001001e941991e8e561a1\
+  02bcfefe3fef16fffd97fffe3aee51d1f10f5408c07123862d04fb9ff699fd2c51630d80";
+
+/// VVenC's stream of eight pictures of another size, 128x96, as
+/// [`VVC_SWITCH_A`]: its SPS and PPS and an IDR picture, three after it;
+/// then the SPS and PPS again and a CRA picture, three after it
+/// (`sw-vvc-b.266`).
+#[cfg(feature = "test-support")]
+const VVC_SWITCH_B: &str = "00000001007900ab0210800000804081846a0047ffeb084d958c10209c02a25a90f47a9512d09723950cc118\
+  f1400000030040000006462000000001008100002040c22241f4100000010039c40cc249e097af2ce66cec1b\
+  7ac41c79cb5331f5e4bc7f90465b2ae4acb6f0e85316498ea992b826c1d75a4194afbd18054d453b1642245e\
+  8a42a5f6cd4b46d602594f43da2acdd9599353ed2b764f887b1cf155ff70e1ccecd43af3645e221f14bed985\
+  cdae1d34b1e41aec512b3c64843bd9af6f28121da9e9abcd67a5a3812ca7a20a0a65c25aae601a9b1ebc9120\
+  f4d5193a33382359daaf5a6cb87455629da5dfd0642bdb66661bfdadc78cd57eb3a35aa85a889c2fa3f81973\
+  4f707e22e512505a631863f200b7cbfa019c4cea38328eaa2dc8c6c3b52e8d7aa4668cc7b836eb43be6a91bd\
+  9999bf86c9d092375ec4518f66530424c3427fa6bbf305d6f81238d12bf77bc9b231127f59595f036f9b29f4\
+  1568f9b2735ae2441158eb6586b6d00af28e86d027e33803a9e8df32a731cd98f8935ee6698fd296fa9435cc\
+  22555bd7db57a5574ba71e083eeab8b17c672bbd8f6a0ff74364b0e143ef9a3f8f9a19a437eec6c96b53ecbe\
+  69a0c2d11c4907ba44aaee53cab933feaf38ff170f65da01fe17f08c2d67dd7d60de365f427d55c634bbb2e5\
+  6d4278e08c697c81211fd90aa569ae4d85b941a8b615bb62690d884d353fc4f40fbbd77df4ac6f51346a5f06\
+  3459f3740964b0c60e271192b8375caac7a1f0054d973231afdb80c74931f6dad263b4b51143107da2691b65\
+  8458a43714db917775c3619fb9965f4fc8d2539e4601ae1165edcdfba63dac2a3e2e878d68dc1e0931cde0b8\
+  d3539f78a2d8f18a95444d6a365793c07e435e0448768cb41d15978eeb464a079c18bc09e2bed5227dd5abb3\
+  91e1c4c8e264933b1ea779c2ac55a00f42eb05255f658913d909f6f54b3db9db408f96d5ef71e92befba42d9\
+  9d92fa55328897e675ebbd89ae34c8564ef0259ab64e58c83459c4382625976722bc35c5b48f857ca7ccb921\
+  0256cb52b45ffbce69eda6aa627e539a7d4ff26720d263d4771448a51caedd0e213daf8fb4798e27c7d0348c\
+  a080b4a4d92a3f50c07f5f929badc61b63389cb8f263333296f4716f65a29da86dfccd02f55fd70a43544461\
+  0c24cc006ce1edd7b72d496a44ea61d5dff0dcdf507aa0684a09ea1fa55e53ccef0c503ff14d663836769e64\
+  878e18397b5dfcd297f80db0280dc4ff88fb1135879d6382193864b6a7d887ced5945c4bccf968d1dec745f4\
+  8736bdd79faa573691e406fcf5e41a1b9fbe5f3173ce9ff19b018e2e7a0171672a744de006778e1e8219c419\
+  139d7d58a1575e78f350ec6b6091014b8908f8b1f3b2c856274ed4c5ee023755fc311a86102009f92bfdcad7\
+  78e4da0a40b7f4f51a75d38c20a6a5c2cc10fb5ef15b7e5ebfcf2ae38a12ccaef9b7bf0bc64786e0403aeb50\
+  039214ed844c6b275340c305ab680000000100159405d122407040affac73ad55dda667f69739657b1e3a0f8\
+  297a7463efd9cbc7e14ab9975c1dfeeba73b85a31bebb0d418831408a0b67afe9911db4ce062d38a5aae0e35\
+  de8e99afc11f08f6933e33041e7845563d7c0114489045128e884551b64329cd2aee42e71c02a51dc66bb794\
+  52d515381779a51692505f51c0f26d21c4592e99c0fa9c63d7b6bf15068c12611538ea8db77a5a0795390d89\
+  f80000000100169401d1c8e421c1433c63577a3ffff8fffff5afb63e1381411e2a8163ded4948ef47e937be7\
+  178fac2769d650d802036a723b1fe5a8306fecc760397e6c1f213abbf712267da8000000010016940991e8e5\
+  61e1433cd39501a5e59aba3bdf9103b24c9000000001007900ab0210800000804081846a0047ffeb084d958c\
+  10209c02a25a90f47a9512d09723950cc118f1400000030040000006462000000001008100002040c22241f4\
+  100000010049c41cc6444f97ec54fc0f7dbf6d1f40e3ce5a998faf25e3fc8232d94d3b301426da73c9e61c52\
+  811edfd358f6e2b04f855fffbd3eb1d1addb43bcfb0f97653feb57a7f09dbe3d157ca80f9031acfe37a9d394\
+  0b946b34ab7853890937314fa0fded9613e144104fdd546cc81af158bcfd1e6a77698bbefccb524ed5a6573b\
+  c926bb3e80e828072f1dd8c150a6e1a4c2e926824a079bcdac84aa3bcb9ae66b469ead2d1a60249c07b47d81\
+  a83560bfb4c0ef0daadcc22e819dd61508d3e69e3d767a215588687871b94f263e985e0e83e6b801325c5278\
+  c98f4e7cb162cbb06f9e2245b2634baad46e78a1a859f1d0144e2bb0022ccf957442068e3203941bd7db8bf9\
+  5be9a6ba5a2bb2bff802104e0c8124e80b3a1c7f3ac188c59978ab593faa98ca448078d3fb86d273587b91a9\
+  46a37d4116e8df5c0909ce384190bc211458e128d725c8f4d74e5d2afd7c56603db121ab30fe18a71d0c2fe8\
+  0f6d5c234ac9f6dcb722a8873500438ff78f23352b39eb4b80c0fefc0315085a840295efe37cc0bf60109c6a\
+  6778acc46eefa956e2575b0a8520b634b1d76236808dc6b535757bc60046dea542daf5d321de5fca0872f382\
+  9f110050c56ee3ebe11b321442e82c507228a5ae24332e1d7f5e8ec23923f65b1fb69603a4c8906c80011997\
+  3823b901f57d588136ed0ff8529aa51c89dd7f5ab5bd966bbdbc343be0e60ef7856ccc34cde3d026ca77b31f\
+  a21d525ec03d2c5c3574fafe7ae5abcda15facff27763957577727c5dcdf4c6cf93495962812df9e696917d9\
+  a10ed8c4be4df9eecaf122fa6e1b79e80bd94b6584108113f1ec4d8d5c3d47da3607915d049de633e13c6e26\
+  b5c717e14e49caa31b1cee7bd8cbb3586d0549dec28fec7f9e00044165ef045baefe39d9a677e4278550a8e2\
+  f896d054e64ce2b984676014510a61b453f277c0d2653a22673a49f0d8e9b71d1305c38ed1b935434d1d5aef\
+  7fd5449a60bce7f42c4401e845df97ddf764aefaca94dd0792eb9fed7cabbae370d8ba92054269c3e0f013df\
+  ef92583662e3f640d7b7b9ac4bdd01d2ea543ec2bfe41c8b0107020ca6d4189d63254bcf53ec2a253ec768ea\
+  5be2d833cdbf02b2f672311c8820c4d6e0e579f18b6872278c28f24d8a3bac87023effb8bcadbe5098141890\
+  e71b6a302887ea4838486711ede363ae9fad4cda6114c2339f7bd6145be4b763bf9d8a4872ae251568baa887\
+  fec2ee582a4b1b2cbecd50710e9e084a2cdd1b1ff535cee4b9c7b0b1bb6006658cf120d7967e4230e6e564fc\
+  71fec529c7a18b92173f8f7a3f44d06fbac8d61124e83b051066d11d9c29fec0692f55c58e54186e35dad847\
+  f0e0cf1a995496d70ee81aa67d33e011eb7cdcbd71464bfbf73c1787221fc785e2987f5565ed229b35c639e7\
+  fc102b985d12731e8734788315e3a3cb19f1e403d1084ebe88303abb7384da00000001001d9415d1224070c2\
+  bcf2ee2add5e41e44442eafaa9399e9b34618a56b593c228ad045066b28e07c5d793beee69334ce0d4da01e5\
+  83ee9a657d5afa4c9a26216be288eeaef387cf122fad94c3310a15da8f7172cd843c3b73a115094476d3222f\
+  b76100aff3a36b5c8277d2879600000001001e9411d1c8e421e1033cfa4603b5d0d928ecdaedb4e5c2d33e1d\
+  6a5b971cdcff1ae84decb8edab9ebd6d372eb732b3e22ba2878e28f723bd21f4d61ab530e269fc0e0d15b844\
+  0416f1272a0af2260dee93cbe9531ebf5abb1b66edac70416e929495a7c3dd7cb9130e9d66f94e9608000000\
+  01001e941991e8e561e1433cd67ff1ffd74c670d21d26139c750240343d3db80";
+
+/// The two VVenC streams spliced at the second's IDR
+/// ([`VVC_SWITCH_A`], [`VVC_SWITCH_B`]): the first's first four access
+/// units — an SPS, a PPS, an adaptive loop filter's APS and an IDR
+/// picture, three after it — then the second's: its SPS and PPS, of
+/// another size, its IDR and three. Each unit behind a 4-byte start code.
+#[cfg(feature = "test-support")]
+fn vvc_splice() -> Vec<u8> {
+  let (a, b) = (unhex(VVC_SWITCH_A), unhex(VVC_SWITCH_B));
+  let units: Vec<&[u8]> = access_units(&a)[..4]
+    .iter()
+    .chain(&access_units(&b)[..4])
+    .flatten()
+    .copied()
+    .collect();
+  start_coded(&units)
+}
+
+/// A real encoder's stream, Annex B: the track it states, and its access
+/// units, a packet each.
+#[cfg(feature = "test-support")]
+struct Encoded {
+  name: &'static str,
+  codec: ffmpeg_next::ffi::AVCodecID,
+  /// The stream's row, of the codec tag given, afresh: a description is
+  /// handed to the muxer, not cloned.
+  row: Box<dyn Fn(Option<&[u8; 4]>) -> Described>,
+  packets: Vec<VideoTrackPacket<Ffmpeg, FfmpegBytes>>,
+  /// The stream as the encoder wrote it, which FFmpeg's decoder reads.
+  source: PathBuf,
+}
+
+#[cfg(feature = "test-support")]
+impl Encoded {
+  /// The stream the `ffmpeg` CLI made into the transport stream `path`,
+  /// which carries Annex B and states it.
+  fn of(name: &'static str, codec: ffmpeg_next::ffi::AVCodecID, path: PathBuf) -> Self {
+    let (table, packets) = whole_track(&path, TrackKind::Video);
+    let stated = stream_extradata_of(&table[0]);
+    assert!(
+      stated.starts_with(&[0, 0, 1]) || stated.starts_with(&[0, 0, 0, 1]),
+      "{name}: the premise: an Annex B configuration"
+    );
+    assert!(packets.len() >= 5, "{name}: the premise: a few packets");
+    let packets = packets
+      .iter()
+      .map(|packet| VideoTrackPacket::new(TrackIndex::new(0), video_of(packet)))
+      .collect();
+    let source = path.clone();
+    let row = move |tag: Option<&[u8; 4]>| {
+      let tag = tag.copied();
+      reticketed(table_of(&path, TrackKind::Video).remove(0), |par| {
+        use ffmpeg_next::ffi::AVColorSpace as Space;
+        if let Some(tag) = tag {
+          par.codec_tag = u32::from_le_bytes(tag);
+        }
+        // FLV's reader takes a stream of no matrix for RGB, which FLV is
+        // refused for (L143).
+        if par.color_space == Space::AVCOL_SPC_UNSPECIFIED {
+          par.color_space = Space::AVCOL_SPC_BT709;
+        }
+      })
+    };
+    Self {
+      name,
+      codec,
+      row: Box::new(row),
+      packets,
+      source,
+    }
+  }
+
+  /// VVenC's stream ([`VVENC_STREAM`]), on the corpus's H.264 track's row:
+  /// its SPS and PPS stated, and its four pictures a packet each, the
+  /// parameter sets with the first.
+  fn vvenc(corpus: &Corpus) -> Self {
+    use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+    let stream = unhex(VVENC_STREAM);
+    let units: Vec<&[u8]> = mediaencode::mediaspine::nal::annexb::units(&stream).collect();
+    assert_eq!(
+      units.iter().map(|unit| unit[1] >> 3).collect::<Vec<_>>(),
+      [15, 16, 7, 2, 2, 2],
+      "the premise: an SPS, a PPS, an IDR picture and three after it"
+    );
+    let stated = start_coded(&units[..2]);
+    let (row, frames, ..) = h264_fixture(corpus);
+    let packets = [&units[..3], &units[3..4], &units[4..5], &units[5..]]
+      .iter()
+      .enumerate()
+      .map(|(index, units)| {
+        let flags = if index == 0 {
+          PacketFlags::KEY
+        } else {
+          PacketFlags::empty()
+        };
+        let at = index as i64 * 40;
+        video_at(
+          &video_holding(&frames[0], &start_coded(units)).with_flags(flags),
+          Some(at),
+          at,
+        )
+      })
+      .collect();
+    let source = output(corpus, "vvenc.266");
+    std::fs::write(&source, &stream).expect("the raw stream");
+    Self {
+      name: "vvenc",
+      codec: VVC,
+      row: Box::new(move |tag| restated(&row, VVC, &stated, tag, None)),
+      packets,
+      source,
+    }
+  }
+}
+
+/// A transport stream the `ffmpeg` CLI makes of an encoder a machine may
+/// not hold — a hardware one: `None`, and said, where the CLI lists no
+/// such encoder, or lists one that does not open here.
+#[cfg(feature = "test-support")]
+fn generated_where_encodable(
+  corpus: &Corpus,
+  name: &str,
+  encoder: &str,
+  args: &[&str],
+) -> Option<PathBuf> {
+  let listed = std::process::Command::new("ffmpeg")
+    .args(["-hide_banner", "-loglevel", "error", "-encoders"])
+    .output()
+    .is_ok_and(|output| {
+      String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(encoder))
+    });
+  if !listed {
+    eprintln!("skip: the `ffmpeg` CLI holds no {encoder}: its streams are not among the laws'");
+    return None;
+  }
+  let out = output(corpus, name);
+  let made = std::process::Command::new("ffmpeg")
+    .args(["-y", "-loglevel", "error"])
+    .args(args)
+    .arg(&out)
+    .status()
+    .is_ok_and(|status| status.success());
+  if !made {
+    eprintln!(
+      "skip: {encoder} is listed and does not open here: its streams are not among the laws'"
+    );
+    return None;
+  }
+  Some(out)
+}
+
+/// The real encoders' streams the #94 laws run over: x264's and x265's, of
+/// a few of their profiles and tools each; VideoToolbox's H.264 and HEVC,
+/// where the machine holds them; and VVenC's.
+#[cfg(feature = "test-support")]
+fn encoded_streams(corpus: &Corpus) -> Vec<Encoded> {
+  use ffmpeg_next::ffi::AVCodecID::{AV_CODEC_ID_H264 as H264, AV_CODEC_ID_HEVC as HEVC};
+  const SOURCE: [&str; 4] = [
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=size=64x64:rate=25:duration=0.4",
+  ];
+  const LARGER: [&str; 4] = [
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=size=320x240:rate=25:duration=0.4",
+  ];
+  let made = |name: &'static str, encoder: &[&str], args: &[&str]| {
+    generated(
+      corpus,
+      &format!("l249-{name}.ts"),
+      &[&SOURCE[..], encoder, args].concat(),
+    )
+  };
+  let x264 = |name, args: &[&str]| Encoded::of(name, H264, made(name, &["-c:v", "libx264"], args));
+  let x265 = |name, format: &str, params: &str| {
+    let params = format!("log-level=error{params}");
+    Encoded::of(
+      name,
+      HEVC,
+      made(
+        name,
+        &["-c:v", "libx265"],
+        &["-pix_fmt", format, "-x265-params", &params],
+      ),
+    )
+  };
+  let mut streams = vec![
+    x264(
+      "x264-baseline",
+      &["-profile:v", "baseline", "-pix_fmt", "yuv420p"],
+    ),
+    x264(
+      "x264-high",
+      &["-profile:v", "high", "-bf", "2", "-pix_fmt", "yuv420p"],
+    ),
+    x264(
+      "x264-high10",
+      &["-profile:v", "high10", "-pix_fmt", "yuv420p10le"],
+    ),
+    x264(
+      "x264-high444",
+      &["-profile:v", "high444", "-pix_fmt", "yuv444p"],
+    ),
+    x265("x265-main", "yuv420p", ""),
+    x265("x265-main10", "yuv420p10le", ""),
+    x265(
+      "x265-hrd",
+      "yuv420p",
+      ":vbv-bufsize=500:vbv-maxrate=500:hrd=1",
+    ),
+    x265("x265-no-wpp", "yuv420p", ":wpp=0:bframes=0"),
+  ];
+  for (name, encoder, codec) in [
+    ("vt-h264", "h264_videotoolbox", H264),
+    ("vt-hevc", "hevc_videotoolbox", HEVC),
+  ] {
+    let args = [&LARGER[..], &["-c:v", encoder, "-pix_fmt", "yuv420p"]].concat();
+    if let Some(path) =
+      generated_where_encodable(corpus, &format!("l249-{name}.ts"), encoder, &args)
+    {
+      streams.push(Encoded::of(name, codec, path));
+    }
+  }
+  streams.push(Encoded::vvenc(corpus));
+  streams
+}
+
+/// The containers a stream of `codec` is written into: each its file's
+/// ending, its name, the codec tag the track states, and whether its record
+/// declares its parameter sets' arrays complete — MP4's `hvc1` and `vvc1`
+/// (`movenc.c` 1645–1650, 1716–1721; `matroskaenc.c` 1176–1179); not FLV's
+/// VVC, whose packets keep their sets, which FFmpeg's writer declares
+/// complete (`flvenc.c` 889–891).
+#[cfg(feature = "test-support")]
+fn roads(
+  codec: ffmpeg_next::ffi::AVCodecID,
+) -> Vec<(&'static str, ContainerName, Option<&'static [u8; 4]>, bool)> {
+  use ffmpeg_next::ffi::AVCodecID as Id;
+  let (mov, flv) = (|| ContainerName::new("mov"), || ContainerName::new("flv"));
+  match codec {
+    Id::AV_CODEC_ID_H264 => vec![
+      ("mp4", ContainerName::MP4, None, false),
+      ("mov", mov(), None, false),
+      ("mkv", ContainerName::MATROSKA, None, false),
+      ("flv", flv(), None, false),
+    ],
+    Id::AV_CODEC_ID_HEVC => vec![
+      ("hev1.mp4", ContainerName::MP4, Some(b"hev1"), false),
+      ("hvc1.mp4", ContainerName::MP4, Some(b"hvc1"), true),
+      // No tag stated: MP4's first of the codec, `hev1`.
+      ("mp4", ContainerName::MP4, None, false),
+      ("mov", mov(), None, false),
+      ("mkv", ContainerName::MATROSKA, None, false),
+      ("flv", flv(), None, false),
+    ],
+    _ => vec![
+      ("vvc1.mp4", ContainerName::MP4, Some(b"vvc1"), true),
+      ("vvi1.mp4", ContainerName::MP4, Some(b"vvi1"), false),
+      // No tag stated: MP4's first of the codec, `vvc1`.
+      ("mp4", ContainerName::MP4, None, true),
+      ("mkv", ContainerName::MATROSKA, None, false),
+      // FLV's packets keep their sets: no array declared complete, where
+      // FFmpeg's writer declares them so (`flvenc.c` 891).
+      ("flv", flv(), None, false),
+    ],
+  }
+}
+
+/// The record the pure layer makes of the Annex B configuration `stated`,
+/// of `codec`, its arrays `complete` or not
+/// (`mediaspine::nal::record`).
+#[cfg(feature = "test-support")]
+fn pure_record(codec: ffmpeg_next::ffi::AVCodecID, stated: &[u8], complete: bool) -> Vec<u8> {
+  use ffmpeg_next::ffi::AVCodecID as Id;
+  use mediaencode::mediaspine::nal::record::{Avcc, Hvcc, Vvcc};
+  macro_rules! written {
+    ($record:expr) => {{
+      let record = $record.expect("a record");
+      let mut out = vec![0_u8; record.len()];
+      assert_eq!(record.write(&mut out), Ok(out.len()));
+      out
+    }};
+  }
+  match codec {
+    Id::AV_CODEC_ID_H264 => written!(Avcc::of(stated)),
+    Id::AV_CODEC_ID_HEVC => written!(Hvcc::of(stated, complete)),
+    _ => written!(Vvcc::of(stated, complete)),
+  }
+}
+
+/// Where the files `a` and `b` first differ, and the sizes of both; `None`
+/// of two that are one, byte for byte — but for what libavformat draws at
+/// random for each Matroska file it writes, which is no part of what
+/// either road wrote: its SegmentUID, 16 bytes, and each track's UID, 8,
+/// in its entry and in its tags' target (`mkv_init`, `matroskaenc.c`
+/// 3555–3561, 3596–3600; written at 2616–2624, 1961 and 2369), and the
+/// CRC-32 of each element that holds one — the segment's information, its
+/// tracks and its tags.
+#[cfg(feature = "test-support")]
+fn differing(a: &Path, b: &Path) -> Option<(usize, usize, usize)> {
+  let read = |path: &Path| {
+    let mut bytes = std::fs::read(path).expect("the file");
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+      let places = |bytes: &[u8], element: &[u8]| -> Vec<usize> {
+        bytes
+          .windows(element.len())
+          .enumerate()
+          .filter(|(_, window)| *window == element)
+          .map(|(at, _)| at + element.len())
+          .collect()
+      };
+      // Each element's id and its size, then the bytes drawn.
+      for (element, drawn) in [
+        ([0x73, 0xA4, 0x90], 16),
+        ([0x73, 0xC5, 0x88], 8),
+        ([0x63, 0xC5, 0x88], 8),
+      ] {
+        for at in places(&bytes, &element) {
+          let end = (at + drawn).min(bytes.len());
+          bytes[at..end].fill(0);
+        }
+      }
+      // Each master's id, its size — as many bytes as its first's leading
+      // zeros say — and its first child, the CRC-32's id and size of 4.
+      for master in [
+        [0x15, 0x49, 0xA9, 0x66],
+        [0x16, 0x54, 0xAE, 0x6B],
+        [0x12, 0x54, 0xC3, 0x67],
+      ] {
+        for at in places(&bytes, &master) {
+          let Some(&first) = bytes.get(at) else {
+            continue;
+          };
+          let crc = at + first.leading_zeros() as usize + 1;
+          if bytes.get(crc..crc + 2) == Some(&[0xBF, 0x84][..]) && crc + 6 <= bytes.len() {
+            bytes[crc + 2..crc + 6].fill(0);
+          }
+        }
+      }
+    }
+    bytes
+  };
+  let (a, b) = (read(a), read(b));
+  (a != b).then(|| {
+    let at = a
+      .iter()
+      .zip(&b)
+      .position(|(a, b)| a != b)
+      .unwrap_or(a.len().min(b.len()));
+    (at, a.len(), b.len())
+  })
+}
+
+/// What FFmpeg's demuxer and decoder read back of `path`'s video stream
+/// (Codex final review, 11): each packet's presentation and decode time,
+/// in microseconds, in the file's order; and each picture the decoder
+/// makes, in its order — its width, its height, and a hash of its visible
+/// bytes (FNV-1a over `av_image_copy_to_buffer`'s, rows aligned to one,
+/// FFmpeg's `framemd5` bytes).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadBack {
+  times: Vec<(Option<i64>, Option<i64>)>,
+  pictures: Vec<(u32, u32, u64)>,
+}
+
+/// [`ReadBack`] of `path`. A decoder this lane's libavcodec does not hold
+/// fails the law under CI (the `CI` variable set), and is skipped by name
+/// elsewhere — `None`, said on the standard error; a packet the decoder
+/// refuses, or an error it answers but for wanting more and the end, fails
+/// it everywhere.
+#[cfg(feature = "test-support")]
+fn read_back(path: &Path) -> Option<ReadBack> {
+  read_back_from(path, None)
+}
+
+/// [`ReadBack`] of `path` from the key frame libavformat seeks to at
+/// `from` microseconds or before it, where given (`avformat_seek_file`),
+/// FFmpeg's decoder fresh there.
+#[cfg(feature = "test-support")]
+fn read_back_from(path: &Path, from: Option<i64>) -> Option<ReadBack> {
+  use ffmpeg_next::{
+    Error, Rational, Rescale, codec::context::Context, ffi, format, frame, media::Type,
+    util::error::EAGAIN,
+  };
+  let mut input = format::input(path).expect("open");
+  let stream = input.streams().best(Type::Video).expect("a video stream");
+  let index = stream.index();
+  let base = stream.time_base();
+  let decoder = Context::from_parameters(stream.parameters())
+    .expect("a context of the stream's parameters")
+    .decoder()
+    .video();
+  let mut decoder = match decoder {
+    Ok(decoder) => decoder,
+    Err(error) if std::env::var_os("CI").is_some() => {
+      panic!("{}: no decoder under CI: {error}", path.display())
+    }
+    Err(error) => {
+      eprintln!(
+        "skipped, read_back: {}: this libavcodec opens no decoder of it: {error}",
+        path.display()
+      );
+      return None;
+    }
+  };
+  if let Some(at) = from {
+    input
+      .seek(at, ..at + 1)
+      .unwrap_or_else(|error| panic!("{}: a seek to {at}: {error}", path.display()));
+  }
+  let micro = |at: Option<i64>| at.map(|at| at.rescale(base, Rational::new(1, 1_000_000)));
+  let mut back = ReadBack {
+    times: Vec::new(),
+    pictures: Vec::new(),
+  };
+  let mut picture = frame::Video::empty();
+  let mut drain = |decoder: &mut ffmpeg_next::decoder::Video, back: &mut ReadBack| loop {
+    match decoder.receive_frame(&mut picture) {
+      Ok(()) => {
+        let (width, height) = (picture.width(), picture.height());
+        let pixel: ffi::AVPixelFormat = picture.format().into();
+        let (w, h) = (
+          i32::try_from(width).expect("a width"),
+          i32::try_from(height).expect("a height"),
+        );
+        // SAFETY: the frame the decoder made holds planes of its format and
+        // dimensions; the buffer is of the size libavutil counts for them.
+        let packed = unsafe {
+          let size = ffi::av_image_get_buffer_size(pixel, w, h, 1);
+          let mut packed = vec![0_u8; usize::try_from(size).expect("a picture's size")];
+          let raw = picture.as_ptr();
+          let copied = ffi::av_image_copy_to_buffer(
+            packed.as_mut_ptr(),
+            size,
+            (*raw).data.as_ptr().cast(),
+            (*raw).linesize.as_ptr(),
+            pixel,
+            w,
+            h,
+            1,
+          );
+          assert_eq!(copied, size, "{}: the picture copied whole", path.display());
+          packed
+        };
+        let hash = packed
+          .iter()
+          .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+          });
+        back.pictures.push((width, height, hash));
+      }
+      Err(Error::Eof) => break,
+      Err(Error::Other { errno }) if errno == EAGAIN => break,
+      Err(error) => panic!("{}: the decoder: {error}", path.display()),
+    }
+  };
+  for (stream, packet) in input.packets() {
+    if stream.index() != index {
+      continue;
+    }
+    back.times.push((micro(packet.pts()), micro(packet.dts())));
+    decoder
+      .send_packet(&packet)
+      .unwrap_or_else(|error| panic!("{}: a packet the decoder takes: {error}", path.display()));
+    drain(&mut decoder, &mut back);
+  }
+  decoder.send_eof().expect("the end");
+  drain(&mut decoder, &mut back);
+  Some(back)
+}
+
+/// The times of `packets`, as [`ReadBack`] holds them.
+#[cfg(feature = "test-support")]
+fn times_of(packets: &[VideoTrackPacket<Ffmpeg, FfmpegBytes>]) -> Vec<(Option<i64>, Option<i64>)> {
+  let micro = |at: Option<Timestamp>| {
+    at.map(|at| {
+      let base = at.timebase();
+      i64::try_from(
+        i128::from(at.pts()) * 1_000_000 * i128::from(base.num()) / i128::from(base.den().get()),
+      )
+      .expect("a time")
+    })
+  };
+  packets
+    .iter()
+    .map(|packet| (micro(packet.packet().pts()), micro(packet.packet().dts())))
+    .collect()
+}
+
+/// The pictures FFmpeg's decoder makes of `path`'s video stream, counted
+/// ([`read_back`]).
+#[cfg(feature = "test-support")]
+fn decoded_pictures(path: &Path) -> Option<usize> {
+  read_back(path).map(|back| back.pictures.len())
+}
+
+/// **L249 — a real encoder's stream is written as libavformat's own
+/// conversion writes it, and read back whole**
+/// (findit-studio/mediaio#94). x264's, x265's, VideoToolbox's and VVenC's
+/// streams, Annex B, each into every container that holds it as a record
+/// and length prefixes — MP4 under each sample entry, MOV, Matroska, FLV —
+/// twice: by this muxer's own record and rewrite, and by libavformat's
+/// conversion (the open's hook). The premise is asked of each muxer: the
+/// track's records its own, or libavformat's. Then:
+///
+/// - the two files are one, byte for byte, where no documented deviation
+///   reaches the stream (`mediaspine::nal::record`'s table): not VVC's,
+///   whose `constant_frame_rate` the record writes 0, unknown; nor an
+///   out-of-band sample entry's — `avc1`, `hvc1`, `vvc1` — whose samples
+///   this muxer leaves the sets the entry holds out of, which FFmpeg's
+///   writer keeps in `avc1`'s and `vvc1`'s. VVenC's writes no general
+///   constraint information (`gci_present_flag` 0) and no sub-layer's
+///   level, of which the record is 14496-15's and not the conversion's
+///   (L256, L255);
+/// - an out-of-band entry's samples hold no parameter set;
+/// - the configuration FFmpeg's demuxer reads back is the record the pure
+///   layer makes of the stated one, byte for byte — so that record is the
+///   one FFmpeg's writer made of it here, in this process, of this
+///   libavformat;
+/// - the demuxer reads back a packet of each written, of the times written
+///   — Matroska's presentation times alone, its decode times reported lost
+///   (L259) — and FFmpeg's decoder makes the source's pictures of them,
+///   each of its size and its bytes (Codex final review, 11).
+///
+/// PLANT: a record's field written of another value — `hvcC`'s
+/// `min_spatial_segmentation_idc`, `avcC`'s chroma format — or a packet's
+/// unit left behind its start code: the files differ; a parameter set
+/// dropped that the record does not hold (finding 2): another picture.
+#[cfg(feature = "test-support")]
+#[test]
+fn l249_a_real_encoders_stream_is_written_as_libavformats_conversion_writes_it() {
+  let Some(corpus) = Corpus::new() else { return };
+  let streams = encoded_streams(&corpus);
+  let mut undecoded = Vec::new();
+  for stream in &streams {
+    for (road, container, tag, complete) in roads(stream.codec) {
+      let what = format!("{}, {road}", stream.name);
+      let write = |converting: bool| {
+        let by = if converting { "ffmpeg" } else { "own" };
+        let target = output(&corpus, &format!("l249-{}-{by}.{road}", stream.name));
+        let table = vec![(stream.row)(tag)];
+        let mut muxer = if converting {
+          muxer_converting(&target, container.clone(), table)
+        } else {
+          muxer_into(&target, container.clone(), table)
+        };
+        assert_eq!(
+          muxer.records_made(),
+          [(!converting).then_some(true)],
+          "{what}, {by}: the premise: whose the track's records are"
+        );
+        for packet in &stream.packets {
+          wrote(muxer.write_video(packet.clone()), &what);
+        }
+        muxer
+          .finish()
+          .unwrap_or_else(|fault| panic!("{what}, {by}: {fault:?}"));
+        target
+      };
+      let (own, converted) = (write(false), write(true));
+      // A sample entry whose samples hold no parameter set: MP4's and
+      // MOV's `avc1` — their H.264's tag of none — `hvc1` and `vvc1`.
+      let out_of_band = complete
+        || (stream.codec == ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_H264
+          && matches!(road, "mp4" | "mov"));
+      // Byte for byte where no deviation of the record's or the samples'
+      // reaches the stream: VVC's `constant_frame_rate`, written 0
+      // (unknown) where FFmpeg's writer writes 1; the sets the samples of
+      // an out-of-band entry hold not, where FFmpeg's writer keeps
+      // `avc1`'s and `vvc1`'s (`mediaspine::nal::record`'s table).
+      if !out_of_band && stream.codec != ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC {
+        assert_eq!(
+          differing(&own, &converted),
+          None,
+          "{what}: the file libavformat's conversion writes, byte for byte"
+        );
+      }
+      let stated = stream_extradata_of(&(stream.row)(tag));
+      let back = table_of(&own, TrackKind::Video).remove(0);
+      assert_eq!(
+        back.side_data().extradata(),
+        pure_record(stream.codec, &stated, complete),
+        "{what}: the record read back, the pure layer's of the stated configuration"
+      );
+      let read = packets(&own).swap_remove(0);
+      assert_eq!(
+        read.len(),
+        stream.packets.len(),
+        "{what}: a packet read back of each written"
+      );
+      if out_of_band {
+        let sets = |unit: &[u8]| match stream.codec {
+          ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_H264 => matches!(unit[0] & 0x1F, 7 | 8 | 13),
+          ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC => matches!((unit[0] >> 1) & 0x3F, 32..=34),
+          _ => matches!(unit[1] >> 3, 13..=16),
+        };
+        for (at, sample) in read.iter().enumerate() {
+          let mut rest = &sample.bytes[..];
+          while let [a, b, c, d, tail @ ..] = rest {
+            let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+            assert!(
+              !sets(&tail[..length]),
+              "{what}: sample {at} holds a parameter set"
+            );
+            rest = &tail[length..];
+          }
+        }
+      }
+      // What FFmpeg's demuxer and decoder read back: the source's pictures,
+      // each of its size and bytes, and the times written — but the decode
+      // times Matroska keeps not, which it reports (L259).
+      let (Some(source), Some(mine)) = (read_back(&stream.source), read_back(&own)) else {
+        undecoded.push(what);
+        continue;
+      };
+      assert_eq!(
+        mine.pictures, source.pictures,
+        "{what}: the source's pictures, of their sizes and bytes"
+      );
+      let written = times_of(&stream.packets);
+      if road == "mkv" {
+        assert_eq!(
+          mine.times.iter().map(|&(pts, _)| pts).collect::<Vec<_>>(),
+          written.iter().map(|&(pts, _)| pts).collect::<Vec<_>>(),
+          "{what}: the presentation times written"
+        );
+      } else {
+        assert_eq!(mine.times, written, "{what}: the times written");
+      }
+    }
+  }
+  if !undecoded.is_empty() {
+    eprintln!("skip: no decoder in this libavcodec, the files not decoded: {undecoded:?}");
+  }
+  let names: Vec<&str> = streams.iter().map(|stream| stream.name).collect();
+  eprintln!("L249 ran over {names:?}");
+}
+
+/// `config`'s units, each behind a 3-byte start code where it stood behind
+/// one of four, and of four where of three: the same parameter sets, and
+/// other bytes.
+#[cfg(feature = "test-support")]
+fn other_start_codes(config: &[u8]) -> Vec<u8> {
+  let code: &[u8] = if config.starts_with(&[0, 0, 0, 1]) {
+    &[0, 0, 1]
+  } else {
+    &[0, 0, 0, 1]
+  };
+  let other: Vec<u8> = mediaencode::mediaspine::nal::annexb::units(config)
+    .flat_map(|unit| [code, unit].concat())
+    .collect();
+  assert_ne!(other, config, "the premise: other bytes");
+  other
+}
+
+/// **L250 — a packet's new Annex B configuration is made a record of in
+/// its turn, and one that makes the record in use is no new one**
+/// (findit-studio/mediaio#94; `movenc.c` 7046–7074; `flvenc.c` 1255–1264;
+/// `matroskaenc.c` 3114–3118). Two streams of one encoder, of two picture
+/// sizes — x264's, and x265's — each a key frame every five: the first's
+/// five packets, then the second's from its second key frame, that packet
+/// bringing the second's configuration as new extradata, Annex B.
+///
+/// - Into MP4, FLV and Matroska, by this muxer's own records and by
+///   libavformat's conversion: the files are one, byte for byte — MP4's
+///   second sample description and FLV's second sequence header the record
+///   libavformat's writer makes, Matroska's block as it ignores the
+///   configuration — and every picture decodes. But MP4's H.264, under
+///   `avc1`: its samples hold none of the sets its descriptions hold, the
+///   new one's among them, which FFmpeg's writer keeps — the pictures and
+///   times read back the same.
+/// - A later packet restating the configuration in use behind other start
+///   codes: other bytes, and the same record. libavformat holds this
+///   muxer's records and compares those, so the file is the one written of
+///   no restatement, byte for byte; left its own conversion it holds the
+///   bytes, and writes a third description, a third sequence header, of
+///   the same record — the premise that the bytes do differ.
+///
+/// PLANT: the new configuration handed to libavformat as it is stated:
+/// MP4's description written by its own conversion, the cap's laws red
+/// (L221), and the restatement a description more.
+#[cfg(feature = "test-support")]
+#[test]
+fn l250_a_new_annex_b_configuration_is_made_a_record_of_in_its_turn() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::{AV_CODEC_ID_H264 as H264, AV_CODEC_ID_HEVC as HEVC},
+    AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  let Some(corpus) = Corpus::new() else { return };
+  let source = |size: &str, name: &str, encoder: &[&str]| {
+    let input = format!("testsrc2=size={size}:rate=25:duration=0.4");
+    generated(
+      &corpus,
+      name,
+      &[&["-f", "lavfi", "-i", &input][..], encoder].concat(),
+    )
+  };
+  let x264: &[&str] = &[
+    "-c:v",
+    "libx264",
+    "-profile:v",
+    "baseline",
+    "-pix_fmt",
+    "yuv420p",
+    "-g",
+    "5",
+  ];
+  let x265: &[&str] = &[
+    "-c:v",
+    "libx265",
+    "-pix_fmt",
+    "yuv420p",
+    "-x265-params",
+    "log-level=error:keyint=5:min-keyint=5:bframes=0",
+  ];
+  for (name, codec, encoder) in [("x264", H264, x264), ("x265", HEVC, x265)] {
+    let first = Encoded::of(
+      name,
+      codec,
+      source("64x64", &format!("l250-{name}-a.ts"), encoder),
+    );
+    let second = Encoded::of(
+      name,
+      codec,
+      source("96x64", &format!("l250-{name}-b.ts"), encoder),
+    );
+    let (stated, other) = (
+      stream_extradata_of(&(first.row)(None)),
+      stream_extradata_of(&(second.row)(None)),
+    );
+    assert_ne!(
+      pure_record(codec, &stated, false),
+      pure_record(codec, &other, false),
+      "{name}: the premise: two records"
+    );
+    assert!(
+      first.packets.len() == 10 && second.packets.len() == 10,
+      "{name}: the premise: ten packets each"
+    );
+    assert!(
+      second.packets[5]
+        .packet()
+        .flags()
+        .contains(PacketFlags::KEY),
+      "{name}: the premise: a key frame every five"
+    );
+    let bringing = |index: usize, config: &[u8]| {
+      let mut packet = second.packets[index].packet().clone();
+      packet.extra_mut().set_side_data(vec![side(NEW, config)]);
+      VideoTrackPacket::new(TrackIndex::new(0), packet)
+    };
+    let restated = other_start_codes(&other);
+    for (ending, container) in [
+      ("mp4", ContainerName::MP4),
+      ("flv", ContainerName::new("flv")),
+      ("mkv", ContainerName::MATROSKA),
+    ] {
+      let what = format!("{name}, {ending}");
+      // The first's five, then the second's from its packet 5, which
+      // brings its configuration; its packet 7 restating it where
+      // `restating`.
+      let write = |converting: bool, restating: bool| {
+        let target = output(
+          &corpus,
+          &format!(
+            "l250-{name}-{}-{}.{ending}",
+            u8::from(converting),
+            u8::from(restating)
+          ),
+        );
+        let table = vec![(first.row)(None)];
+        let mut muxer = if converting {
+          muxer_converting(&target, container.clone(), table)
+        } else {
+          muxer_into(&target, container.clone(), table)
+        };
+        for packet in &first.packets[..5] {
+          wrote(muxer.write_video(packet.clone()), &what);
+        }
+        wrote(muxer.write_video(bringing(5, &other)), &what);
+        wrote(muxer.write_video(second.packets[6].clone()), &what);
+        if restating {
+          wrote(muxer.write_video(bringing(7, &restated)), &what);
+        } else {
+          wrote(muxer.write_video(second.packets[7].clone()), &what);
+        }
+        for packet in &second.packets[8..] {
+          wrote(muxer.write_video(packet.clone()), &what);
+        }
+        assert_eq!(
+          muxer.records_made(),
+          [(!converting).then_some(true)],
+          "{what}: whose the track's records are"
+        );
+        muxer
+          .finish()
+          .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+        target
+      };
+      let own = write(false, false);
+      let converted = write(true, false);
+      // MP4's H.264 under `avc1`, its tag of none: the samples hold none of
+      // the sets their entries hold (14496-15, 5.1), which FFmpeg's writer
+      // keeps — the one difference, the pictures FFmpeg reads back the
+      // same.
+      if codec == H264 && ending == "mp4" {
+        assert!(
+          differing(&own, &converted).is_some(),
+          "{what}: the premise: x264 repeats its sets in band"
+        );
+        assert_eq!(
+          read_back(&own),
+          read_back(&converted),
+          "{what}: the pictures and times libavformat's conversion's file reads back"
+        );
+      } else {
+        assert_eq!(
+          differing(&own, &converted),
+          None,
+          "{what}: the file libavformat's conversion writes, byte for byte"
+        );
+      }
+      assert_eq!(
+        decoded_pictures(&own),
+        Some(10),
+        "{what}: a picture of each packet, of both sizes"
+      );
+      // How many configurations the file holds: MP4's sample descriptions,
+      // FLV's sequence headers.
+      let configurations = |path: &Path| match ending {
+        "mp4" => Some(written_entries(path, 78)[0].len()),
+        "flv" => Some(flv_sequence_starts(path).len()),
+        _ => None,
+      };
+      if let Some(held) = configurations(&own) {
+        assert_eq!(held, 2, "{what}: the stated one, and the one brought");
+        let record = pure_record(codec, &other, false);
+        let bytes = std::fs::read(&own).expect("the file");
+        assert!(
+          bytes
+            .windows(record.len())
+            .any(|window| window == record.as_slice()),
+          "{what}: the second, the record the pure layer makes of the configuration brought"
+        );
+      }
+      // The restatement: no new record, the file as of none; a
+      // configuration more where libavformat compares the bytes.
+      let own_restating = write(false, true);
+      assert_eq!(
+        differing(&own_restating, &own),
+        None,
+        "{what}: a configuration restated behind other start codes, the file as of none"
+      );
+      if let Some(held) = configurations(&write(true, true)) {
+        assert_eq!(
+          held, 3,
+          "{what}: the premise: other bytes, a configuration more to libavformat's conversion"
+        );
+      }
+    }
+  }
+}
+
+/// **L251 — a configuration no record is made of is libavformat's to
+/// convert, and the packets under it with it; the next a record is made of
+/// brings both back** (findit-studio/mediaio#94; `movenc.c` 7046–7074,
+/// 7083–7160; `flvenc.c` 1255–1264, 1315–1327; `hevc.c` 1401–1406; `avc.c`
+/// 43–48). Two configurations a packet may bring a track whose records are
+/// this muxer's, which it makes no record of: HEVC's of an alpha layer,
+/// whose units above the base libavformat's writer places (L141), and
+/// H.264's that is neither a record nor Annex B, which the writer writes
+/// as it is. Each is handed to libavformat as it is stated, and
+/// libavformat rewrites the packets while it is the one in use — MP4's by
+/// the sample description, FLV's by the stream's extradata — where this
+/// muxer rewrote them under its own record.
+///
+/// Five packets, each a frame behind in-band parameter sets where HEVC's:
+/// one under the stated configuration, one bringing the configuration no
+/// record is made of, one under it, one bringing the stated configuration
+/// back, one under that. By this muxer's records and by libavformat's
+/// conversion the file is one, byte for byte — MP4 under `hev1` and under
+/// `hvc1`, whose samples drop the parameter sets by either rewriter, and
+/// FLV; and the track tells which of the two rewrote each.
+///
+/// PLANT: the packet under a configuration left to libavformat rewritten
+/// by this muxer too: libavformat's conversion finds no start code in it
+/// and writes the whole behind a length more; the packet under the record
+/// brought back left as it is: a sample of start codes.
+#[cfg(feature = "test-support")]
+#[test]
+fn l251_a_configuration_no_record_is_made_of_is_left_to_libavformat_with_its_packets() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::{AV_CODEC_ID_H264 as H264, AV_CODEC_ID_HEVC as HEVC},
+    AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  let Some(corpus) = Corpus::new() else { return };
+  // HEVC: a slice, and one behind the parameter sets a key frame repeats.
+  let slice = escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42]);
+  let (row, frames) = recoded_fixture(&corpus, &start_coded(&[&slice]));
+  let hevc_frames: Vec<Video> = [
+    start_coded(&[
+      &hevc_vps(0, None),
+      &hevc_sps(0, 0, 1, None),
+      &hevc_pps(),
+      &slice,
+    ]),
+    start_coded(&[&slice]),
+    start_coded(&[&hevc_pps(), &slice, &slice]),
+  ]
+  .iter()
+  .zip(&frames)
+  .map(|(bytes, frame)| video_holding(frame, bytes))
+  .collect();
+  let alpha = start_coded(&[
+    &hevc_vps(0, Some(1)),
+    &hevc_sps(0, 0, 1, None),
+    &hevc_pps(),
+    &hevc_sps(1, 0, 0, None),
+    &hevc_pps_of(1),
+  ]);
+  // H.264: the corpus's frames behind start codes, and a configuration
+  // that opens on neither a start code nor a record's version.
+  let (h264_row, h264_frames, sps, pps) = h264_fixture(&corpus);
+  let stated_h264 = start_coded(&[&sps, &pps]);
+  let neither = [&sps[..], &pps[..]].concat();
+  assert!(
+    neither.len() > 6 && neither[0] != 1 && !neither.starts_with(&[0, 0]),
+    "the premise: neither a record nor Annex B"
+  );
+  let hevc_base = hevc_base();
+  let mp4 = ContainerName::MP4;
+  let flv = ContainerName::new("flv");
+  type Tag = Option<&'static [u8; 4]>;
+  let cases: [(
+    &str,
+    _,
+    Tag,
+    &ContainerName,
+    &str,
+    &[u8],
+    &[u8],
+    &[Video],
+    &Described,
+  ); 5] = [
+    (
+      "hev1",
+      HEVC,
+      Some(b"hev1"),
+      &mp4,
+      "mp4",
+      &hevc_base,
+      &alpha,
+      &hevc_frames,
+      &row,
+    ),
+    (
+      "hvc1",
+      HEVC,
+      Some(b"hvc1"),
+      &mp4,
+      "mp4",
+      &hevc_base,
+      &alpha,
+      &hevc_frames,
+      &row,
+    ),
+    (
+      "hevc",
+      HEVC,
+      None,
+      &flv,
+      "flv",
+      &hevc_base,
+      &alpha,
+      &hevc_frames,
+      &row,
+    ),
+    (
+      "avc1",
+      H264,
+      None,
+      &mp4,
+      "mp4",
+      &stated_h264,
+      &neither,
+      &h264_frames,
+      &h264_row,
+    ),
+    (
+      "h264",
+      H264,
+      None,
+      &flv,
+      "flv",
+      &stated_h264,
+      &neither,
+      &h264_frames,
+      &h264_row,
+    ),
+  ];
+  for (name, codec, tag, container, ending, stated, left, frames, row) in cases {
+    let what = format!("{name}, {ending}");
+    let bringing = |frame: &Video, config: &[u8], at: i64| {
+      let mut packet = frame.clone();
+      packet.extra_mut().set_side_data(vec![side(NEW, config)]);
+      video_at(&packet, Some(at), at)
+    };
+    let write = |converting: bool| {
+      let target = output(
+        &corpus,
+        &format!("l251-{name}-{}.{ending}", u8::from(converting)),
+      );
+      let table = vec![restated(row, codec, stated, tag, None)];
+      let mut muxer = if converting {
+        muxer_converting(&target, container.clone(), table)
+      } else {
+        muxer_into(&target, container.clone(), table)
+      };
+      // Whose the rewrite of the next packet is: this muxer's, under a
+      // record it made; libavformat's, under a configuration left to it.
+      let whose = |muxer: &FfmpegOwnedMuxer<File>, own: bool, when: &str| {
+        assert_eq!(
+          muxer.records_made(),
+          [(!converting).then_some(own)],
+          "{what}: {when}"
+        );
+      };
+      whose(&muxer, true, "at the open");
+      wrote(muxer.write_video(video_at(&frames[0], Some(0), 0)), &what);
+      wrote(muxer.write_video(bringing(&frames[1], left, 40)), &what);
+      whose(&muxer, false, "a configuration no record is made of");
+      wrote(muxer.write_video(video_at(&frames[2], Some(80), 80)), &what);
+      whose(&muxer, false, "a packet under it");
+      wrote(muxer.write_video(bringing(&frames[0], stated, 120)), &what);
+      whose(&muxer, true, "the stated configuration brought back");
+      wrote(
+        muxer.write_video(video_at(&frames[1], Some(160), 160)),
+        &what,
+      );
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      target
+    };
+    let (own, converted) = (write(false), write(true));
+    assert_eq!(
+      differing(&own, &converted),
+      None,
+      "{what}: the file libavformat's conversion writes, byte for byte"
+    );
+    assert_eq!(packets(&own)[0].len(), 5, "{what}: five packets read back");
+  }
+}
+
+/// **L252 — MP4's packet of bytes whose rewrite is none is refused by
+/// name** (findit-studio/mediaio#94; `nal.c` 74–111; `hevc.c` 1204–1250;
+/// `movenc.c` 7083–7160, 7433–7443). libavformat's own conversion writes a
+/// sample of no bytes of a packet that holds no unit — no start code, or
+/// under `hvc1` parameter sets alone — its rewrite made after MP4 has
+/// taken the packet; handed the rewrite this muxer makes, a packet of no
+/// bytes, MP4 drops it before it makes a sample (7433–7443). The two files
+/// would differ, so the packet is refused, [`PayloadRule::NoUnit`]:
+/// nothing allocated, the packet handed back untouched, the file the one
+/// written of no such packet. Under `hev1`, which keeps the parameter
+/// sets, a packet of them alone is a sample like any other.
+///
+/// FLV and Matroska write a tag, a block, of no bytes of either road: the
+/// packet is taken, the file libavformat's conversion writes, byte for
+/// byte.
+///
+/// PLANT: the rule unjudged: MP4 drops the packet, a sample fewer than the
+/// write audit counts, the finish a fault.
+#[cfg(feature = "test-support")]
+#[test]
+fn l252_mp4s_packet_whose_rewrite_is_none_is_refused_by_name() {
+  use ffmpeg_next::ffi::AVCodecID::{AV_CODEC_ID_H264 as H264, AV_CODEC_ID_HEVC as HEVC};
+  let Some(corpus) = Corpus::new() else { return };
+  let slice = escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42]);
+  let (row, hevc_frames) = recoded_fixture(&corpus, &start_coded(&[&slice]));
+  let (h264_row, h264_frames, sps, pps) = h264_fixture(&corpus);
+  let vvenc = Encoded::vvenc(&corpus);
+  let vvc_frames: Vec<Video> = vvenc
+    .packets
+    .iter()
+    .map(|packet| packet.packet().clone())
+    .collect();
+  let (hevc_stated, h264_stated) = (hevc_base(), start_coded(&[&sps, &pps]));
+  let hevc = |tag: &'static [u8; 4]| restated(&row, HEVC, &hevc_stated, Some(tag), None);
+  let h264 = || restated(&h264_row, H264, &h264_stated, None, None);
+  // No start code; and parameter sets alone.
+  let no_code: &[u8] = &[0x11, 0x22, 0x33];
+  let sets = hevc_base();
+  type Row<'a> = &'a dyn Fn() -> Described;
+  let (hev1, hvc1, vvc1) = (
+    || hevc(b"hev1"),
+    || hevc(b"hvc1"),
+    || (vvenc.row)(Some(b"vvc1")),
+  );
+  let mp4: [(&str, Row<'_>, &[Video], &[&[u8]], &[&[u8]]); 4] = [
+    ("avc1", &h264, &h264_frames, &[no_code], &[]),
+    ("hev1", &hev1, &hevc_frames, &[no_code], &[&sets]),
+    ("hvc1", &hvc1, &hevc_frames, &[no_code, &sets], &[]),
+    ("vvc1", &vvc1, &vvc_frames, &[no_code], &[]),
+  ];
+  for (name, row, frames, refused, taken) in mp4 {
+    let what = format!("{name}, mp4");
+    // The frames, each in its time; `between` offered after the first.
+    let write = |converting: bool, between: &[&[u8]], tag: &str| {
+      let target = output(&corpus, &format!("l252-{name}-{tag}.mp4"));
+      let mut muxer = if converting {
+        muxer_converting(&target, ContainerName::MP4, vec![row()])
+      } else {
+        muxer_into(&target, ContainerName::MP4, vec![row()])
+      };
+      let mut at = 0;
+      for (index, frame) in frames.iter().take(3).enumerate() {
+        wrote(muxer.write_video(video_at(frame, Some(at), at)), &what);
+        at += 40;
+        if index > 0 {
+          continue;
+        }
+        for bytes in between {
+          let offered = video_at(&video_holding(frame, bytes), Some(at), at);
+          if converting || taken.contains(bytes) {
+            wrote(muxer.write_video(offered), &what);
+            at += 40;
+          } else {
+            let (refusal, back) = by_container(refusing!(muxer.write_video(offered.clone())));
+            assert_eq!(refusal, payload(PayloadRule::NoUnit), "{what}: {bytes:?}");
+            untouched!(offered, back);
+          }
+        }
+      }
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      target
+    };
+    let plain = write(false, &[], "plain");
+    assert_eq!(
+      differing(&write(false, refused, "refused"), &plain),
+      None,
+      "{what}: a packet refused leaves the file as of none"
+    );
+    // The premise: libavformat's own conversion takes each, a sample of no
+    // bytes — an entry more in the sample tables, and none in `mdat`.
+    let sizes = |path: &Path| written_tables(path).remove(0).1;
+    let converted = sizes(&write(true, refused, "converted"));
+    let kept = sizes(&plain);
+    assert_eq!(kept.len(), 3, "{what}: the three frames");
+    assert_eq!(
+      converted[1..],
+      [&vec![0; refused.len()][..], &kept[1..]].concat(),
+      "{what}: the premise: a sample of no bytes of each, of libavformat's conversion"
+    );
+    // The first sample: VVenC's first packet holds its SPS and PPS, which
+    // `vvc1`'s samples hold not and FFmpeg's writer keeps.
+    if name == "vvc1" {
+      assert!(converted[0] > kept[0], "{what}: the sets FFmpeg's keeps");
+    } else {
+      assert_eq!(converted[0], kept[0], "{what}: the first sample");
+    }
+    // A packet whose rewrite is of bytes is no such packet.
+    if !taken.is_empty() {
+      assert_eq!(
+        differing(
+          &write(false, taken, "taken"),
+          &write(true, taken, "taken-converted")
+        ),
+        None,
+        "{what}: a packet of parameter sets, kept: libavformat's conversion's file, byte for byte"
+      );
+    }
+  }
+  // FLV and Matroska: taken, a tag and a block of no bytes.
+  let others: [(&str, Row<'_>, &[Video], ContainerName, &str); 4] = [
+    (
+      "h264",
+      &h264,
+      &h264_frames,
+      ContainerName::new("flv"),
+      "flv",
+    ),
+    (
+      "hevc",
+      &hev1,
+      &hevc_frames,
+      ContainerName::new("flv"),
+      "flv",
+    ),
+    ("h264", &h264, &h264_frames, ContainerName::MATROSKA, "mkv"),
+    ("hevc", &hev1, &hevc_frames, ContainerName::MATROSKA, "mkv"),
+  ];
+  for (name, row, frames, container, ending) in others {
+    let what = format!("{name}, {ending}");
+    let write = |converting: bool| {
+      let target = output(
+        &corpus,
+        &format!("l252-{name}-{}.{ending}", u8::from(converting)),
+      );
+      let mut muxer = if converting {
+        muxer_converting(&target, container.clone(), vec![row()])
+      } else {
+        muxer_into(&target, container.clone(), vec![row()])
+      };
+      wrote(muxer.write_video(video_at(&frames[0], Some(0), 0)), &what);
+      wrote(
+        muxer.write_video(video_at(&video_holding(&frames[1], no_code), Some(40), 40)),
+        &what,
+      );
+      wrote(muxer.write_video(video_at(&frames[2], Some(80), 80)), &what);
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      target
+    };
+    assert_eq!(
+      differing(&write(false), &write(true)),
+      None,
+      "{what}: a packet of no unit: libavformat's conversion's file, byte for byte"
+    );
+  }
+}
+
+/// An H.264 unit of filler data, of `len` bytes of it.
+#[cfg(feature = "test-support")]
+fn h264_filler(len: usize) -> Vec<u8> {
+  let mut unit = vec![0x0C];
+  unit.extend(core::iter::repeat_n(0xFF, len));
+  unit.push(0x80);
+  unit
+}
+
+/// **L253 — the packet this muxer writes in place is paid for fallibly: its
+/// room refused, the write is a fault by name, and the muxer goes on as it
+/// stood** (findit-studio/mediaio#94; `av_new_packet`, `packet.c` 98–110;
+/// `av_packet_new_side_data`, 229–248, in FFmpeg 9.0.2). In a process of its own: H.264 of
+/// an Annex B configuration into MP4, the track's records this muxer's.
+///
+/// - A packet of a 5 KB unit, offered with libavutil's allocations capped
+///   at 2 000 bytes: the one packet libavformat would be handed is not
+///   allocated — a fault of the write, the base's packet never built
+///   ([`OutputError::Build`]) — as the same packet's copy is not, on the
+///   road libavformat's own conversion takes.
+/// - A packet bringing a configuration whose record is past 1 000 bytes —
+///   200 PPSs — its own bytes few, capped at 1 000: the packet is
+///   allocated and the record's side data is not; the same fault.
+///
+/// Neither reached libavformat, so the output is not failed, and nothing
+/// was recorded: the `moov`'s bound, the report and whose the track's
+/// records are stand where they stood. Each offered again uncapped is
+/// taken, and the file is the one never refused, byte for byte, which is
+/// the one libavformat's conversion writes.
+///
+/// PLANT: the room's refusal unanswered — the packet handed on unwritten:
+/// a sample of bytes that are not the rewrite's; a failed build recorded as
+/// a write: the bound moved, the second offer a description more.
+#[cfg(feature = "test-support")]
+#[test]
+fn l253_a_rewritten_packets_room_refused_is_a_fault_the_muxer_goes_on_from() {
+  in_its_own_process("l253_in_a_process_of_its_own");
+}
+
+/// L253's body, alone in its process.
+#[cfg(feature = "test-support")]
+#[test]
+fn l253_in_a_process_of_its_own() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::AV_CODEC_ID_H264 as H264, AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  if !alone_for("l253_in_a_process_of_its_own") {
+    return;
+  }
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, sps, pps) = h264_fixture(&corpus);
+  let stated = start_coded(&[&sps, &pps]);
+  let large = video_at(
+    &video_holding(&frames[1], &start_coded(&[&h264_filler(5_000)])),
+    Some(40),
+    40,
+  );
+  let many: Vec<&[u8]> = core::iter::once(&sps[..])
+    .chain(core::iter::repeat_n(&pps[..], 200))
+    .collect();
+  let brought = start_coded(&many);
+  assert!(
+    pure_record(H264, &brought, false).len() > 1_000,
+    "the premise: a record past the cap"
+  );
+  let mut bringing = video_holding(&frames[2], &start_coded(&[&h264_filler(100)]));
+  bringing
+    .extra_mut()
+    .set_side_data(vec![side(NEW, &brought)]);
+  let bringing = video_at(&bringing, Some(80), 80);
+  let last = video_at(&frames[2], Some(120), 120);
+  let open = |name: &str, converting: bool| {
+    let target = output(&corpus, name);
+    let table = vec![restated(&row, H264, &stated, None, None)];
+    let muxer = if converting {
+      muxer_converting(&target, ContainerName::MP4, table)
+    } else {
+      muxer_into(&target, ContainerName::MP4, table)
+    };
+    (target, muxer)
+  };
+  // The write of `packet` under the cap: a fault of the write, the packet
+  // never built, and the muxer where it stood.
+  let refused = |muxer: &mut FfmpegOwnedMuxer<File>,
+                 packet: &VideoTrackPacket<Ffmpeg, FfmpegBytes>,
+                 bytes: usize,
+                 what: &str| {
+    let stood = (
+      muxer.movie_box_bound(),
+      muxer.report().clone(),
+      muxer.records_made(),
+    );
+    cap(bytes);
+    let result = muxer.write_video(packet.clone());
+    uncap();
+    match result {
+      Err(MuxError::Fault(fault)) => {
+        assert_eq!(
+          fault.stage(),
+          MuxStage::Write {
+            track: TrackIndex::new(0)
+          },
+          "{what}"
+        );
+        assert!(
+          matches!(fault.error(), Some(OutputError::Build(_))),
+          "{what}: {fault:?}"
+        );
+      }
+      other => panic!(
+        "{what}: {:?}",
+        other.map_err(|error| error.map_packet(drop))
+      ),
+    }
+    assert_eq!(
+      (
+        muxer.movie_box_bound(),
+        muxer.report().clone(),
+        muxer.records_made()
+      ),
+      stood,
+      "{what}: the muxer where it stood"
+    );
+  };
+  let first = video_at(&frames[0], Some(0), 0);
+  let run = |name: &str, converting: bool, capped: bool| {
+    let (target, mut muxer) = open(name, converting);
+    let what = format!("{name}, capped: {capped}");
+    wrote(muxer.write_video(first.clone()), &what);
+    if capped {
+      refused(&mut muxer, &large, 2_000, "the packet's room");
+    }
+    wrote(muxer.write_video(large.clone()), &what);
+    if capped && !converting {
+      refused(&mut muxer, &bringing, 1_000, "the record's room");
+    }
+    wrote(muxer.write_video(bringing.clone()), &what);
+    wrote(muxer.write_video(last.clone()), &what);
+    muxer
+      .finish()
+      .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+    target
+  };
+  let never = run("l253-never.mp4", false, false);
+  assert_eq!(
+    differing(&run("l253-refused.mp4", false, true), &never),
+    None,
+    "each refused, and taken again: the file never refused, byte for byte"
+  );
+  assert_eq!(
+    written_entries(&never, 78)[0].len(),
+    2,
+    "the configuration brought, a description of its own"
+  );
+  // The road libavformat's own conversion takes: the packet's copy refused
+  // the same, and the same file.
+  assert_eq!(
+    differing(&run("l253-converted.mp4", true, true), &never),
+    None,
+    "the file libavformat's conversion writes, byte for byte"
+  );
+}
+
+/// **L254 — a rewritten packet costs one allocation, of its own size, and
+/// nothing that grows with it** (findit-studio/mediaio#94; the owner's
+/// constraint: the exact size computed first, allocated once and fallibly,
+/// written in place, nothing growing on the per-packet path). In a process
+/// of its own, for libavutil's cap.
+///
+/// - **This muxer's side.** Six packets into MP4 (`avc1`, `hev1`, `hvc1`),
+///   FLV and Matroska, by this muxer's own rewrite: once each a unit of 100
+///   bytes, once each 41 units and 24 KB behind in-band parameter sets.
+///   What the writes allocate of Rust's allocator is the same to the byte —
+///   the rewrite counted in place and written into libavformat's packet,
+///   no buffer of this muxer's between — and the same as the writes of the
+///   road that hands libavformat the packet as it is.
+/// - **libavutil's side.** MP4 under `hvc1`, a packet of a 100 KB slice
+///   behind its parameter sets, which the sample drops: with libavutil's
+///   allocations capped a byte under the sample's size and the packet's
+///   padding the write is refused, the packet not built (L253); capped at
+///   exactly that, it is taken. So libavformat is handed one allocation of
+///   the size counted, and movenc makes none larger of it. The premise:
+///   libavformat's own conversion, the cap at the packet's own size and
+///   padding so that its copy is made, rewrites it through a dynamic buffer
+///   grown by halves past the cap (`ff_hevc_annexb2mp4`, `hevc.c`
+///   1204–1250; `aviobuf.c` 1281–1311) — a sample of no bytes, named at
+///   `finish` (L224).
+///
+/// PLANT: the rewrite made in a buffer of the muxer's and copied: the 24 KB
+/// packets' writes 24 KB of Rust's allocator dearer each; the room
+/// allocated with slack, or doubled: taken under the cap a byte short.
+#[cfg(feature = "test-support")]
+#[test]
+fn l254_a_rewritten_packet_costs_one_allocation_of_its_own_size() {
+  in_its_own_process("l254_in_a_process_of_its_own");
+}
+
+/// L254's body, alone in its process.
+#[cfg(feature = "test-support")]
+#[test]
+fn l254_in_a_process_of_its_own() {
+  use ffmpeg_next::ffi::AVCodecID::{AV_CODEC_ID_H264 as H264, AV_CODEC_ID_HEVC as HEVC};
+  if !alone_for("l254_in_a_process_of_its_own") {
+    return;
+  }
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, sps, pps) = h264_fixture(&corpus);
+  let frame = &frames[0];
+  let h264_stated = start_coded(&[&sps, &pps]);
+  let hevc_stated = hevc_base();
+  // A slice of `len` bytes after its header, none of them a start code's.
+  let h264_slice = |len: usize| [&[0x65][..], &vec![0x55; len]].concat();
+  let hevc_slice = |len: usize| [&hevc_header(19, 0)[..], &vec![0x55; len]].concat();
+  let (vps, hevc_sps, hevc_pps) = (hevc_vps(0, None), hevc_sps(0, 0, 1, None), hevc_pps());
+  // A packet of one small unit; and one of parameter sets, a 20 KB unit
+  // and forty of 100 bytes.
+  let h264_packets = {
+    let small = start_coded(&[&h264_slice(100)]);
+    let (large, unit) = (h264_slice(20_000), h264_slice(100));
+    let mut units: Vec<&[u8]> = vec![&sps, &pps, &large];
+    units.extend(core::iter::repeat_n(&unit[..], 40));
+    (small, start_coded(&units))
+  };
+  let hevc_packets = {
+    let small = start_coded(&[&hevc_slice(100)]);
+    let (large, unit) = (hevc_slice(20_000), hevc_slice(100));
+    let mut units: Vec<&[u8]> = vec![&vps, &hevc_sps, &hevc_pps, &large];
+    units.extend(core::iter::repeat_n(&unit[..], 40));
+    (small, start_coded(&units))
+  };
+  let h264 = || restated(&row, H264, &h264_stated, None, None);
+  let hevc = |tag: Option<&'static [u8; 4]>| restated(&row, HEVC, &hevc_stated, tag, None);
+  let (hev1, hvc1, untagged) = (
+    || hevc(Some(b"hev1")),
+    || hevc(Some(b"hvc1")),
+    || hevc(None),
+  );
+  type Row<'a> = &'a dyn Fn() -> Described;
+  let (flv, mkv) = (ContainerName::new("flv"), ContainerName::MATROSKA);
+  let roads: [(&str, Row<'_>, &(Vec<u8>, Vec<u8>), ContainerName, &str); 6] = [
+    ("avc1", &h264, &h264_packets, ContainerName::MP4, "mp4"),
+    ("hev1", &hev1, &hevc_packets, ContainerName::MP4, "mp4"),
+    ("hvc1", &hvc1, &hevc_packets, ContainerName::MP4, "mp4"),
+    ("h264", &h264, &h264_packets, flv.clone(), "flv"),
+    ("hevc", &untagged, &hevc_packets, flv, "flv"),
+    ("hevc", &untagged, &hevc_packets, mkv, "mkv"),
+  ];
+  for (name, row, (small, large), container, ending) in roads {
+    let what = format!("{name}, {ending}");
+    // What six writes allocate of Rust's allocator, the packets made
+    // before them.
+    let spent = |converting: bool, bytes: &[u8]| {
+      let target = output(
+        &corpus,
+        &format!(
+          "l254-{name}-{}-{}.{ending}",
+          u8::from(converting),
+          bytes.len()
+        ),
+      );
+      let mut muxer = if converting {
+        muxer_converting(&target, container.clone(), vec![row()])
+      } else {
+        muxer_into(&target, container.clone(), vec![row()])
+      };
+      let held = video_holding(frame, bytes);
+      let mut spent = 0;
+      for index in 0..6 {
+        let packet = video_at(&held, Some(40 * index), 40 * index);
+        let before = allocated();
+        let result = muxer.write_video(packet);
+        spent += allocated() - before;
+        wrote(result, &what);
+      }
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      spent
+    };
+    let (own_small, own_large) = (spent(false, small), spent(false, large));
+    let (converted_small, converted_large) = (spent(true, small), spent(true, large));
+    eprintln!(
+      "L254 {what}: own {own_small} and {own_large} bytes, converting {converted_small} and \
+       {converted_large}"
+    );
+    assert!(large.len() > 24_000, "{what}: the premise: 24 KB a packet");
+    assert_eq!(
+      own_small, own_large,
+      "{what}: nothing of this muxer's grows with the packet"
+    );
+    assert_eq!(
+      (own_small, own_large),
+      (converted_small, converted_large),
+      "{what}: the rewrite allocates nothing the road that hands the packet as it is does not"
+    );
+  }
+  // libavutil's side: `hvc1`, a slice of 100 KB behind its parameter sets.
+  let slice = hevc_slice(100_000);
+  let packet = start_coded(&[&vps, &hevc_sps, &hevc_pps, &slice]);
+  let (small, sample) = (4 + hevc_slice(100).len(), 4 + slice.len());
+  let padding = ffmpeg_next::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+  let first = video_at(
+    &video_holding(frame, &start_coded(&[&hevc_slice(100)])),
+    Some(0),
+    0,
+  );
+  let large = video_at(&video_holding(frame, &packet), Some(40), 40);
+  let open = |name: &str, converting: bool| {
+    let target = output(&corpus, name);
+    let muxer = if converting {
+      muxer_converting(&target, ContainerName::MP4, vec![hvc1()])
+    } else {
+      muxer_into(&target, ContainerName::MP4, vec![hvc1()])
+    };
+    (target, muxer)
+  };
+  let (own, mut muxer) = open("l254-own.mp4", false);
+  wrote(muxer.write_video(first.clone()), "the first");
+  cap(sample + padding - 1);
+  let short = muxer.write_video(large.clone());
+  uncap();
+  match short {
+    Err(MuxError::Fault(fault)) => assert!(
+      matches!(fault.error(), Some(OutputError::Build(_))),
+      "a byte short: {fault:?}"
+    ),
+    other => panic!(
+      "a byte short: {:?}",
+      other.map_err(|error| error.map_packet(drop))
+    ),
+  }
+  cap(sample + padding);
+  let exact = muxer.write_video(large.clone());
+  uncap();
+  wrote(exact, "the sample's size and its padding");
+  muxer.finish().expect("finished");
+  assert_eq!(
+    written_tables(&own)[0].1,
+    [small as u32, sample as u32],
+    "the samples, the second of the size counted"
+  );
+  // The premise: libavformat's own conversion, its copy of the packet
+  // made, grows a buffer past the cap, and writes a sample of no bytes.
+  let (_, mut muxer) = open("l254-converted-capped.mp4", true);
+  wrote(muxer.write_video(first.clone()), "the first");
+  cap(packet.len() + padding);
+  let taken = muxer.write_video(large.clone());
+  uncap();
+  wrote(taken, "the premise: the conversion's failure unanswered");
+  let fault = muxer
+    .finish()
+    .expect_err("the premise: a sample of no bytes");
+  assert_eq!(
+    written(&fault),
+    Some((
+      Some(TrackIndex::new(0)),
+      WrittenPart::SampleSizes,
+      Finding::Length(small as u64, (small + sample) as u64)
+    )),
+    "the premise: {fault:?}"
+  );
+  // And the file is the one libavformat's conversion writes uncapped.
+  let (converted, mut muxer) = open("l254-converted.mp4", true);
+  wrote(muxer.write_video(first), "the first");
+  wrote(muxer.write_video(large), "the large");
+  muxer.finish().expect("finished");
+  assert_eq!(differing(&own, &converted), None, "byte for byte");
+}
+
+/// `escaped`'s bytes, each emulation prevention byte — a 3 after two zeros
+/// — dropped: a NAL unit's RBSP of its payload ([`escaped`]'s inverse).
+#[cfg(feature = "test-support")]
+fn unescaped(escaped: &[u8]) -> Vec<u8> {
+  let mut rbsp = Vec::with_capacity(escaped.len());
+  let mut zeros = 0;
+  for &byte in escaped {
+    if zeros >= 2 && byte == 3 {
+      zeros = 0;
+      continue;
+    }
+    rbsp.push(byte);
+    zeros = if byte == 0 { zeros + 1 } else { 0 };
+  }
+  rbsp
+}
+
+/// What [`Encoded::vvenc_edited`] writes into VVenC's SPS's profile, tier
+/// and level, which VVenC writes of none of them.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+struct VvencEdit {
+  /// The lower sub-layers, of five, each given a level.
+  levelled: &'static [usize],
+  /// Whether it writes its general constraint information
+  /// ([`vvenc_constraint_info`]).
+  gci: bool,
+  sub_profiles: &'static [u32],
+}
+
+/// VVenC's SPS's frame-only and multilayer flags, then the general
+/// constraint information [`VvencEdit`] writes, as the SPS writes it — the
+/// bytes 14496-15's `VvcPTLRecord` holds from the flags on
+/// (`general_constraint_info`): `gci_present_flag` 1, the 71 constraint
+/// bits 0 (H.266, 7.3.3.2), `gci_num_additional_bits` 13 — the six flags
+/// of H.266's second edition 0, and seven reserved bits, 1 and 0 by turns
+/// from a 1 — then zeros to the byte. Twelve bytes.
+#[cfg(feature = "test-support")]
+fn vvenc_constraint_info() -> Vec<u8> {
+  let mut bits = vec![true, false, true];
+  bits.extend([false; 71]);
+  bits.extend((0..8).rev().map(|bit| 13 >> bit & 1 == 1));
+  bits.extend([false; 6]);
+  bits.extend((0..7).map(|bit| bit % 2 == 0));
+  bits.resize(bits.len().div_ceil(8) * 8, false);
+  bits
+    .chunks(8)
+    .map(|byte| byte.iter().fold(0, |acc, &bit| acc << 1 | u8::from(bit)))
+    .collect()
+}
+
+#[cfg(feature = "test-support")]
+impl Encoded {
+  /// VVenC's stream ([`VVENC_STREAM`]), its SPS's profile, tier and level
+  /// edited as `edit` states, on the corpus's H.264 track's row: its SPS
+  /// and PPS stated and in no packet, and its four pictures a packet each.
+  ///
+  /// VVenC's SPS is of six sub-layers, and its profile, tier and level —
+  /// from the RBSP's third byte — frame only, of no general constraint
+  /// information, no sub-layer's level and no sub-profile (H.266 7.3.3.1):
+  /// its RBSP's fifth byte the frame-only flag and zeros, its sixth the five
+  /// sub-layers' level flags and the reserved bits after them, all 0, its
+  /// seventh `ptl_num_sub_profiles`, 0. Each edit is in whole bytes, the
+  /// SPS going on after them as it was: the sub-profiles counted and put
+  /// after their count; the flag of each sub-layer `i` levelled set — at
+  /// bit `3 + i`, the highest sub-layer's first — and a byte of level 16,
+  /// Level 1 (A.4.1), put after the flags of each set; and the fifth byte
+  /// [`vvenc_constraint_info`]'s bytes.
+  fn vvenc_edited(corpus: &Corpus, name: &'static str, edit: VvencEdit) -> Self {
+    use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+    let stream = unhex(VVENC_STREAM);
+    let units: Vec<&[u8]> = mediaencode::mediaspine::nal::annexb::units(&stream).collect();
+    assert_eq!(
+      units.iter().map(|unit| unit[1] >> 3).collect::<Vec<_>>(),
+      [15, 16, 7, 2, 2, 2],
+      "the premise: an SPS, a PPS, an IDR picture and three after it"
+    );
+    let (header, payload) = units[0].split_at(2);
+    let mut rbsp = unescaped(payload);
+    assert_eq!(
+      escaped(header, &rbsp),
+      units[0],
+      "the premise: the SPS's RBSP, escaped again, the SPS"
+    );
+    assert_eq!(
+      (rbsp[1] >> 5, rbsp[4], rbsp[5], rbsp[6]),
+      (5, 0x80, 0, 0),
+      "the premise: six sub-layers; frame only, no general constraint information; no \
+       sub-layer's level; no sub-profile"
+    );
+    assert!(
+      edit.levelled.iter().all(|&i| i < 5),
+      "the premise: lower sub-layers"
+    );
+    rbsp[6] = u8::try_from(edit.sub_profiles.len()).expect("the premise: a count of a byte");
+    let idcs = edit.sub_profiles.iter().flat_map(|idc| idc.to_be_bytes());
+    rbsp.splice(7..7, idcs);
+    rbsp[5] = edit
+      .levelled
+      .iter()
+      .fold(0, |flags, &i| flags | 1 << (3 + i));
+    rbsp.splice(6..6, edit.levelled.iter().map(|_| 16));
+    if edit.gci {
+      rbsp.splice(4..5, vvenc_constraint_info());
+    }
+    let sps = escaped(header, &rbsp);
+    let stated = start_coded(&[&sps, units[1]]);
+    let (row, frames, ..) = h264_fixture(corpus);
+    let packets = units[2..]
+      .iter()
+      .enumerate()
+      .map(|(index, unit)| {
+        let flags = if index == 0 {
+          PacketFlags::KEY
+        } else {
+          PacketFlags::empty()
+        };
+        let at = index as i64 * 40;
+        video_at(
+          &video_holding(&frames[0], &start_coded(&[unit])).with_flags(flags),
+          Some(at),
+          at,
+        )
+      })
+      .collect();
+    let source = output(corpus, &format!("{name}.266"));
+    std::fs::write(&source, [&stated[..], &start_coded(&units[2..])].concat())
+      .expect("the raw stream");
+    Self {
+      name,
+      codec: VVC,
+      row: Box::new(move |tag| restated(&row, VVC, &stated, tag, None)),
+      packets,
+      source,
+    }
+  }
+}
+
+/// **L255 — a VVC stream's sub-layers' levels, its parameter sets in the
+/// record alone, are read by FFmpeg's decoder** (findit-studio/mediaio#94).
+/// VVenC's stream, its SPS stating the levels of some of its lower
+/// sub-layers — the lowest, two apart, all five — and its packets its
+/// pictures alone, into every container that holds VVC as a record and
+/// length prefixes, by this muxer's own record. 14496-15's `VvcPTLRecord`
+/// writes the sub-layers' level flags from the highest lower sub-layer's
+/// at the byte's top bit down, and FFmpeg's readers read them so — its
+/// decoder's (`cbs_h266.c` 287–295) and its bitstream filter's
+/// (`vvc_mp4toannexb.c` 103–109) — where FFmpeg's writer sets them at the
+/// byte's low bits, the lowest sub-layer's at bit 0 (`vvc.c` 740–748).
+/// (The bitstream filter then skips none of the levels the flags count —
+/// the skip is left out, `vvc_mp4toannexb.c` 110–115 — and reads any
+/// record that writes a level out of place, FFmpeg's own among them; the
+/// decoder's reading is the one held here.) Then, of each:
+///
+/// - the premise: the track's records the muxer's own;
+/// - the configuration FFmpeg's demuxer reads back is the record the pure
+///   layer makes of the stated one, byte for byte;
+/// - FFmpeg's decoder, where this libavcodec holds one, opens of that
+///   record and makes a picture of each packet: it found the parameter
+///   sets in the record, where alone they are.
+///
+/// PLANT: the flags written at the byte's low bits, as `vvc.c` writes them:
+/// the decoder reads other levels than were written, then the arrays out
+/// of place, and does not open (`vvc_decode_init`, `dec.c` 1280–1283).
+#[cfg(feature = "test-support")]
+#[test]
+fn l255_a_vvc_streams_sub_layer_levels_in_the_record_alone_are_read_by_ffmpegs_decoder() {
+  let Some(corpus) = Corpus::new() else { return };
+  let decodable = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::from(
+    ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC,
+  ))
+  .is_some();
+  for (name, levelled) in [
+    ("vvenc-level-0", &[0][..]),
+    ("vvenc-levels-1-3", &[1, 3]),
+    ("vvenc-levels-all", &[0, 1, 2, 3, 4]),
+  ] {
+    let edit = VvencEdit {
+      levelled,
+      gci: false,
+      sub_profiles: &[],
+    };
+    let stream = Encoded::vvenc_edited(&corpus, name, edit);
+    for (road, container, tag, complete) in roads(stream.codec) {
+      let what = format!("{name}, {road}");
+      let own = output(&corpus, &format!("l255-{name}.{road}"));
+      let mut muxer = muxer_into(&own, container, vec![(stream.row)(tag)]);
+      assert_eq!(
+        muxer.records_made(),
+        [Some(true)],
+        "{what}: the premise: the track's records the muxer's own"
+      );
+      for packet in &stream.packets {
+        wrote(muxer.write_video(packet.clone()), &what);
+      }
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      let stated = stream_extradata_of(&(stream.row)(tag));
+      assert_eq!(
+        table_of(&own, TrackKind::Video)
+          .remove(0)
+          .side_data()
+          .extradata(),
+        pure_record(stream.codec, &stated, complete),
+        "{what}: the record read back, the pure layer's of the stated configuration"
+      );
+      if decodable {
+        assert_eq!(
+          decoded_pictures(&own),
+          Some(stream.packets.len()),
+          "{what}: FFmpeg's decoder opens of the record, and makes a picture of each packet"
+        );
+      }
+    }
+  }
+  if !decodable {
+    eprintln!("skip: no VVC decoder in this libavcodec, the files not decoded");
+  }
+}
+
+/// What FFmpeg's `vvc_mp4toannexb` makes of the `vvcC` `record` as it
+/// opens (`vvc_extradata_to_annexb`, `libavcodec/bsf/vvc_mp4toannexb.c`
+/// 40–191): the parameter sets it finds, behind four-byte start codes —
+/// the configuration it states in its output's — or the error it opens
+/// with. `None` where this libavcodec holds no such filter.
+#[cfg(feature = "test-support")]
+fn vvc_mp4toannexb(record: &[u8]) -> Option<Result<Vec<u8>, i32>> {
+  vvc_filtered(c"vvc_mp4toannexb", record)
+}
+
+/// What libavcodec's VVC bitstream filter `name` makes of the `vvcC`
+/// `record` as it opens: its output's configuration, or the error it opens
+/// with; `None` where this libavcodec holds no such filter. `vvc_metadata`
+/// is CBS's: it reads the record unit by unit, each by its syntax, and
+/// writes the units it read back (`ff_cbs_bsf_generic_init`,
+/// `cbs_bsf.c`).
+#[cfg(feature = "test-support")]
+fn vvc_filtered(name: &core::ffi::CStr, record: &[u8]) -> Option<Result<Vec<u8>, i32>> {
+  use ffmpeg_next::ffi::{
+    AV_INPUT_BUFFER_PADDING_SIZE, AVBSFContext, AVCodecID, AVMediaType, av_bsf_alloc, av_bsf_free,
+    av_bsf_get_by_name, av_bsf_init, av_mallocz,
+  };
+  // SAFETY: the filter is libavcodec's own, looked up by its name; the
+  // context is allocated by `av_bsf_alloc`, which owns its parameters, and
+  // freed by `av_bsf_free` once read. The input's extradata is allocated
+  // zeroed with its padding by `av_mallocz`, as the parameters' own
+  // allocation is, the context freeing it with them. The output's
+  // extradata is read, while the context lives, for the length it states,
+  // and only where it states one.
+  unsafe {
+    let filter = av_bsf_get_by_name(name.as_ptr());
+    if filter.is_null() {
+      return None;
+    }
+    let mut context: *mut AVBSFContext = core::ptr::null_mut();
+    assert_eq!(av_bsf_alloc(filter, &raw mut context), 0, "allocated");
+    let input = (*context).par_in;
+    (*input).codec_type = AVMediaType::AVMEDIA_TYPE_VIDEO;
+    (*input).codec_id = AVCodecID::AV_CODEC_ID_VVC;
+    let data = av_mallocz(record.len() + AV_INPUT_BUFFER_PADDING_SIZE as usize).cast::<u8>();
+    assert!(!data.is_null(), "allocated");
+    core::ptr::copy_nonoverlapping(record.as_ptr(), data, record.len());
+    (*input).extradata = data;
+    (*input).extradata_size = i32::try_from(record.len()).expect("small");
+    let opened = av_bsf_init(context);
+    let made = if opened < 0 {
+      Err(opened)
+    } else {
+      let output = (*context).par_out;
+      let len = usize::try_from((*output).extradata_size).expect("a length");
+      if (*output).extradata.is_null() || len == 0 {
+        Ok(Vec::new())
+      } else {
+        Ok(core::slice::from_raw_parts((*output).extradata, len).to_vec())
+      }
+    };
+    av_bsf_free(&raw mut context);
+    Some(made)
+  }
+}
+
+/// **L256 — a VVC stream's general constraint information, written as
+/// 14496-15 lays it out, is read past in place by FFmpeg's readers**
+/// (findit-studio/mediaio#94). VVenC writes none (`gci_present_flag` 0);
+/// its SPS edited to write one — no constraint, thirteen additional bits
+/// ([`vvenc_constraint_info`]) — and a sub-profile, under no sub-layer's
+/// level and under two, its packets its pictures alone, into every
+/// container that holds VVC as a record and length prefixes, by this
+/// muxer's own record. Of each:
+///
+/// - the premise: the track's records the muxer's own;
+/// - the configuration FFmpeg's demuxer reads back is the record the pure
+///   layer makes of the stated one, byte for byte: its
+///   `num_bytes_constraint_info` 12 and its `general_constraint_info` the
+///   SPS's own bytes from its frame-only flag to its constraint
+///   information's alignment, as 14496-15 lays the field out — where
+///   FFmpeg's writer writes nine bytes, of no `gci_present_flag` and no
+///   additional bit (`vvc.c` 194–202, 717–738);
+/// - FFmpeg's decoder, where this libavcodec holds one, opens of that
+///   record and makes a picture of each packet: its reader skipped the
+///   field by its count, and read the sub-layers' level flags, the levels,
+///   the sub-profile and the arrays after it in place (`cbs_h266.c`
+///   283–300);
+/// - FFmpeg's `vvc_mp4toannexb` ([`vvc_mp4toannexb`]), where no level is
+///   written, finds the stated SPS and PPS in it. Where levels are, it
+///   reads them for what follows them (it skips none,
+///   `vvc_mp4toannexb.c` 110–115), and makes of the record what it makes
+///   of the record of the same stream of no general constraint
+///   information: the field moves nothing it reads.
+///
+/// PLANT: the count written a byte short of the field: the decoder's
+/// reader takes the field's last byte for the level flags and the rest out
+/// of place, and the decoder refuses the first packet, of no parameter set
+/// (`AVERROR_INVALIDDATA`). FFmpeg's nine bytes; the additional bits
+/// written 0; no `gci_present_flag`: the count, or the field not the SPS's
+/// bytes.
+#[cfg(feature = "test-support")]
+#[test]
+fn l256_a_vvc_streams_general_constraint_information_is_read_past_in_place() {
+  let Some(corpus) = Corpus::new() else { return };
+  let decodable = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::from(
+    ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC,
+  ))
+  .is_some();
+  let field = vvenc_constraint_info();
+  assert_eq!(field.len(), 12, "the premise: twelve bytes");
+  for (name, levelled) in [("vvenc-gci", &[][..]), ("vvenc-gci-levels-1-3", &[1, 3])] {
+    let edit = VvencEdit {
+      levelled,
+      gci: true,
+      sub_profiles: &[0x1234_5678],
+    };
+    let stream = Encoded::vvenc_edited(&corpus, name, edit);
+    let plain = Encoded::vvenc_edited(&corpus, name, VvencEdit { gci: false, ..edit });
+    for (road, container, tag, complete) in roads(stream.codec) {
+      let what = format!("{name}, {road}");
+      let own = output(&corpus, &format!("l256-{name}.{road}"));
+      let mut muxer = muxer_into(&own, container, vec![(stream.row)(tag)]);
+      assert_eq!(
+        muxer.records_made(),
+        [Some(true)],
+        "{what}: the premise: the track's records the muxer's own"
+      );
+      for packet in &stream.packets {
+        wrote(muxer.write_video(packet.clone()), &what);
+      }
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      let stated = stream_extradata_of(&(stream.row)(tag));
+      let record = table_of(&own, TrackKind::Video)
+        .remove(0)
+        .side_data()
+        .extradata()
+        .to_vec();
+      assert_eq!(
+        record,
+        pure_record(stream.codec, &stated, complete),
+        "{what}: the record read back, the pure layer's of the stated configuration"
+      );
+      if decodable {
+        assert_eq!(
+          decoded_pictures(&own),
+          Some(stream.packets.len()),
+          "{what}: FFmpeg's decoder opens of the record, and makes a picture of each packet"
+        );
+      }
+      match vvc_mp4toannexb(&record) {
+        None => {}
+        Some(converted) if levelled.is_empty() => assert_eq!(
+          converted,
+          Ok(stated.clone()),
+          "{what}: vvc_mp4toannexb finds the stated SPS and PPS"
+        ),
+        Some(converted) => {
+          let none = pure_record(
+            plain.codec,
+            &stream_extradata_of(&(plain.row)(tag)),
+            complete,
+          );
+          assert_eq!(
+            converted,
+            vvc_mp4toannexb(&none).expect("the filter"),
+            "{what}: vvc_mp4toannexb makes of it what it makes of the stream's of none"
+          );
+        }
+      }
+      assert_eq!(record[4], 12, "{what}: num_bytes_constraint_info");
+      assert_eq!(
+        record[7..19],
+        field,
+        "{what}: general_constraint_info, the SPS's bytes"
+      );
+    }
+  }
+  if !decodable {
+    eprintln!("skip: no VVC decoder in this libavcodec, the files not decoded");
+  }
+  if vvc_mp4toannexb(&[]).is_none() {
+    eprintln!("skip: no vvc_mp4toannexb in this libavcodec, the records not converted");
+  }
+}
+
+/// A VVC SPS of a 1920 by 1080 picture in coding tree blocks of 128 — 15
+/// columns of them by 9 rows — stating its profile, tier and level, cut
+/// into two subpictures side by side, each its own, of 7 columns and of 8
+/// (`sps_num_subpics_minus1` 1; H.266, 7.3.2.4): each position coded in
+/// Ceil(Log2(15)) and Ceil(Log2(9)) bits, 4 and 4, 16 in all; ids of one
+/// bit, not mapped; a bit depth `depth` less 8. FFmpeg's writer counts 31
+/// bits a position (`vvc.c` 381–384), 124 in all, and reads past the bit
+/// depth into the bits after it, which the SPS goes on with and no record
+/// reads: ones, then an id length of one bit, no mapping, and `misread`,
+/// which it takes for the bit depth less 8.
+#[cfg(feature = "test-support")]
+fn vvc_sps_subpictures(depth: u32, misread: u32) -> Vec<u8> {
+  let ue_bits = |value: u32| 2 * (32 - (value + 1).leading_zeros()) - 1;
+  let mut syntax = Syntax::default()
+    .u(0, 4)
+    .u(0, 4)
+    .u(0, 3)
+    .u(1, 2)
+    .u(2, 2)
+    .u(1, 1)
+    // Its profile, tier and level: Main 10, of no constraint information,
+    // the alignment's zeros, no sub-profile.
+    .u(1, 7)
+    .u(0, 1)
+    .u(83, 8)
+    .u(1, 1)
+    .u(0, 1)
+    .u(0, 1)
+    .u(0, 5)
+    .u(0, 8)
+    // No gradual decoding refresh, no reference picture resampling; the
+    // picture; no conformance window.
+    .u(0, 1)
+    .u(0, 1)
+    .ue(1920)
+    .ue(1080)
+    .u(0, 1)
+    // Subpictures: two, independent, not of one size; the first's width
+    // and height less one, the second's column and row.
+    .u(1, 1)
+    .ue(1)
+    .u(1, 1)
+    .u(0, 1)
+    .u(6, 4)
+    .u(8, 4)
+    .u(7, 4)
+    .u(0, 4)
+    // Ids of one bit, not mapped; the bit depth.
+    .ue(0)
+    .u(0, 1)
+    .ue(depth);
+  for _ in 16 + 1 + 1 + ue_bits(depth)..124 {
+    syntax = syntax.u(1, 1);
+  }
+  let syntax = syntax.ue(0).u(0, 1).ue(misread).u(0, 8);
+  escaped(&[0x00, (15 << 3) | 1], &syntax.rbsp())
+}
+
+/// **L257 — a VVC SPS of subpictures is read as H.266 codes it, and taken
+/// in every container** (review 2, 13). FFmpeg's writer counts a
+/// subpicture's position in `av_ceil_log2` of `AV_CEIL_RSHIFT` of an
+/// `unsigned` width and height, whose negation shifts as unsigned — 31
+/// bits where H.266 codes Ceil(Log2) of the picture's columns and rows
+/// (`vvc.c` 332–333, 381–388) — and reads the bit depth out of place: the
+/// record reads it in place, as FFmpeg's own CBS does, of a `uint16_t`
+/// (`cbs_h266.h` 322; `cbs_h266_syntax_template.c` 1129–1132, 1137–1279),
+/// the seventh row of `mediaspine::nal::record`'s table. Two SPSs of two
+/// subpictures and a bit depth of 10 ([`vvc_sps_subpictures`]) — the CBS
+/// reads 10 of each — one of which FFmpeg's writer reads a depth of 16,
+/// which `vvcC`'s 3 bits hold not, and one a depth of 8:
+///
+/// - each taken at open and as new extradata in MP4, FLV and Matroska, by
+///   this muxer's records — Matroska judged of the record its writer is
+///   handed, as MP4 and FLV are, and not of FFmpeg's misreading;
+/// - its record read back, under each sample entry and in each container,
+///   the pure layer's, its bit depth 10;
+/// - where libavformat converts (the open's hook): the first refused by
+///   name in each, of the writer's mirror, which reads the depth as FFmpeg
+///   reads it; the second written, its record's bit depth 8 — the record
+///   FFmpeg writes, the pure layer's but for the depth.
+///
+/// PLANT: Matroska judged of the Annex B whoever makes the record (7c91ae8):
+/// the first refused in Matroska alone. The record's SPS read as FFmpeg
+/// reads its subpictures: the depths read back are FFmpeg's.
+#[cfg(feature = "test-support")]
+#[test]
+fn l257_a_vvc_sps_of_subpictures_is_read_as_h266_codes_it_in_every_container() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+  let config = |misread: u32| start_coded(&[&vvc_sps_subpictures(2, misread), &vvc_unit(16)]);
+  let cases = [
+    ("misread 16", config(8), false),
+    ("misread 8", config(0), false),
+  ];
+  vvcc_law(
+    "l257",
+    &[
+      (ContainerName::MP4, "mp4"),
+      (ContainerName::new("flv"), "flv"),
+      (ContainerName::MATROSKA, "mkv"),
+    ],
+    (&vvc_sets(0, 1, 1), true),
+    &cases,
+  );
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames) = recoded_fixture(&corpus, &start_coded(&[&vvc_unit(8)]));
+  let depth = |record: &[u8]| record[3] >> 5;
+  for (index, (name, config, _)) in cases.iter().enumerate() {
+    for (road, container, tag, complete) in roads(VVC) {
+      let what = format!("l257 {name}, {road}");
+      let table = || vec![restated(&row, VVC, config, tag, None)];
+      let write = |muxer: &mut FfmpegOwnedMuxer<File>, by: &str| {
+        for frame in &frames {
+          muxer
+            .write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone()))
+            .map_err(|error| error.map_packet(drop))
+            .unwrap_or_else(|error| panic!("{what}, {by}: a frame: {error:?}"));
+        }
+      };
+      let own = output(&corpus, &format!("l257-{index}-own.{road}"));
+      let mut muxer = muxer_into(&own, container.clone(), table());
+      assert_eq!(
+        muxer.records_made(),
+        [Some(true)],
+        "{what}: the premise: the track's records this muxer's"
+      );
+      write(&mut muxer, "own");
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}: {fault:?}"));
+      let record = table_of(&own, TrackKind::Video)
+        .remove(0)
+        .side_data()
+        .extradata()
+        .to_vec();
+      assert_eq!(
+        record,
+        pure_record(VVC, config, complete),
+        "{what}: the record read back, the pure layer's"
+      );
+      assert_eq!(depth(&record), 2, "{what}: the bit depth H.266 codes");
+
+      let converted = output(&corpus, &format!("l257-{index}-ffmpeg.{road}"));
+      let opened = FfmpegOwnedMuxer::open_hooked(
+        File::create(&converted).expect("create"),
+        container,
+        table(),
+        &[],
+        MuxOptions::new(),
+        mediaencode_ffmpeg::mux::OpenHooks::default().with_ffmpeg_conversion(),
+      );
+      if index == 0 {
+        assert!(
+          matches!(opened, Err(MuxOpenError::ConfigurationInvalid { .. })),
+          "{what}, converted: {:?}",
+          opened.map(drop)
+        );
+        continue;
+      }
+      let (mut muxer, _) = opened.unwrap_or_else(|error| panic!("{what}, converted: {error:?}"));
+      assert_eq!(
+        muxer.records_made(),
+        [None],
+        "{what}: the premise: the track's records libavformat's"
+      );
+      write(&mut muxer, "converted");
+      muxer
+        .finish()
+        .unwrap_or_else(|fault| panic!("{what}, converted: {fault:?}"));
+      let made = table_of(&converted, TrackKind::Video)
+        .remove(0)
+        .side_data()
+        .extradata()
+        .to_vec();
+      assert_eq!(
+        depth(&made),
+        0,
+        "{what}: the bit depth FFmpeg's writer reads"
+      );
+      // But for the depth, and the `constant_frame_rate` the record writes
+      // 0, unknown, where FFmpeg's writer writes 1 (Codex final review, 7).
+      let but_depth = |record: &[u8]| [&record[..2], &[record[2] & !0x0C], &record[4..]].concat();
+      // FLV's: FFmpeg's writer declares the arrays complete, which the
+      // pure layer does not of FLV's packets, which keep their sets.
+      let ours = if road == "flv" {
+        pure_record(VVC, config, true)
+      } else {
+        record.clone()
+      };
+      assert_eq!(
+        but_depth(&made),
+        but_depth(&ours),
+        "{what}: FFmpeg's record, the pure layer's but for the depth and the frame rate"
+      );
+    }
+  }
+}
+
+/// **L259 — a container that writes one of a packet's two times reports
+/// the other's loss** (Codex's final review of 843c176, 9; a gap of every
+/// codec's, not #94's): Matroska and WebM write a block's presentation
+/// time and no decode time (`matroskaenc.c` 3136), and IVF likewise
+/// (`ivfenc.c` 75–88), so that every packet's decode time, which every
+/// packet states, is lost — reported once, at the track's first packet,
+/// though its two times are one ([`Rewrite::DecodeTimes`]); Matroska's
+/// video in VFW mode — JPEG 2000 — writes the decode time and not the
+/// presentation time (2072–2081), reported at the first packet whose two
+/// differ ([`Rewrite::PresentationTimes`]), and no decode times lost. The
+/// review's VVC in Matroska, of times 0, 40, 160 and 200 ms, among the
+/// first: its decode times reported.
+///
+/// PLANT: the report of the first packet whose two times differ, as
+/// before: WebM's packets of one time report nothing.
+#[test]
+fn l259_a_container_that_writes_one_time_reports_the_others_loss() {
+  let Some(corpus) = Corpus::new() else { return };
+  let decode_times = |track: usize| Uncarried::Rewritten {
+    track: TrackIndex::new(track),
+    rewrite: Rewrite::DecodeTimes,
+  };
+  let times = |report: &mediaencode_ffmpeg::MuxReport| {
+    lines(report, |line| {
+      matches!(
+        line,
+        Uncarried::Rewritten {
+          rewrite: Rewrite::DecodeTimes | Rewrite::PresentationTimes,
+          ..
+        }
+      )
+    })
+  };
+  #[rustfmt::skip]
+  let vp8 = generated(&corpus, "l259-vp8.webm", &[
+    "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=25:duration=0.12", "-c:v", "libvpx",
+  ]);
+  for (container, name) in [
+    ("webm", "l259.webm"),
+    ("matroska", "l259.mkv"),
+    ("ivf", "l259.ivf"),
+  ] {
+    let (table, frames) = first_track(&vp8, TrackKind::Video, 3);
+    let target = output(&corpus, name);
+    let mut muxer = muxer_into(&target, ContainerName::new(container), table);
+    for (at, frame) in frames.iter().enumerate() {
+      let at = 40 * at as i64;
+      muxer
+        .write_video(video_at(&video_of(frame), Some(at), at))
+        .map_err(|error| error.map_packet(drop))
+        .expect("a frame");
+      assert_eq!(
+        times(muxer.report()),
+        [decode_times(0)],
+        "{container}: once"
+      );
+    }
+    muxer.finish().expect("finished");
+  }
+
+  #[rustfmt::skip]
+  let j2k = generated(&corpus, "l259-j2k.mkv", &[
+    "-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=0.12", "-c:v", "jpeg2000",
+  ]);
+  let (table, frames) = first_track(&j2k, TrackKind::Video, 3);
+  let target = output(&corpus, "l259-vfw.mkv");
+  let mut muxer = muxer_into(&target, ContainerName::new("matroska"), table);
+  for (frame, (pts, dts), reported) in [
+    (&frames[0], (0, 0), &[][..]),
+    (
+      &frames[1],
+      (80, 40),
+      &[Uncarried::Rewritten {
+        track: TrackIndex::new(0),
+        rewrite: Rewrite::PresentationTimes,
+      }][..],
+    ),
+    (
+      &frames[2],
+      (120, 80),
+      &[Uncarried::Rewritten {
+        track: TrackIndex::new(0),
+        rewrite: Rewrite::PresentationTimes,
+      }][..],
+    ),
+  ] {
+    muxer
+      .write_video(video_at(&video_of(frame), Some(pts), dts))
+      .map_err(|error| error.map_packet(drop))
+      .expect("a frame");
+    assert_eq!(times(muxer.report()), reported, "VFW at {pts}");
+  }
+  muxer.finish().expect("finished");
+
+  // The review's VVC in Matroska, its stream the corpus's, at 0, 40, 160
+  // and 200 ms.
+  #[cfg(feature = "test-support")]
+  {
+    let stream = Encoded::vvenc(&corpus);
+    let target = output(&corpus, "l259-vvc.mkv");
+    let mut muxer = muxer_into(
+      &target,
+      ContainerName::new("matroska"),
+      vec![(stream.row)(None)],
+    );
+    for (at, packet) in [0, 40, 160, 200].into_iter().zip(&stream.packets) {
+      muxer
+        .write_video(video_at(packet.packet(), Some(at), at))
+        .map_err(|error| error.map_packet(drop))
+        .expect("a VVC frame");
+    }
+    assert_eq!(times(muxer.report()), [decode_times(0)]);
+    muxer.finish().expect("finished");
+  }
+}
+
+/// The NAL units of the length-prefixed sample `sample`, H.266's, by
+/// type; H.264's where `avc`.
+#[cfg(feature = "test-support")]
+fn sample_kinds_of(sample: &[u8], avc: bool) -> Vec<u8> {
+  let (mut at, mut kinds) = (0, Vec::new());
+  while let Some(length) = sample.get(at..at + 4) {
+    kinds.push(if avc {
+      sample[at + 4] & 0x1F
+    } else {
+      sample[at + 5] >> 3
+    });
+    at += 4 + u32::from_be_bytes(length.try_into().expect("four bytes")) as usize;
+  }
+  kinds
+}
+
+/// The bytes of every packet of `path`'s track `track`, read back.
+#[cfg(feature = "test-support")]
+fn packets_of_track(path: &Path, track: usize) -> Vec<Vec<u8>> {
+  packets(path)
+    .swap_remove(track)
+    .into_iter()
+    .map(|seen| seen.bytes)
+    .collect()
+}
+
+/// [`sample_kinds_of`] a VVC sample.
+#[cfg(feature = "test-support")]
+fn sample_kinds(sample: &[u8]) -> Vec<u8> {
+  sample_kinds_of(sample, false)
+}
+
+/// The NAL units of the length-prefixed sample `sample`.
+#[cfg(feature = "test-support")]
+fn sample_units(sample: &[u8]) -> Vec<&[u8]> {
+  let (mut at, mut units) = (0, Vec::new());
+  while let Some(length) = sample.get(at..at + 4) {
+    let len = u32::from_be_bytes(length.try_into().expect("four bytes")) as usize;
+    units.push(&sample[at + 4..at + 4 + len]);
+    at += 4 + len;
+  }
+  units
+}
+
+/// The VVC sample `sample`'s prefix APSs, each by its type and identifier —
+/// the byte after its header (H.266, 7.3.2.6) — and its bytes.
+#[cfg(feature = "test-support")]
+fn sample_apss(sample: &[u8]) -> Vec<(u8, &[u8])> {
+  sample_units(sample)
+    .into_iter()
+    .filter(|unit| unit[1] >> 3 == 17)
+    .map(|unit| (unit[2], unit))
+    .collect()
+}
+
+/// **L260 — `vvcC` carries every unit type 14496-15 gives it an array of,
+/// and refuses or reports the rest by name** (Codex final review of
+/// 843c176, 1; ISO/IEC 14496-15, 11.2.4.2: DCI, OPI, VPS, SPS, PPS, prefix
+/// APS, prefix SEI). VVenC's default stream, whose eleven pictures after
+/// its IDR read an adaptive loop filter's prefix APS, its SPS, PPS and APS
+/// stated and in no packet, into MP4 under `vvc1`: the APS in the record
+/// read back — where 843c176 dropped it — and, since FFmpeg's decoder
+/// reads no APS of the record (`vvc/dec.c` 1280–1284), in band before the
+/// first picture too, said at open ([`Rewrite::ParameterSetsInBand`]): the
+/// twelve pictures FFmpeg's decoder makes of the source, each of its size
+/// and bytes, where of 843c176's file it made none.
+/// A DCI stated before VVenC's SPS and PPS: in the record read back byte
+/// for byte, and read back by CBS (`vvc_metadata`), which writes it again.
+/// A suffix SEI (type 24), which no array holds: refused at open by name,
+/// nothing written. An access unit delimiter (type 20), of no decoding
+/// process: dropped, and said at open ([`Rewrite::ConfigurationUnitsDropped`])
+/// — and at the packet whose new configuration holds one.
+///
+/// PLANT: the APS left out of the record, or out of the first sample: no
+/// picture; the DCI left out: none read back; the suffix SEI kept, or the
+/// delimiter dropped unsaid.
+#[cfg(feature = "test-support")]
+#[test]
+fn l260_vvcc_carries_every_unit_type_14496_15_gives_it_an_array_of() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::AV_CODEC_ID_VVC as VVC, AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  use mediaencode::mediaspine::nal::{annexb::units, record::RecordError};
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let stream = unhex(VVENC_ALF_STREAM);
+  let source = output(&corpus, "l260-alf.266");
+  std::fs::write(&source, &stream).expect("the raw stream");
+  let all: Vec<&[u8]> = units(&stream).collect();
+  let kind = |unit: &[u8]| unit[1] >> 3;
+  assert_eq!(
+    all
+      .iter()
+      .map(|unit| kind(unit))
+      .take(4)
+      .collect::<Vec<_>>(),
+    [15, 16, 17, 7],
+    "the premise: an SPS, a PPS, a prefix APS, an IDR picture"
+  );
+  let config = start_coded(&all[..3]);
+  let expected = read_back(&source).map(|back| back.pictures);
+  if let Some(expected) = &expected {
+    assert_eq!(expected.len(), 12, "the premise: twelve pictures");
+  }
+  // In every container, each picture alone or behind an access unit
+  // delimiter: the APS in band after the delimiter, which stays the access
+  // unit's first unit (H.266, 7.4.2.4.3), and the twelve pictures.
+  for delimited in [false, true] {
+    for (road, container, tag, _) in roads(VVC) {
+      let what = format!("{road}, delimited {delimited}");
+      let target = output(&corpus, &format!("l260-aps-{delimited}.{road}"));
+      let mut muxer = muxer_into(
+        &target,
+        container,
+        vec![restated(&row, VVC, &config, tag, None)],
+      );
+      for (index, picture) in all[3..].iter().enumerate() {
+        let flags = if index == 0 {
+          PacketFlags::KEY
+        } else {
+          PacketFlags::empty()
+        };
+        // Of the picture's temporal id, of B, P or I slices, the IDR's
+        // flagged an IRAP's (H.266, 7.3.2.10).
+        let irap = if index == 0 { 0x80 } else { 0 };
+        let delimiter = [0, 20 << 3 | (picture[1] & 7), irap | 0x28];
+        let units: Vec<&[u8]> = if delimited {
+          vec![&delimiter, picture]
+        } else {
+          vec![picture]
+        };
+        let at = 40 * index as i64;
+        wrote(
+          muxer.write_video(video_at(
+            &video_holding(&frames[0], &start_coded(&units)).with_flags(flags),
+            Some(at),
+            at,
+          )),
+          "a picture of the APS's stream",
+        );
+      }
+      assert!(
+        muxer.report().uncarried().contains(&Uncarried::Rewritten {
+          track: TrackIndex::new(0),
+          rewrite: Rewrite::ParameterSetsInBand,
+        }),
+        "{what}: the APS written in band too, said at open"
+      );
+      muxer.finish().expect("finished");
+      let record = table_of(&target, TrackKind::Video)
+        .remove(0)
+        .side_data()
+        .extradata()
+        .to_vec();
+      assert!(
+        record.windows(all[2].len()).any(|window| window == all[2]),
+        "{what}: the APS in the record read back, byte for byte"
+      );
+      let first = packets(&target).swap_remove(0).swap_remove(0).bytes;
+      let (head, at) = if delimited {
+        (vec![20, 17, 7], 4 + 3 + 4)
+      } else {
+        (vec![17, 7], 4)
+      };
+      assert_eq!(
+        sample_kinds(&first),
+        head,
+        "{what}: the first sample's units"
+      );
+      assert_eq!(
+        &first[at..at + all[2].len()],
+        all[2],
+        "{what}: the record's APS before the first picture, in band"
+      );
+      if let (Some(expected), Some(written)) = (&expected, read_back(&target)) {
+        assert_eq!(&written.pictures, expected, "{what}: the source's pictures");
+      }
+    }
+  }
+
+  // A DCI: in the record, and read back by CBS.
+  let vvenc = unhex(VVENC_STREAM);
+  let sets: Vec<&[u8]> = units(&vvenc).take(2).collect();
+  let dci = unhex("0069000220800040");
+  let stated = start_coded(&[&dci, sets[0], sets[1]]);
+  let target = output(&corpus, "l260-dci.mp4");
+  let packets = Encoded::vvenc(&corpus).packets;
+  let mut muxer = muxer_into(
+    &target,
+    ContainerName::MP4,
+    vec![restated(&row, VVC, &stated, Some(b"vvc1"), None)],
+  );
+  // The first packet's sets the stated ones, its DCI too: each the record
+  // holds, so that no `vvc1` sample holds one (11.2.4.2.3; Claude's review
+  // of 66572c8, 20: N03).
+  let mut first = units(packets[0].packet().data().as_ref())
+    .map(<[u8]>::to_vec)
+    .collect::<Vec<_>>();
+  first.insert(0, dci.clone());
+  let first = start_coded(&first.iter().map(Vec::as_slice).collect::<Vec<_>>());
+  wrote(
+    muxer.write_video(VideoTrackPacket::new(
+      TrackIndex::new(0),
+      video_holding(packets[0].packet(), &first),
+    )),
+    "VVenC's first, a DCI before its sets",
+  );
+  for packet in &packets[1..] {
+    wrote(muxer.write_video(packet.clone()), "VVenC's, a DCI stated");
+  }
+  muxer.finish().expect("finished");
+  for sample in packets_of_track(&target, 0) {
+    assert!(
+      !sample_kinds(&sample)
+        .iter()
+        .any(|kind| (13..=16).contains(kind)),
+      "no set in a vvc1 sample: {:?}",
+      sample_kinds(&sample)
+    );
+  }
+  let record = table_of(&target, TrackKind::Video)
+    .remove(0)
+    .side_data()
+    .extradata()
+    .to_vec();
+  assert!(
+    record.windows(dci.len()).any(|window| window == dci),
+    "the DCI in the record read back, byte for byte"
+  );
+  match vvc_filtered(c"vvc_metadata", &record) {
+    Some(cbs) => {
+      let cbs = cbs.unwrap_or_else(|error| panic!("CBS reads the record: {error}"));
+      assert!(
+        cbs.windows(dci.len()).any(|window| window == dci),
+        "CBS reads the DCI and writes it again"
+      );
+    }
+    None if std::env::var_os("CI").is_some() => panic!("no vvc_metadata under CI"),
+    None => eprintln!("skipped, L260's CBS read: this libavcodec holds no vvc_metadata"),
+  }
+  assert_eq!(decoded_pictures(&target).unwrap_or(4), 4, "every picture");
+
+  // A suffix SEI: refused by name, nothing written.
+  let suffix = unhex("00c1050100c0");
+  assert_eq!(suffix[1] >> 3, 24, "the premise: a suffix SEI");
+  let target = output(&corpus, "l260-suffix.mp4");
+  let opened = FfmpegOwnedMuxer::open(
+    File::create(&target).expect("create"),
+    ContainerName::MP4,
+    vec![restated(
+      &row,
+      VVC,
+      &start_coded(&[sets[0], sets[1], &suffix]),
+      Some(b"vvc1"),
+      None,
+    )],
+    &[],
+    PacketLimits::default(),
+  );
+  assert!(
+    matches!(
+      opened,
+      Err(MuxOpenError::ConfigurationRecord {
+        refusal: RecordError::UnitType(24),
+        ..
+      })
+    ),
+    "{:?}",
+    opened.map(drop)
+  );
+  assert_eq!(std::fs::metadata(&target).expect("the sink").len(), 0);
+
+  // An access unit delimiter: dropped, said at open and at the packet.
+  let delimiter = unhex("00a110");
+  assert_eq!(
+    delimiter[1] >> 3,
+    20,
+    "the premise: an access unit delimiter"
+  );
+  let dropped = Uncarried::Rewritten {
+    track: TrackIndex::new(0),
+    rewrite: Rewrite::ConfigurationUnitsDropped,
+  };
+  for (ending, container) in [
+    ("mp4", ContainerName::MP4),
+    ("mkv", ContainerName::MATROSKA),
+    ("flv", ContainerName::new("flv")),
+  ] {
+    let tag = (ending == "mp4").then_some(b"vvc1");
+    let (mut muxer, report) = FfmpegOwnedMuxer::open(
+      File::create(output(&corpus, &format!("l260-delimiter.{ending}"))).expect("create"),
+      container.clone(),
+      vec![restated(
+        &row,
+        VVC,
+        &start_coded(&[&delimiter, sets[0], sets[1]]),
+        tag,
+        None,
+      )],
+      &[],
+      PacketLimits::default(),
+    )
+    .expect("open");
+    assert!(report.uncarried().contains(&dropped), "{ending}: at open");
+    for packet in &packets {
+      wrote(muxer.write_video(packet.clone()), "VVenC's");
+    }
+    muxer.finish().expect("finished");
+    if ending == "mkv" {
+      continue;
+    }
+    // At the packet: a new configuration of a delimiter — MP4's under
+    // `vvi1`, `vvc1` refusing one of a set its description does not hold
+    // (L265).
+    let tag = (ending == "mp4").then_some(b"vvi1");
+    let (mut muxer, report) = FfmpegOwnedMuxer::open(
+      File::create(output(&corpus, &format!("l260-delimiter-new.{ending}"))).expect("create"),
+      container,
+      vec![restated(
+        &row,
+        VVC,
+        &start_coded(&[sets[0], sets[1]]),
+        tag,
+        None,
+      )],
+      &[],
+      PacketLimits::default(),
+    )
+    .expect("open");
+    assert!(
+      !report.uncarried().contains(&dropped),
+      "{ending}: none at open"
+    );
+    let mut first = packets[0].packet().clone();
+    first.extra_mut().set_side_data(vec![side(
+      NEW,
+      &start_coded(&[&delimiter, sets[0], &dci, sets[1]]),
+    )]);
+    wrote(
+      muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), first)),
+      "a new configuration",
+    );
+    assert!(
+      muxer.report().uncarried().contains(&dropped),
+      "{ending}: at the packet"
+    );
+    for packet in &packets[1..] {
+      wrote(muxer.write_video(packet.clone()), "VVenC's");
+    }
+    muxer.finish().expect("finished");
+  }
+}
+
+/// **L261 — `hvc1` drops a packet's parameter sets only where its sample
+/// description holds them, byte for byte** (Codex final review of
+/// 843c176, 2; 14496-15, 8.3.3.1.2: `hvc1`'s arrays complete, its samples
+/// holding no set). x265's streams of 64x64 and of 96x64, a key frame every
+/// five, their sets repeated in band: the first's five packets, then the
+/// second's from its key frame, which holds the second's sets, no new
+/// extradata beside them. Under `hev1`, all ten written, and FFmpeg's
+/// decoder makes the two sources' pictures of them, each of its size and
+/// bytes. Under `hvc1`, the first five written — their sets the record's,
+/// dropped — and the sixth refused by name before any byte of it is
+/// written, the entry that carries it named, `hev1`, the packet handed
+/// back untouched; the caller bringing its sets as its new extradata, a
+/// sample description is made of them, and the ten pictures read back as
+/// `hev1`'s. 843c176 took the sixth and wrote its pictures at 64x64.
+///
+/// PLANT: every set dropped by its type: the sixth taken, five pictures of
+/// another size.
+#[cfg(feature = "test-support")]
+#[test]
+fn l261_hvc1_drops_a_packets_sets_only_where_its_description_holds_them() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::AV_CODEC_ID_HEVC as HEVC, AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  let Some(corpus) = Corpus::new() else { return };
+  let encoded = |size: &str, name: &'static str| {
+    let input = format!("testsrc2=size={size}:rate=25:duration=0.4");
+    let path = generated(
+      &corpus,
+      &format!("l261-{name}.ts"),
+      &[
+        "-f",
+        "lavfi",
+        "-i",
+        &input,
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        "log-level=error:keyint=5:min-keyint=5:bframes=0:repeat-headers=1",
+      ],
+    );
+    Encoded::of(name, HEVC, path)
+  };
+  let (a, b) = (encoded("64x64", "a"), encoded("96x64", "b"));
+  assert!(
+    a.packets.len() == 10 && b.packets.len() == 10,
+    "the premise: ten packets each"
+  );
+  let switched: Vec<_> = a.packets[..5]
+    .iter()
+    .chain(&b.packets[5..])
+    .cloned()
+    .collect();
+  let expected = match (read_back(&a.source), read_back(&b.source)) {
+    (Some(a), Some(b)) => Some([&a.pictures[..5], &b.pictures[5..]].concat()),
+    _ => None,
+  };
+  if let Some(expected) = &expected {
+    assert_eq!(
+      (expected[4].0, expected[5].0),
+      (64, 96),
+      "the premise: the sixth picture the wider"
+    );
+  }
+  // `hev1`: every packet, its sets kept.
+  let target = output(&corpus, "l261-hev1.mp4");
+  let mut muxer = muxer_into(&target, ContainerName::MP4, vec![(a.row)(Some(b"hev1"))]);
+  for packet in &switched {
+    wrote(muxer.write_video(packet.clone()), "hev1");
+  }
+  muxer.finish().expect("finished");
+  if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+    assert_eq!(&back.pictures, expected, "hev1: the sources' pictures");
+  }
+  // `hvc1`: the sixth refused, then brought with its sets as new
+  // extradata.
+  let target = output(&corpus, "l261-hvc1.mp4");
+  let mut muxer = muxer_into(&target, ContainerName::MP4, vec![(a.row)(Some(b"hvc1"))]);
+  for packet in &switched[..5] {
+    wrote(muxer.write_video(packet.clone()), "hvc1, the record's sets");
+  }
+  let (refusal, back) = by_container(refusing!(muxer.write_video(switched[5].clone())));
+  assert_eq!(
+    refusal,
+    payload(PayloadRule::ParameterSetChanged { in_band: "hev1" }),
+    "the sixth, of sets its description does not hold"
+  );
+  untouched!(switched[5], back);
+  let mut sixth = switched[5].packet().clone();
+  sixth
+    .extra_mut()
+    .set_side_data(vec![side(NEW, &stream_extradata_of(&(b.row)(None)))]);
+  wrote(
+    muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), sixth)),
+    "the sixth, its sets its new extradata",
+  );
+  for packet in &switched[6..] {
+    wrote(
+      muxer.write_video(packet.clone()),
+      "hvc1, the new record's sets",
+    );
+  }
+  muxer.finish().expect("finished");
+  assert_eq!(
+    written_entries(&target, 78)[0].len(),
+    2,
+    "two sample descriptions"
+  );
+  if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+    assert_eq!(&back.pictures, expected, "hvc1: the sources' pictures");
+  }
+}
+
+/// **L262 — a parameter set's NAL unit header is checked at open, each
+/// field by its name** (Codex final review of 843c176, 5; H.265 7.4.2.2):
+/// x265's configuration, its SPS's `nuh_temporal_id_plus1` set to 0, which
+/// FFmpeg's decoder refuses (`h2645_parse.c` 437) so that 843c176's `hvc1`
+/// file decoded no picture: refused at open in every container that holds
+/// a record — [`MuxOpenError::ConfigurationRecord`], the SPS's temporal id
+/// — nothing written.
+///
+/// PLANT: the header's temporal id unchecked: the track taken.
+#[cfg(feature = "test-support")]
+#[test]
+fn l262_a_parameter_sets_header_is_checked_at_open() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_HEVC as HEVC;
+  use mediaencode::mediaspine::nal::{
+    annexb::units,
+    record::{Field, RecordError, UnitKind},
+  };
+  let Some(corpus) = Corpus::new() else { return };
+  let path = generated(
+    &corpus,
+    "l262.ts",
+    &[
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=64x64:rate=25:duration=0.2",
+      "-c:v",
+      "libx265",
+      "-x265-params",
+      "log-level=error",
+    ],
+  );
+  let stream = Encoded::of("x265", HEVC, path);
+  let config = stream_extradata_of(&(stream.row)(None));
+  let sets: Vec<Vec<u8>> = units(&config)
+    .map(|unit| {
+      let mut unit = unit.to_vec();
+      if unit[0] >> 1 == 33 {
+        unit[1] &= 0xF8;
+      }
+      unit
+    })
+    .collect();
+  let bad = start_coded(&sets.iter().map(Vec::as_slice).collect::<Vec<_>>());
+  assert_ne!(
+    bad, config,
+    "the premise: an SPS of temporal id plus 1 of 0"
+  );
+  for (ending, container, tag) in [
+    ("hvc1.mp4", ContainerName::MP4, Some(b"hvc1")),
+    ("hev1.mp4", ContainerName::MP4, Some(b"hev1")),
+    ("mkv", ContainerName::MATROSKA, None),
+    ("flv", ContainerName::new("flv"), None),
+  ] {
+    let target = output(&corpus, &format!("l262.{ending}"));
+    let opened = FfmpegOwnedMuxer::open(
+      File::create(&target).expect("create"),
+      container,
+      vec![restated(&(stream.row)(None), HEVC, &bad, tag, None)],
+      &[],
+      PacketLimits::default(),
+    );
+    assert!(
+      matches!(
+        opened,
+        Err(MuxOpenError::ConfigurationRecord {
+          refusal: RecordError::Invalid {
+            kind: UnitKind::Sps,
+            field: Field::TemporalId
+          },
+          ..
+        })
+      ),
+      "{ending}: {:?}",
+      opened.map(drop)
+    );
+    assert_eq!(
+      std::fs::metadata(&target).expect("the sink").len(),
+      0,
+      "{ending}: nothing written"
+    );
+  }
+}
+
+/// **L263 — an H.264, HEVC or VVC track of no configuration stays on
+/// FFmpeg's own conversion where one writes it, and is refused by name
+/// where none does** (Codex final review of 843c176, 12; Claude's review of
+/// 66572c8, 18; #94): its parameter sets in its packets alone, it states
+/// nothing this muxer makes a record of at open. FLV makes one of the first
+/// packet with its own `extract_extradata` (`flv_check_bitstream`,
+/// `flvenc.c` 1488–1503): x264's, x265's and VVenC's streams so written
+/// read back as their sources, 10 of 10, 10 of 10 and 4 of 4 — where
+/// 66572c8 refused them — and MPEG-TS takes them. Refused at open by name,
+/// nothing written ([`MuxOpenError::ConfigurationMissing`]): MP4's, as
+/// before #94 (R9, ruling 4a); FLV's with the filters off, whose header
+/// would end the process (L82); and Matroska's, whose header hands the
+/// empty configuration to the record's writer, which refuses it, the header
+/// failing (`matroskaenc.c` 1172–1180, 2175; `avc.c` 40–41; `hevc.c`
+/// 1300–1302; `vvc.c` 886–888).
+///
+/// PLANT: FLV's track of none refused; Matroska's left to fail its header.
+#[cfg(feature = "test-support")]
+#[test]
+fn l263_a_track_of_no_configuration_stays_on_ffmpegs_conversion() {
+  let Some(corpus) = Corpus::new() else { return };
+  for stream in encoded_streams(&corpus)
+    .into_iter()
+    .filter(|stream| matches!(stream.name, "x264-high" | "x265-main" | "vvenc"))
+  {
+    let expected = read_back(&stream.source).map(|back| back.pictures);
+    if let Some(expected) = &expected {
+      let count = if stream.name == "vvenc" { 4 } else { 10 };
+      assert_eq!(expected.len(), count, "{}: the premise", stream.name);
+    }
+    for (ending, container) in [
+      ("mp4", ContainerName::MP4),
+      ("flv", ContainerName::new("flv")),
+      ("mkv", ContainerName::MATROSKA),
+      ("ts", ContainerName::new("mpegts")),
+    ] {
+      for on in [true, false] {
+        let what = format!("{}, {ending}, the filters on {on}", stream.name);
+        let target = output(&corpus, &format!("l263-{}-{on}.{ending}", stream.name));
+        let opened = FfmpegOwnedMuxer::open_with(
+          File::create(&target).expect("create"),
+          container.clone(),
+          vec![restated(&(stream.row)(None), stream.codec, &[], None, None)],
+          &[],
+          filters(on),
+        );
+        if ending == "mp4" || ending == "mkv" || (ending == "flv" && !on) {
+          assert!(
+            matches!(opened, Err(MuxOpenError::ConfigurationMissing { .. })),
+            "{what}: {:?}",
+            opened.map(drop)
+          );
+          assert_eq!(
+            std::fs::metadata(&target).expect("the sink").len(),
+            0,
+            "{what}: nothing written"
+          );
+          continue;
+        }
+        let (mut muxer, _) = opened.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        for packet in &stream.packets {
+          wrote(muxer.write_video(packet.clone()), &what);
+        }
+        muxer
+          .finish()
+          .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+          assert_eq!(&back.pictures, expected, "{what}: the source's pictures");
+        }
+      }
+    }
+  }
+}
+
+/// **L264 — `vvcC` states no constant frame rate it cannot know**
+/// (Codex final review of 843c176, 7; 14496-15, 11.2.4.2.3:
+/// `constant_frame_rate` 0, "may or may not be of constant frame rate"):
+/// VVenC's four pictures at 0, 40, 160 and 200 ms, into MP4 under `vvc1`,
+/// Matroska and FLV: the record read back states 0, where 843c176 and
+/// FFmpeg's writer state 1; `hvcC`'s, 0 likewise.
+///
+/// PLANT: 1 written.
+#[cfg(feature = "test-support")]
+#[test]
+fn l264_vvcc_states_no_constant_frame_rate_it_cannot_know() {
+  let Some(corpus) = Corpus::new() else { return };
+  let vvenc = Encoded::vvenc(&corpus);
+  for (ending, container, tag) in [
+    ("vvc1.mp4", ContainerName::MP4, Some(b"vvc1")),
+    ("mkv", ContainerName::MATROSKA, None),
+    ("flv", ContainerName::new("flv"), None),
+  ] {
+    let target = output(&corpus, &format!("l264.{ending}"));
+    let mut muxer = muxer_into(&target, container, vec![(vvenc.row)(tag)]);
+    for (packet, at) in vvenc.packets.iter().zip([0, 40, 160, 200]) {
+      wrote(
+        muxer.write_video(video_at(packet.packet(), Some(at), at)),
+        "a picture of VVenC's",
+      );
+    }
+    muxer.finish().expect("finished");
+    let record = table_of(&target, TrackKind::Video)
+      .remove(0)
+      .side_data()
+      .extradata()
+      .to_vec();
+    assert_eq!(
+      (record[2] >> 2) & 3,
+      0,
+      "{ending}: constant_frame_rate read back"
+    );
+  }
+}
+
+/// The access units of the Annex B stream `stream`, each its units up to
+/// its one picture's.
+#[cfg(feature = "test-support")]
+fn access_units(stream: &[u8]) -> Vec<Vec<&[u8]>> {
+  let mut units = vec![Vec::new()];
+  for unit in mediaencode::mediaspine::nal::annexb::units(stream) {
+    units.last_mut().expect("one").push(unit);
+    if unit[1] >> 3 < 12 {
+      units.push(Vec::new());
+    }
+  }
+  units.pop();
+  units
+}
+
+/// **L265 — `vvc1` refuses a parameter set its description does not hold,
+/// whatever new extradata brings it** (Claude's review of 66572c8, 17;
+/// 14496-15, 11.2.4.2.3): FFmpeg's VVC decoder reads its configuration once,
+/// at its start, and no new extradata (`vvc/dec.c` 1280–1284; nothing of
+/// `libavcodec/vvc` reads `AV_PKT_DATA_NEW_EXTRADATA`), so that a second
+/// sample description of other sets is one whose pictures it decodes by the
+/// first's — of 66572c8's file it made 4 of 8. Two VVenC streams of other
+/// sizes spliced at the second's IDR ([`vvc_splice`]): under `vvi1`,
+/// in Matroska and in FLV, whose samples keep their sets, every packet
+/// written and the eight pictures read back as the splice's. Under `vvc1`,
+/// MP4's tag by default too: the fifth refused by name, the entry that
+/// carries it named, `vvi1`; brought again with its sets as its new
+/// extradata — beside its own, or alone — refused again under that name,
+/// handed back untouched; the pictures after it refused with it (L266);
+/// one sample description, and the four pictures before it read back as
+/// the splice's.
+///
+/// PLANT: the new extradata's sets taken: the fifth written, its pictures
+/// decoded by the first's sets.
+#[cfg(feature = "test-support")]
+#[test]
+fn l265_vvc1_refuses_a_set_its_description_does_not_hold_whatever_brings_it() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::AV_CODEC_ID_VVC as VVC, AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let stream = vvc_splice();
+  let source = output(&corpus, "l265.266");
+  std::fs::write(&source, &stream).expect("the raw stream");
+  let units = access_units(&stream);
+  assert_eq!(units.len(), 8, "the premise: eight pictures");
+  let sets = |at: usize| {
+    start_coded(
+      &units[at]
+        .iter()
+        .copied()
+        .filter(|unit| matches!(unit[1] >> 3, 15 | 16))
+        .collect::<Vec<_>>(),
+    )
+  };
+  let (first, second) = (sets(0), sets(4));
+  assert_ne!(first, second, "the premise: the second's sets other");
+  let spliced: Vec<_> = units
+    .iter()
+    .enumerate()
+    .map(|(index, units)| {
+      let key = units.iter().any(|unit| matches!(unit[1] >> 3, 7..=10));
+      let flags = if key {
+        PacketFlags::KEY
+      } else {
+        PacketFlags::empty()
+      };
+      let at = 40 * index as i64;
+      video_at(
+        &video_holding(&frames[0], &start_coded(units)).with_flags(flags),
+        Some(at),
+        at,
+      )
+    })
+    .collect();
+  let expected = read_back(&source).map(|back| back.pictures);
+  if let Some(expected) = &expected {
+    assert_eq!(expected.len(), 8, "the premise: the splice decodes");
+    assert_ne!(
+      (expected[3].0, expected[3].1),
+      (expected[4].0, expected[4].1),
+      "the premise: the fifth of another size"
+    );
+  }
+  let changed = payload(PayloadRule::ParameterSetChanged { in_band: "vvi1" });
+  for (road, container, tag, complete) in roads(VVC) {
+    let target = output(&corpus, &format!("l265.{road}"));
+    let mut muxer = muxer_into(
+      &target,
+      container,
+      vec![restated(&row, VVC, &first, tag, None)],
+    );
+    if !complete {
+      for packet in &spliced {
+        wrote(muxer.write_video(packet.clone()), road);
+      }
+      muxer.finish().expect("finished");
+      if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+        assert_eq!(&back.pictures, expected, "{road}: the splice's pictures");
+      }
+      continue;
+    }
+    for packet in &spliced[..4] {
+      wrote(muxer.write_video(packet.clone()), road);
+    }
+    let (refusal, back) = by_container(refusing!(muxer.write_video(spliced[4].clone())));
+    assert_eq!(refusal, changed, "{road}: the fifth, of sets not held");
+    untouched!(spliced[4], back);
+    let mut fifth = spliced[4].packet().clone();
+    fifth.extra_mut().set_side_data(vec![side(NEW, &second)]);
+    let offered = VideoTrackPacket::new(TrackIndex::new(0), fifth);
+    let (refusal, back) = by_container(refusing!(muxer.write_video(offered.clone())));
+    assert_eq!(
+      refusal, changed,
+      "{road}: the fifth, its sets its new extradata"
+    );
+    untouched!(offered, back);
+    // Its sets its new extradata alone, the packet holding none.
+    let picture = units[4]
+      .iter()
+      .copied()
+      .filter(|unit| !matches!(unit[1] >> 3, 15 | 16))
+      .collect::<Vec<_>>();
+    let mut bare = video_holding(spliced[4].packet(), &start_coded(&picture));
+    bare.extra_mut().set_side_data(vec![side(NEW, &second)]);
+    let offered = VideoTrackPacket::new(TrackIndex::new(0), bare);
+    let (refusal, back) = by_container(refusing!(muxer.write_video(offered.clone())));
+    assert_eq!(
+      refusal, changed,
+      "{road}: the fifth, its sets its new extradata alone"
+    );
+    untouched!(offered, back);
+    for packet in &spliced[5..] {
+      let (refusal, back) = by_container(refusing!(muxer.write_video(packet.clone())));
+      assert_eq!(refusal, changed, "{road}: a picture after it");
+      untouched!(*packet, back);
+    }
+    muxer.finish().expect("finished");
+    assert_eq!(
+      written_entries(&target, 78)[0].len(),
+      1,
+      "{road}: one sample description"
+    );
+    if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+      assert_eq!(
+        &back.pictures,
+        &expected[..4],
+        "{road}: the four pictures before it"
+      );
+    }
+  }
+}
+
+/// The bits the Exp-Golomb code at `at` of `bits` takes.
+#[cfg(feature = "test-support")]
+fn ue_bits(bits: &[bool], at: usize) -> usize {
+  let zeros = bits[at..].iter().position(|&bit| bit).expect("a code");
+  2 * zeros + 1
+}
+
+/// `unit`, a slice of `header` bytes of header, its PPS's identifier — the
+/// Exp-Golomb code after the bits `lead` counts of its RBSP — made `id`,
+/// the rest of its RBSP as it was behind it, ended again by a stop bit:
+/// a slice whose header names another PPS, its data no longer decodable,
+/// for a law to see a muxer read the name.
+#[cfg(feature = "test-support")]
+fn naming_pps(unit: &[u8], header: usize, lead: fn(&[bool]) -> usize, id: u32) -> Vec<u8> {
+  let mut rbsp = Vec::new();
+  let mut zeros = 0;
+  for &byte in &unit[header..] {
+    if zeros >= 2 && byte == 3 {
+      zeros = 0;
+      continue;
+    }
+    rbsp.push(byte);
+    zeros = if byte == 0 { zeros + 1 } else { 0 };
+  }
+  let mut bits: Vec<bool> = rbsp
+    .iter()
+    .flat_map(|byte| (0..8).rev().map(move |bit| byte >> bit & 1 == 1))
+    .collect();
+  let stop = bits.iter().rposition(|&bit| bit).expect("a stop bit");
+  bits.truncate(stop);
+  let at = lead(&bits);
+  let rest = bits.split_off(at + ue_bits(&bits, at));
+  bits.truncate(at);
+  let mut syntax = Syntax(bits).ue(id);
+  syntax.0.extend(rest);
+  escaped(&unit[..header], &syntax.rbsp())
+}
+
+/// **L266 — a refused parameter set holds its track until an IRAP picture
+/// shows that the description holds every set it reads** (Claude's reviews
+/// of 66572c8, 22, and of 9672356, 25): the pictures after a refused IRAP
+/// picture read its sets, so that written under the description in use
+/// they are decoded wrong — of 66572c8's files FFmpeg made 5 of 9 under
+/// `hvc1`, and 6 of 9 under `avc1`, one wrong; of 9672356's, whose hold an
+/// IRAP picture of no sets ended, ten of the wrong size under `hvc1` and
+/// `avc1`, and none under `vvc1`. Two streams of each codec, of two sizes,
+/// an IRAP picture opening each and another repeating its sets: x265's
+/// and x264's of 64x64 and of 96x64, an IDR every five pictures; VVenC's
+/// of 176x144 and of 128x96, a CRA at the fifth ([`VVC_SWITCH_A`],
+/// [`VVC_SWITCH_B`]). Under `hvc1`, `avc1` and `vvc1`, on one timeline:
+/// the first's pictures up to its second IRAP; then the second's from its
+/// first, refused by name ([`PayloadRule::ParameterSetChanged`]), and each
+/// after it under the same name, every one handed back untouched. Then,
+/// each case afresh:
+///
+/// - the second's later IRAP picture stripped of its sets, as an encoder
+///   that writes them once makes it: refused, and each after it — the
+///   first's pictures before it read back;
+/// - that picture with the first's sets but its PPS — an SPS the
+///   description holds, while it reads a PPS it does not carry: refused;
+/// - the first's picture after its later IRAP picture, which opens
+///   nothing, the description's own sets before it byte for byte: refused,
+///   and each after it — the first's pictures before it read back
+///   (Claude's review of 33d2977, 29);
+/// - the first's later IRAP picture, its sets the description's, its slices
+///   made to read a PPS of another identifier: refused; then that picture
+///   as it is, and the rest of the first: the first's pictures, VVC's
+///   eight through its CRA picture;
+/// - the first's later IRAP picture stripped of its sets, the description
+///   in use's configuration its new extradata — the recovery of an old
+///   sequence whose encoder writes its sets once: the first's pictures;
+/// - H.264's and HEVC's: the second's later IRAP picture, stripped of its
+///   sets or not, its configuration its new extradata, of which a sample
+///   description is made (L261): the first's pictures, then the second's
+///   from there.
+///
+/// PLANT: the hold ended by an IRAP picture of no sets, or of some of
+/// those it reads: the second's written under the first's description;
+/// by any picture of the description's sets (review of 33d2977, M5):
+/// FFmpeg made 5 of 9 under `hvc1`, 6 of 9 under `avc1`, one wrong; not by
+/// a CRA picture: VVC's four pictures of eight.
+#[cfg(feature = "test-support")]
+#[test]
+fn l266_a_refused_parameter_set_holds_its_track() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::{AV_CODEC_ID_H264 as H264, AV_CODEC_ID_HEVC as HEVC, AV_CODEC_ID_VVC as VVC},
+    AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  use mediaencode::mediaspine::nal::annexb::units;
+  /// Each picture FFmpeg's decoder makes: its width, height and hash.
+  type Pictures = Vec<(u32, u32, u64)>;
+  /// A codec's two streams, as the muxer is handed them.
+  struct Switch<'a> {
+    name: &'static str,
+    in_band: &'static str,
+    /// The first's track, under the entry of out-of-band sets.
+    track: Box<dyn Fn() -> Described + 'a>,
+    streams: [Vec<Video>; 2],
+    configs: [Vec<u8>; 2],
+    /// What FFmpeg's decoder makes of each.
+    pictures: Option<[Pictures; 2]>,
+    /// The packet each repeats its sets at, an IRAP picture.
+    irap: usize,
+    /// A parameter set the entry holds out of band; a PPS.
+    set: fn(&[u8]) -> bool,
+    pps: fn(&[u8]) -> bool,
+    /// An IRAP picture's slice; its header's bytes; the bits of its RBSP
+    /// before its PPS's identifier.
+    slice: fn(&[u8]) -> bool,
+    header: usize,
+    lead: fn(&[bool]) -> usize,
+    /// Whether a sample description is made of new extradata of other sets.
+    records_new: bool,
+  }
+  fn units_of(packet: &Video) -> Vec<&[u8]> {
+    units(packet.data().as_ref()).collect()
+  }
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let mut switches = Vec::new();
+  for (codec, name, encoder, params, tag, in_band) in [
+    (
+      HEVC,
+      "hevc",
+      "libx265",
+      [
+        "-x265-params",
+        "log-level=error:keyint=5:min-keyint=5:bframes=0:repeat-headers=1",
+      ],
+      b"hvc1",
+      "hev1",
+    ),
+    (
+      H264,
+      "h264",
+      "libx264",
+      ["-x264-params", "keyint=5:min-keyint=5:bframes=0:scenecut=0"],
+      b"avc1",
+      "avc3",
+    ),
+  ] {
+    let encoded = |size: &str, which: &'static str| {
+      let input = format!("testsrc2=size={size}:rate=25:duration=0.4");
+      let path = generated(
+        &corpus,
+        &format!("l266-{name}-{which}.ts"),
+        &[
+          "-f", "lavfi", "-i", &input, "-c:v", encoder, params[0], params[1],
+        ],
+      );
+      Encoded::of(which, codec, path)
+    };
+    let (a, b) = (encoded("64x64", "a"), encoded("96x64", "b"));
+    assert!(
+      a.packets.len() == 10 && b.packets.len() == 10,
+      "{name}: the premise: ten packets each"
+    );
+    let configs = [&a, &b].map(|encoded| stream_extradata_of(&(encoded.row)(None)));
+    let streams = [&a, &b].map(|encoded| {
+      encoded
+        .packets
+        .iter()
+        .map(|packet| packet.packet().clone())
+        .collect()
+    });
+    let pictures = read_back(&a.source)
+      .zip(read_back(&b.source))
+      .map(|(a, b)| [a.pictures, b.pictures]);
+    let Encoded { row: track, .. } = a;
+    let hevc = codec == HEVC;
+    switches.push(Switch {
+      name,
+      in_band,
+      track: Box::new(move || track(Some(tag))),
+      streams,
+      configs,
+      pictures,
+      irap: 5,
+      set: if hevc {
+        |unit| matches!((unit[0] >> 1) & 0x3F, 32..=34)
+      } else {
+        |unit| matches!(unit[0] & 0x1F, 7 | 8 | 13)
+      },
+      pps: if hevc {
+        |unit| (unit[0] >> 1) & 0x3F == 34
+      } else {
+        |unit| unit[0] & 0x1F == 8
+      },
+      slice: if hevc {
+        |unit| matches!((unit[0] >> 1) & 0x3F, 16..=21)
+      } else {
+        |unit| unit[0] & 0x1F == 5
+      },
+      header: if hevc { 2 } else { 1 },
+      // HEVC's first_slice_segment_in_pic_flag and
+      // no_output_of_prior_pics_flag; H.264's first_mb_in_slice and
+      // slice_type.
+      lead: if hevc {
+        |_| 2
+      } else {
+        |bits| {
+          let first = ue_bits(bits, 0);
+          first + ue_bits(bits, first)
+        }
+      },
+      records_new: true,
+    });
+  }
+  // VVenC's, its slices holding their picture headers.
+  let vvc = [VVC_SWITCH_A, VVC_SWITCH_B].map(unhex);
+  let aus = vvc.each_ref().map(|stream| access_units(stream));
+  assert_eq!(
+    aus.each_ref().map(|aus| aus
+      .iter()
+      .map(|units| units.iter().map(|unit| unit[1] >> 3).collect::<Vec<_>>())
+      .collect::<Vec<_>>()),
+    [
+      [
+        vec![15, 16, 17, 7],
+        vec![2],
+        vec![2],
+        vec![2],
+        vec![15, 16, 17, 9],
+        vec![3],
+        vec![3],
+        vec![3]
+      ],
+      [
+        vec![15, 16, 7],
+        vec![2],
+        vec![2],
+        vec![2],
+        vec![15, 16, 9],
+        vec![3],
+        vec![3],
+        vec![3]
+      ]
+    ],
+    "the premise: an IDR and a CRA picture each, its sets before both"
+  );
+  let configs = aus.each_ref().map(|aus| {
+    start_coded(
+      &aus[0]
+        .iter()
+        .copied()
+        .filter(|unit| matches!(unit[1] >> 3, 15 | 16))
+        .collect::<Vec<_>>(),
+    )
+  });
+  let streams = aus.each_ref().map(|aus| {
+    aus
+      .iter()
+      .map(|units| {
+        let key = units.iter().any(|unit| matches!(unit[1] >> 3, 7..=10));
+        video_holding(&frames[0], &start_coded(units)).with_flags(if key {
+          PacketFlags::KEY
+        } else {
+          PacketFlags::empty()
+        })
+      })
+      .collect()
+  });
+  let sources = ["a", "b"].map(|which| output(&corpus, &format!("l266-vvc-{which}.266")));
+  for (source, stream) in sources.iter().zip(&vvc) {
+    std::fs::write(source, stream).expect("the raw stream");
+  }
+  let pictures = read_back(&sources[0])
+    .zip(read_back(&sources[1]))
+    .map(|(a, b)| [a.pictures, b.pictures]);
+  let first = configs[0].clone();
+  switches.push(Switch {
+    name: "vvc",
+    in_band: "vvi1",
+    track: Box::new(move || restated(&row, VVC, &first, Some(b"vvc1"), None)),
+    streams,
+    configs,
+    pictures,
+    irap: 4,
+    set: |unit| matches!(unit[1] >> 3, 13..=16),
+    pps: |unit| unit[1] >> 3 == 16,
+    slice: |unit| matches!(unit[1] >> 3, 7..=10),
+    header: 2,
+    // sh_picture_header_in_slice_header_flag, then the picture header's
+    // flags (H.266, 7.3.2.8).
+    lead: |bits| {
+      assert!(bits[0], "the premise: the picture header in the slice's");
+      let at = 3 + usize::from(bits[1]);
+      at + 1 + usize::from(bits[at])
+    },
+    records_new: false,
+  });
+
+  for switch in &switches {
+    let Switch {
+      name,
+      in_band,
+      streams: [a, b],
+      configs: [config_a, config_b],
+      irap,
+      ..
+    } = switch;
+    let irap = *irap;
+    let changed = payload(PayloadRule::ParameterSetChanged { in_band });
+    let timed = |packet: &Video, at: usize| video_at(packet, Some(40 * at as i64), 40 * at as i64);
+    let holding = |packet: &Video, units: &[&[u8]]| video_holding(packet, &start_coded(units));
+    let stripped = |packet: &Video| {
+      let kept: Vec<&[u8]> = units_of(packet)
+        .into_iter()
+        .filter(|unit| !(switch.set)(unit))
+        .collect();
+      holding(packet, &kept)
+    };
+    let refuse = |muxer: &mut FfmpegOwnedMuxer<File>, packet: &Video, at: usize, what: &str| {
+      let offered = timed(packet, at);
+      let (refusal, back) = by_container(refusing!(muxer.write_video(offered.clone())));
+      assert_eq!(refusal, changed, "{name}: {what}");
+      untouched!(offered, back);
+    };
+    // The first's pictures up to its later IRAP picture; the second's
+    // from its first, refused, its sets not the description's, and each
+    // after it held.
+    let held = |case: &str| {
+      let target = output(&corpus, &format!("l266-{name}-{case}.mp4"));
+      let mut muxer = muxer_into(&target, ContainerName::MP4, vec![(switch.track)()]);
+      for (at, packet) in a[..irap].iter().enumerate() {
+        wrote(muxer.write_video(timed(packet, at)), "the first's");
+      }
+      for (index, packet) in b[..irap].iter().enumerate() {
+        refuse(&mut muxer, packet, irap + index, "the second's, held");
+      }
+      (target, muxer)
+    };
+    // The next packet's place on the timeline.
+    let from = 2 * irap;
+    let read = |target: &Path, expected: &dyn Fn(&[Pictures; 2]) -> Pictures, what: &str| {
+      if let (Some(pictures), Some(back)) = (&switch.pictures, read_back(target)) {
+        assert_eq!(back.pictures, expected(pictures), "{name}: {what}");
+      }
+    };
+
+    // The second's later IRAP picture, of no sets: refused, and each after.
+    let (target, mut muxer) = held("setless");
+    refuse(
+      &mut muxer,
+      &stripped(&b[irap]),
+      from,
+      "the second's later IRAP picture, of no sets",
+    );
+    for (index, packet) in b[irap + 1..].iter().enumerate() {
+      refuse(&mut muxer, packet, from + 1 + index, "a picture after it");
+    }
+    muxer.finish().expect("finished");
+    read(
+      &target,
+      &|[first, _]| first[..irap].to_vec(),
+      "the first's pictures before it",
+    );
+
+    // That picture with the first's sets but its PPS.
+    let (_, mut muxer) = held("partial");
+    let some: Vec<&[u8]> = units(config_a)
+      .filter(|unit| !(switch.pps)(unit))
+      .chain(
+        units_of(&b[irap])
+          .into_iter()
+          .filter(|unit| !(switch.set)(unit)),
+      )
+      .collect();
+    refuse(
+      &mut muxer,
+      &holding(&b[irap], &some),
+      from,
+      "an SPS the description holds, a PPS it does not carry",
+    );
+    muxer.finish().expect("finished");
+
+    // The first's picture after its later IRAP picture, which opens
+    // nothing, the description's own sets before it: refused, and each
+    // after it.
+    let (target, mut muxer) = held("non-irap");
+    let sets: Vec<&[u8]> = units_of(&a[0])
+      .into_iter()
+      .filter(|unit| (switch.set)(unit))
+      .collect();
+    assert!(
+      sets.iter().any(|unit| (switch.pps)(unit))
+        && sets
+          .iter()
+          .all(|set| units(config_a).any(|held| held == *set)),
+      "{name}: the premise: the description's own sets, byte for byte"
+    );
+    let next = units_of(&a[irap + 1]);
+    assert!(
+      !next
+        .iter()
+        .any(|unit| (switch.slice)(unit) || (switch.set)(unit)),
+      "{name}: the premise: a picture that opens nothing, of no sets"
+    );
+    refuse(
+      &mut muxer,
+      &holding(&a[irap + 1], &[&sets[..], &next[..]].concat()),
+      from,
+      "a picture that opens nothing, the description's sets before it",
+    );
+    for (index, packet) in a[irap + 2..].iter().enumerate() {
+      refuse(&mut muxer, packet, from + 1 + index, "a picture after it");
+    }
+    muxer.finish().expect("finished");
+    read(
+      &target,
+      &|[first, _]| first[..irap].to_vec(),
+      "the first's pictures before it",
+    );
+
+    // The first's later IRAP picture, its slices reading another PPS; then
+    // as it is, and the rest of the first.
+    let (target, mut muxer) = held("other-pps");
+    let renamed: Vec<Vec<u8>> = units_of(&a[irap])
+      .into_iter()
+      .map(|unit| {
+        if (switch.slice)(unit) {
+          naming_pps(unit, switch.header, switch.lead, 1)
+        } else {
+          unit.to_vec()
+        }
+      })
+      .collect();
+    assert_ne!(
+      renamed,
+      units_of(&a[irap]),
+      "{name}: the premise: a slice renamed"
+    );
+    refuse(
+      &mut muxer,
+      &holding(
+        &a[irap],
+        &renamed.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+      ),
+      from,
+      "the first's sets, its slices reading another PPS",
+    );
+    for (index, packet) in a[irap..].iter().enumerate() {
+      wrote(
+        muxer.write_video(timed(packet, from + index)),
+        "the first's from its later IRAP picture",
+      );
+    }
+    muxer.finish().expect("finished");
+    read(
+      &target,
+      &|[first, _]| first.clone(),
+      "the first's pictures, through its later IRAP picture",
+    );
+
+    // The first's later IRAP picture of no sets, the description in use's
+    // configuration its new extradata.
+    let (target, mut muxer) = held("old-new-extradata");
+    let mut recovered = stripped(&a[irap]);
+    recovered
+      .extra_mut()
+      .set_side_data(vec![side(NEW, config_a)]);
+    wrote(
+      muxer.write_video(timed(&recovered, from)),
+      "the first's later IRAP picture, its configuration its new extradata",
+    );
+    for (index, packet) in a[irap + 1..].iter().enumerate() {
+      wrote(
+        muxer.write_video(timed(packet, from + 1 + index)),
+        "the first's after it",
+      );
+    }
+    muxer.finish().expect("finished");
+    read(
+      &target,
+      &|[first, _]| first.clone(),
+      "the first's pictures, its sets brought again",
+    );
+
+    // The second's later IRAP picture, its configuration its new extradata.
+    if !switch.records_new {
+      continue;
+    }
+    for whole in [false, true] {
+      let (target, mut muxer) = held(&format!("new-extradata-{whole}"));
+      let mut resent = if whole {
+        b[irap].clone()
+      } else {
+        stripped(&b[irap])
+      };
+      resent.extra_mut().set_side_data(vec![side(NEW, config_b)]);
+      wrote(
+        muxer.write_video(timed(&resent, from)),
+        "the second's later IRAP picture, its configuration its new extradata",
+      );
+      for (index, packet) in b[irap + 1..].iter().enumerate() {
+        wrote(
+          muxer.write_video(timed(packet, from + 1 + index)),
+          "the second's after it",
+        );
+      }
+      muxer.finish().expect("finished");
+      assert_eq!(
+        written_entries(&target, 78)[0].len(),
+        2,
+        "{name}: two sample descriptions"
+      );
+      read(
+        &target,
+        &|[first, second]| [&first[..irap], &second[irap..]].concat(),
+        "the first's pictures, then the second's",
+      );
+    }
+  }
+}
+
+/// **L267 — the record's APSs are written in band before every IRAP
+/// picture, so that a reader that seeks to one decodes it** (Claude's
+/// review of 66572c8, 23): VVenC's stream of an APS in its configuration
+/// alone ([`VVENC_ALF_STREAM`]) twice over, an IDR picture opening each, in
+/// every container: the APS in band before both IDR pictures and no other,
+/// the source's twelve pictures twice; and libavformat seeking to the
+/// second IDR, FFmpeg's decoder fresh there makes the source's twelve —
+/// where of 66572c8's files, whose second IDR held no APS, it made none.
+/// And a stream whose first IDR brings an APS of the record's type and
+/// identifier and other bytes, which replaces it for the pictures after
+/// (H.266, 7.4.3.5): no copy of the record's before the first, which holds
+/// its own of the key — one PU holds no two prefix APSs of one key of other
+/// contents (7.4.3.5; Claude's review of 9672356, 27: R13) — nor before
+/// the second, which would undo the replacement: the pictures the
+/// stream's own.
+///
+/// PLANT: the APS before the track's first picture alone: no picture
+/// after the seek; the copy made whatever replaced it: the second's
+/// pictures filtered by the record's; made where the picture holds its
+/// own: two APSs of one key in the first sample.
+#[cfg(feature = "test-support")]
+#[test]
+fn l267_the_records_apss_are_written_before_every_irap_picture() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+  use mediaencode::mediaspine::nal::annexb::units;
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let stream = unhex(VVENC_ALF_STREAM);
+  let source = output(&corpus, "l267.266");
+  std::fs::write(&source, &stream).expect("the raw stream");
+  let all: Vec<&[u8]> = units(&stream).collect();
+  let config = start_coded(&all[..3]);
+  let pictures = &all[3..];
+  let expected = read_back(&source).map(|back| back.pictures);
+  for (road, container, tag, _) in roads(VVC) {
+    let target = output(&corpus, &format!("l267.{road}"));
+    let mut muxer = muxer_into(
+      &target,
+      container,
+      vec![restated(&row, VVC, &config, tag, None)],
+    );
+    for index in 0..2 * pictures.len() {
+      let picture = pictures[index % pictures.len()];
+      let flags = if index % pictures.len() == 0 {
+        PacketFlags::KEY
+      } else {
+        PacketFlags::empty()
+      };
+      let at = 40 * index as i64;
+      wrote(
+        muxer.write_video(video_at(
+          &video_holding(&frames[0], &start_coded(&[picture])).with_flags(flags),
+          Some(at),
+          at,
+        )),
+        "a picture of the APS's stream",
+      );
+    }
+    muxer.finish().expect("finished");
+    let samples = packets_of_track(&target, 0);
+    assert_eq!(samples.len(), 24, "{road}: every picture");
+    for (index, sample) in samples.iter().enumerate() {
+      let kinds = sample_kinds(sample);
+      assert_eq!(
+        kinds.contains(&17),
+        index % pictures.len() == 0,
+        "{road}: the APS before each IDR picture and no other: {index}, {kinds:?}"
+      );
+    }
+    if let Some(expected) = &expected {
+      if let Some(back) = read_back(&target) {
+        assert_eq!(
+          back.pictures,
+          [&expected[..], &expected[..]].concat(),
+          "{road}: the source's pictures twice"
+        );
+      }
+      if let Some(back) = read_back_from(&target, Some(40_000 * pictures.len() as i64)) {
+        assert_eq!(
+          &back.pictures, expected,
+          "{road}: from the second IDR, the source's pictures"
+        );
+      }
+    }
+  }
+
+  // An adaptive loop filter's APS of the record's identifier, 7, and other
+  // filters: VVenC's other stream's ([`VVC_SWITCH_A`]).
+  let other = unhex(VVC_SWITCH_A);
+  let replacing = units(&other)
+    .find(|unit| unit[1] >> 3 == 17)
+    .expect("an APS")
+    .to_vec();
+  assert_eq!(
+    (replacing[2], all[2][2]),
+    (7, 7),
+    "the premise: both ALF's, of identifier 7"
+  );
+  assert_ne!(replacing, all[2], "the premise: other filters");
+  let replaced = output(&corpus, "l267-replaced.266");
+  std::fs::write(
+    &replaced,
+    start_coded(&[&all[..2], &[&replacing[..]], pictures, pictures].concat()),
+  )
+  .expect("the raw stream");
+  let expected = read_back(&replaced).map(|back| back.pictures);
+  for (road, container, tag, _) in roads(VVC) {
+    let target = output(&corpus, &format!("l267-replaced.{road}"));
+    let mut muxer = muxer_into(
+      &target,
+      container,
+      vec![restated(&row, VVC, &config, tag, None)],
+    );
+    for index in 0..2 * pictures.len() {
+      let picture = pictures[index % pictures.len()];
+      let units: Vec<&[u8]> = if index == 0 {
+        vec![&replacing, picture]
+      } else {
+        vec![picture]
+      };
+      let flags = if index % pictures.len() == 0 {
+        PacketFlags::KEY
+      } else {
+        PacketFlags::empty()
+      };
+      let at = 40 * index as i64;
+      wrote(
+        muxer.write_video(video_at(
+          &video_holding(&frames[0], &start_coded(&units)).with_flags(flags),
+          Some(at),
+          at,
+        )),
+        "a picture of the replaced APS's stream",
+      );
+    }
+    muxer.finish().expect("finished");
+    let samples = packets_of_track(&target, 0);
+    assert_eq!(
+      sample_units(&samples[0])[..2],
+      [&replacing[..], pictures[0]],
+      "{road}: the first IDR's own APS alone, no copy beside it"
+    );
+    assert_eq!(
+      sample_kinds(&samples[pictures.len()]),
+      [7],
+      "{road}: no copy before the second IDR"
+    );
+    if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+      assert_eq!(
+        &back.pictures, expected,
+        "{road}: the stream's own pictures"
+      );
+    }
+  }
+}
+
+/// **L268 — `avc1`'s samples hold no SPS extension** (Claude's review of
+/// 66572c8, 20: N02; ISO/IEC 14496-15:2010, 5.1: "Sequence and picture
+/// parameter set NAL units shall not be part of AVC samples", the SPS
+/// extensions with them, which `avcC` carries for the High profiles,
+/// 5.2.4.1): x264's High stream, an SPS extension (type 13) stated after
+/// its SPS and put after it in its first packet too. Under `avc1`, MP4's
+/// tag by default: the record read back holds it, no sample holds an SPS,
+/// a PPS or an SPS extension, and FFmpeg's decoder makes the source's ten
+/// pictures; under `avc3` the first sample keeps it.
+///
+/// PLANT: `avc1` keeps SPS extensions in its samples.
+#[cfg(feature = "test-support")]
+#[test]
+fn l268_avc1s_samples_hold_no_sps_extension() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_H264 as H264;
+  use mediaencode::mediaspine::nal::annexb::units;
+  let Some(corpus) = Corpus::new() else { return };
+  let path = generated(
+    &corpus,
+    "l268.ts",
+    &[
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=64x64:rate=25:duration=0.4",
+      "-c:v",
+      "libx264",
+      "-profile:v",
+      "high",
+      "-pix_fmt",
+      "yuv420p",
+    ],
+  );
+  let x264 = Encoded::of("x264", H264, path);
+  // `seq_parameter_set_id` 0, `aux_format_idc` 0, no further extension
+  // (H.264, 7.3.2.1.2).
+  let extension = [0x6D, 0xD0];
+  let with_extension = |bytes: &[u8]| {
+    let mut kept = Vec::new();
+    for unit in units(bytes) {
+      kept.push(unit);
+      if unit[0] & 0x1F == 7 {
+        kept.push(&extension[..]);
+      }
+    }
+    start_coded(&kept)
+  };
+  let stated = with_extension(&stream_extradata_of(&(x264.row)(None)));
+  assert!(
+    units(&stated).any(|unit| unit == extension),
+    "the premise: an SPS stated"
+  );
+  let mut packets = x264.packets.clone();
+  let first = with_extension(packets[0].packet().data().as_ref());
+  assert!(
+    units(&first).any(|unit| unit == extension),
+    "the premise: the first packet's SPS"
+  );
+  packets[0] = VideoTrackPacket::new(
+    TrackIndex::new(0),
+    video_holding(packets[0].packet(), &first),
+  );
+  let expected = read_back(&x264.source).map(|back| back.pictures);
+  for (ending, tag) in [("avc1.mp4", None), ("avc3.mp4", Some(b"avc3"))] {
+    let target = output(&corpus, &format!("l268.{ending}"));
+    let mut muxer = muxer_into(
+      &target,
+      ContainerName::MP4,
+      vec![restated(&(x264.row)(tag), H264, &stated, tag, None)],
+    );
+    for packet in &packets {
+      wrote(muxer.write_video(packet.clone()), ending);
+    }
+    muxer.finish().expect("finished");
+    let record = record_of(&target, TrackKind::Video);
+    assert!(
+      record.windows(2).any(|window| window == extension),
+      "{ending}: the extension in the record"
+    );
+    let samples = packets_of_track(&target, 0);
+    assert_eq!(samples.len(), 10, "{ending}: every picture");
+    let kinds = sample_kinds_of(&samples[0], true);
+    if tag.is_none() {
+      for sample in &samples {
+        let kinds = sample_kinds_of(sample, true);
+        assert!(
+          !kinds.iter().any(|kind| matches!(kind, 7 | 8 | 13)),
+          "{ending}: no set in an avc1 sample: {kinds:?}"
+        );
+      }
+    } else {
+      assert!(kinds.contains(&13), "{ending}: kept: {kinds:?}");
+    }
+    if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+      assert_eq!(&back.pictures, expected, "{ending}: the source's pictures");
+    }
+  }
+}
+
+/// **L269 — a new record's APSs are written in band before the picture
+/// that brings it** (Claude's review of 66572c8, 20: N05): VVenC's stream
+/// of an APS its pictures read and no packet holds
+/// ([`VVENC_ALF_STREAM`]), its track stating its SPS and PPS alone, its
+/// first packet bringing the SPS, the PPS and the APS as its new extradata
+/// — in MP4, under `vvc1` its description's sets the same, and in FLV,
+/// which each make a record of it: the APS in band before the first
+/// picture, said at the packet ([`Rewrite::ParameterSetsInBand`]); the
+/// stream again after it, its IDR bringing nothing, written with the new
+/// record's APS too (L267); the stream a third time, its IDR bringing new
+/// extradata of an APS 6 too — VVenC's other stream's, renumbered, which
+/// no picture reads — and holding the APS 7 it reads itself, instead of a
+/// copy (Claude's review of 9672356, 26): the copy of APS 6 alone before
+/// it, then its own; and FFmpeg's decoder makes the source's twelve
+/// pictures thrice. Matroska
+/// ignores a packet's new extradata of VVC (`mkv_check_new_extra_data`,
+/// `matroskaenc.c` 3114–3118), as it did.
+/// A new record restarts the keys a packet replaced under the one before it
+/// (Claude's review of 9a8979a, O1m: its `review7_new_record_resets`): the
+/// stream thrice over, its first packet bringing the SPS, the PPS and the
+/// APS 7, its fourth picture replacing APS 7 in band with VVenC's other
+/// stream's, its second IDR bringing a second record, of APS 7 and APS 6,
+/// and holding both itself: the copy of APS 7 before the first IDR, the
+/// second's own APSs 7 and 6, and the copies of both before the third,
+/// whose pictures FFmpeg's decoder makes whole as the raw stream's and
+/// fresh from the third IDR.
+///
+/// PLANT: the new record's APS never in band: no picture; the record in
+/// use left the stated one: no APS before the second IDR; the new
+/// record's copied whatever the picture holds: two APSs of one key in one
+/// sample, the packet built short of its copy; a new record inheriting
+/// the keys replaced before it (O1m): no APS 7 before the third IDR, no
+/// picture from it.
+#[cfg(feature = "test-support")]
+#[test]
+fn l269_a_new_records_apss_are_written_before_the_picture_that_brings_it() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::AV_CODEC_ID_VVC as VVC, AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  use mediaencode::mediaspine::nal::annexb::units;
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let stream = unhex(VVENC_ALF_STREAM);
+  let source = output(&corpus, "l269.266");
+  std::fs::write(&source, &stream).expect("the raw stream");
+  let all: Vec<&[u8]> = units(&stream).collect();
+  let (stated, brought) = (start_coded(&all[..2]), start_coded(&all[..3]));
+  let (seven, other) = (all[2], unhex(VVC_SWITCH_A));
+  let mut six = units(&other)
+    .find(|unit| unit[1] >> 3 == 17)
+    .expect("an APS")
+    .to_vec();
+  six[2] = 6;
+  let again = start_coded(&[all[0], all[1], seven, &six[..]]);
+  let expected = read_back(&source).map(|back| back.pictures);
+  let in_band = Uncarried::Rewritten {
+    track: TrackIndex::new(0),
+    rewrite: Rewrite::ParameterSetsInBand,
+  };
+  for (road, container, tag, _) in roads(VVC) {
+    if road == "mkv" {
+      continue;
+    }
+    let target = output(&corpus, &format!("l269.{road}"));
+    let (mut muxer, report) = FfmpegOwnedMuxer::open(
+      File::create(&target).expect("create"),
+      container,
+      vec![restated(&row, VVC, &stated, tag, None)],
+      &[],
+      PacketLimits::default(),
+    )
+    .expect("open");
+    assert!(
+      !report.uncarried().contains(&in_band),
+      "{road}: none at open"
+    );
+    let pictures = &all[3..];
+    let third = 2 * pictures.len();
+    for index in 0..3 * pictures.len() {
+      let picture = pictures[index % pictures.len()];
+      let units: Vec<&[u8]> = if index == third {
+        vec![all[2], picture]
+      } else {
+        vec![picture]
+      };
+      let mut packet = video_holding(&frames[0], &start_coded(&units));
+      if index % pictures.len() == 0 {
+        packet = packet.with_flags(PacketFlags::KEY);
+      } else {
+        packet = packet.with_flags(PacketFlags::empty());
+      }
+      if index == 0 {
+        packet.extra_mut().set_side_data(vec![side(NEW, &brought)]);
+      } else if index == third {
+        packet.extra_mut().set_side_data(vec![side(NEW, &again)]);
+      }
+      let at = 40 * index as i64;
+      wrote(
+        muxer.write_video(video_at(&packet, Some(at), at)),
+        "a picture of the APS's stream",
+      );
+      if index == 0 {
+        assert!(
+          muxer.report().uncarried().contains(&in_band),
+          "{road}: said at the packet"
+        );
+      }
+    }
+    muxer.finish().expect("finished");
+    let samples = packets_of_track(&target, 0);
+    for at in [0, pictures.len()] {
+      assert_eq!(
+        sample_kinds(&samples[at]),
+        [17, 7],
+        "{road}: the APS in band before the IDR at {at}, once"
+      );
+    }
+    assert_eq!(
+      sample_apss(&samples[third]),
+      [(6, &six[..]), (7, seven)],
+      "{road}: the copy of APS 6 alone before the third IDR, then its own"
+    );
+    assert_eq!(sample_kinds(&samples[third]), [17, 17, 7], "{road}");
+    if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+      assert_eq!(
+        back.pictures,
+        [&expected[..], &expected[..], &expected[..]].concat(),
+        "{road}: the source's pictures thrice"
+      );
+    }
+  }
+  // A new record restarts the replaced keys (O1m): the raw stream holds
+  // the first record, VVenC's other stream's APS 7 before the fourth
+  // picture, and what the second record holds before the second IDR.
+  let mut other_seven = six.clone();
+  other_seven[2] = 7;
+  let pictures = &all[3..];
+  let (second, third) = (pictures.len(), 2 * pictures.len());
+  let access_unit = |index: usize| -> Vec<&[u8]> {
+    match index {
+      3 => vec![&other_seven[..], pictures[index % second]],
+      _ if index == second => vec![seven, &six[..], pictures[0]],
+      _ => vec![pictures[index % second]],
+    }
+  };
+  let mut raw: Vec<&[u8]> = all[..3].to_vec();
+  for index in 0..3 * second {
+    raw.extend(access_unit(index));
+  }
+  let restart = output(&corpus, "l269-restart.266");
+  std::fs::write(&restart, start_coded(&raw)).expect("the raw stream");
+  let expected = read_back(&restart).map(|back| back.pictures);
+  if let Some(expected) = &expected {
+    assert_eq!(expected.len(), 3 * second, "the premise: decoded");
+  }
+  for (road, container, tag, _) in roads(VVC) {
+    if road == "mkv" {
+      continue;
+    }
+    let target = output(&corpus, &format!("l269-restart.{road}"));
+    let mut muxer = muxer_into(
+      &target,
+      container,
+      vec![restated(&row, VVC, &stated, tag, None)],
+    );
+    for index in 0..3 * second {
+      let flags = if index % second == 0 {
+        PacketFlags::KEY
+      } else {
+        PacketFlags::empty()
+      };
+      let mut packet =
+        video_holding(&frames[0], &start_coded(&access_unit(index))).with_flags(flags);
+      if index == 0 {
+        packet.extra_mut().set_side_data(vec![side(NEW, &brought)]);
+      } else if index == second {
+        packet.extra_mut().set_side_data(vec![side(NEW, &again)]);
+      }
+      let at = 40 * index as i64;
+      wrote(
+        muxer.write_video(video_at(&packet, Some(at), at)),
+        "a picture of the restarted stream",
+      );
+    }
+    muxer.finish().expect("finished");
+    if let Some(expected) = &expected {
+      if let Some(back) = read_back(&target) {
+        assert_eq!(
+          &back.pictures, expected,
+          "{road}: the raw stream's pictures"
+        );
+      }
+      if let Some(back) = read_back_from(&target, Some(40_000 * third as i64)) {
+        assert_eq!(
+          back.pictures,
+          expected[third..],
+          "{road}: from the third IDR, the raw stream's pictures"
+        );
+      }
+    }
+    let samples = packets_of_track(&target, 0);
+    assert_eq!(samples.len(), 3 * second, "{road}: every picture");
+    assert_eq!(
+      sample_apss(&samples[0]),
+      [(7, seven)],
+      "{road}: the first record's APS 7 before the first IDR"
+    );
+    for at in [second, third] {
+      assert_eq!(
+        sample_apss(&samples[at]),
+        [(7, seven), (6, &six[..])],
+        "{road}: the second record's APSs 7 and 6 before the IDR at {at}"
+      );
+    }
+  }
+}
+
+/// [`hevc_sps`] of the base layer, of no reference picture set, its VUI
+/// stating `min_spatial_segmentation_idc` `idc` and nothing else of note
+/// (H.265, 7.3.2.2.1; E.2.1).
+#[cfg(feature = "test-support")]
+fn hevc_sps_segmented(idc: u32) -> Vec<u8> {
+  let syntax = hevc_general_ptl(Syntax::default().u(0, 4).u(0, 3).u(1, 1))
+    .ue(0)
+    .ue(1)
+    .ue(64)
+    .ue(64)
+    .u(0, 1)
+    .ue(0)
+    .ue(0)
+    .ue(4)
+    .u(1, 1)
+    .ue(4)
+    .ue(0)
+    .ue(0)
+    .ue(0)
+    .ue(1)
+    .ue(0)
+    .ue(1)
+    .ue(0)
+    .ue(0)
+    .u(0, 4)
+    .ue(0)
+    .u(0, 1)
+    // No temporal motion vector prediction, no strong intra smoothing; a
+    // VUI: no aspect ratio, overscan, signal type, chroma location, the
+    // three flags, display window nor timing; its bitstream restriction.
+    .u(0, 2)
+    .u(1, 1)
+    .u(0, 8)
+    .u(0, 1)
+    .u(1, 1)
+    .u(0, 3)
+    .ue(idc)
+    .ue(0)
+    .ue(0)
+    .ue(0)
+    .ue(0)
+    // No extension.
+    .u(0, 1);
+  escaped(&hevc_header(33, 0), &syntax.rbsp())
+}
+
+/// **L270 — an HEVC configuration's `min_spatial_segmentation_idc` past
+/// 4095 is written as none, and said** (Claude's review of 66572c8, 21:
+/// N12; H.265, E.3.1: 0 to 4095; 14496-15, 8.3.3.1.2): an SPS whose VUI
+/// states 4096, the first value past the record's twelve bits, stated at
+/// open in every container that holds a record — MP4 under `hvc1` and
+/// `hev1`, Matroska, FLV — and brought as a packet's new extradata in MP4
+/// and FLV, which make a record of it: the record read back states 0, and
+/// the report says so ([`Rewrite::SegmentationDropped`]), at open or at the
+/// packet. One of 4095: written as it is, nothing said.
+///
+/// PLANT: the drop unsaid.
+#[cfg(feature = "test-support")]
+#[test]
+fn l270_a_segmentation_past_4095_is_written_as_none_and_said() {
+  use ffmpeg_next::ffi::{
+    AVCodecID::AV_CODEC_ID_HEVC as HEVC, AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
+  };
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames) = recoded_fixture(&corpus, &hevc_slice());
+  let config = |idc| start_coded(&[&hevc_vps(0, None), &hevc_sps_segmented(idc), &hevc_pps()]);
+  let dropped = Uncarried::Rewritten {
+    track: TrackIndex::new(0),
+    rewrite: Rewrite::SegmentationDropped,
+  };
+  let segmentation = |record: &[u8]| u16::from_be_bytes([record[13], record[14]]) & 0x0FFF;
+  for (ending, container, tag) in [
+    ("hvc1.mp4", ContainerName::MP4, Some(b"hvc1")),
+    ("hev1.mp4", ContainerName::MP4, Some(b"hev1")),
+    ("mkv", ContainerName::MATROSKA, None),
+    ("flv", ContainerName::new("flv"), None),
+  ] {
+    for (idc, said) in [(4096, true), (4095, false)] {
+      let what = format!("{ending}, {idc}");
+      let written = if said { 0 } else { 4095 };
+      // At open.
+      let target = output(&corpus, &format!("l270-{idc}.{ending}"));
+      let (mut muxer, report) = FfmpegOwnedMuxer::open(
+        File::create(&target).expect("create"),
+        container.clone(),
+        vec![restated(&row, HEVC, &config(idc), tag, None)],
+        &[],
+        PacketLimits::default(),
+      )
+      .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+      assert_eq!(
+        report.uncarried().contains(&dropped),
+        said,
+        "{what}: at open"
+      );
+      for frame in &frames {
+        wrote(
+          muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone())),
+          &what,
+        );
+      }
+      muxer.finish().expect("finished");
+      assert_eq!(
+        segmentation(&record_of(&target, TrackKind::Video)),
+        written,
+        "{what}: the record read back"
+      );
+      if ending == "mkv" {
+        continue;
+      }
+      // At the packet.
+      let target = output(&corpus, &format!("l270-{idc}-new.{ending}"));
+      let (mut muxer, report) = FfmpegOwnedMuxer::open(
+        File::create(&target).expect("create"),
+        container.clone(),
+        vec![restated(&row, HEVC, &config(0), tag, None)],
+        &[],
+        PacketLimits::default(),
+      )
+      .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+      assert!(
+        !report.uncarried().contains(&dropped),
+        "{what}: none at open"
+      );
+      let mut first = frames[0].clone();
+      first
+        .extra_mut()
+        .set_side_data(vec![side(NEW, &config(idc))]);
+      wrote(
+        muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), first)),
+        &what,
+      );
+      assert_eq!(
+        muxer.report().uncarried().contains(&dropped),
+        said,
+        "{what}: at the packet"
+      );
+      for frame in &frames[1..] {
+        wrote(
+          muxer.write_video(VideoTrackPacket::new(TrackIndex::new(0), frame.clone())),
+          &what,
+        );
+      }
+      muxer.finish().expect("finished");
+      if ending.ends_with("mp4") {
+        let entries = written_entries(&target, 78).swap_remove(0);
+        let record = &entries
+          .last()
+          .expect("a description")
+          .1
+          .iter()
+          .find(|(kind, _)| kind == b"hvcC")
+          .expect("its hvcC")
+          .1;
+        assert_eq!(
+          segmentation(record),
+          written,
+          "{what}: the new description's record"
+        );
+      }
+    }
+  }
+}
+
+/// The cases of L271, L272 and L274: VVenC's stream of an adaptive loop
+/// filter's APS of identifier 7 in its configuration alone, which every
+/// picture reads ([`VVENC_ALF_STREAM`]), once over for each IDR sample a
+/// case names, in every container — of each case, the APSs the record
+/// holds beside the stream's SPS and PPS, the APSs packets bring by their
+/// places (a prefix APS before the picture, a suffix APS after it), and
+/// the APSs each IDR sample holds (Claude's review of 9672356, 26), and
+/// whether a copy is said — at the first packet written with one, never
+/// at open (28). No sample holds two APSs of one key, and FFmpeg's decoder
+/// makes the raw stream's pictures — the record's units, then the
+/// packets' — of each file, whole and fresh from each later IDR picture
+/// the case names, where libavformat seeks to it.
+#[cfg(feature = "test-support")]
+fn copied_key_by_key(name: &str, cases: impl Fn(&[u8], &[u8], &[u8], usize) -> Vec<KeyCase>) {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+  use mediaencode::mediaspine::nal::annexb::units;
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let stream = unhex(VVENC_ALF_STREAM);
+  let all: Vec<&[u8]> = units(&stream).collect();
+  let (seven, pictures) = (all[2], &all[3..]);
+  assert_eq!(
+    (seven[1] >> 3, seven[2]),
+    (17, 7),
+    "the premise: a prefix APS, ALF's of identifier 7"
+  );
+  // VVenC's other stream's ALF APS, of other filters, renumbered 6; and
+  // the record's, renumbered 6.
+  let other = unhex(VVC_SWITCH_A);
+  let mut six = units(&other)
+    .find(|unit| unit[1] >> 3 == 17)
+    .expect("an APS")
+    .to_vec();
+  six[2] = 6;
+  let mut six_again = seven.to_vec();
+  six_again[2] = 6;
+  assert_ne!(six, six_again, "the premise: two APSs 6 of other filters");
+  let second = pictures.len();
+  let in_band = Uncarried::Rewritten {
+    track: TrackIndex::new(0),
+    rewrite: Rewrite::ParameterSetsInBand,
+  };
+  for KeyCase {
+    case,
+    record,
+    brought,
+    idr,
+    seek,
+    said,
+  } in cases(seven, &six, &six_again, second)
+  {
+    // A packet's units: the APSs it brings, a prefix APS before its picture
+    // and a suffix APS after it.
+    let access_unit = |index: usize| -> Vec<&[u8]> {
+      let brings = |suffix: bool| {
+        brought
+          .iter()
+          .filter(move |(at, unit)| *at == index && (unit[1] >> 3 == 18) == suffix)
+          .map(|(_, unit)| &unit[..])
+      };
+      brings(false)
+        .chain([pictures[index % second]])
+        .chain(brings(true))
+        .collect()
+    };
+    let pictured = idr.len() * second;
+    let record: Vec<&[u8]> = record.iter().map(Vec::as_slice).collect();
+    let mut raw: Vec<&[u8]> = [&all[..2], &record[..]].concat();
+    for index in 0..pictured {
+      raw.extend(access_unit(index));
+    }
+    let source = output(&corpus, &format!("{name}-{case}.266"));
+    std::fs::write(&source, start_coded(&raw)).expect("the raw stream");
+    let expected = read_back(&source).map(|back| back.pictures);
+    if let Some(expected) = &expected {
+      assert_eq!(expected.len(), pictured, "{case}: the premise: decoded");
+    }
+    let config = start_coded(&[&all[..2], &record[..]].concat());
+    for (road, container, tag, _) in roads(VVC) {
+      let what = format!("{case}, {road}");
+      let target = output(&corpus, &format!("{name}-{case}.{road}"));
+      let mut muxer = muxer_into(
+        &target,
+        container,
+        vec![restated(&row, VVC, &config, tag, None)],
+      );
+      // The report is checked last, so that a file written wrong fails on
+      // its pictures first.
+      let at_open = muxer.report().uncarried().contains(&in_band);
+      for index in 0..pictured {
+        let units = access_unit(index);
+        let flags = if index % second == 0 {
+          PacketFlags::KEY
+        } else {
+          PacketFlags::empty()
+        };
+        let at = 40 * index as i64;
+        wrote(
+          muxer.write_video(video_at(
+            &video_holding(&frames[0], &start_coded(&units)).with_flags(flags),
+            Some(at),
+            at,
+          )),
+          &what,
+        );
+      }
+      let after = muxer.report().uncarried().contains(&in_band);
+      muxer.finish().expect("finished");
+      if let Some(expected) = &expected {
+        if let Some(back) = read_back(&target) {
+          assert_eq!(
+            &back.pictures, expected,
+            "{what}: the raw stream's pictures"
+          );
+        }
+        for &round in seek {
+          let from = round * second;
+          if let Some(back) = read_back_from(&target, Some(40_000 * from as i64)) {
+            assert_eq!(
+              back.pictures,
+              expected[from..],
+              "{what}: from the IDR at {from}, the raw stream's pictures"
+            );
+          }
+        }
+      }
+      let samples = packets_of_track(&target, 0);
+      assert_eq!(samples.len(), pictured, "{what}: every picture");
+      for (index, sample) in samples.iter().enumerate() {
+        let apss = sample_apss(sample);
+        let mut keys: Vec<u8> = apss.iter().map(|&(key, _)| key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(
+          keys.len(),
+          apss.len(),
+          "{what}: no two APSs of one key in sample {index}"
+        );
+      }
+      for (at, apss) in (0..).step_by(second).zip(&idr) {
+        let held: Vec<(u8, Vec<u8>)> = sample_apss(&samples[at])
+          .into_iter()
+          .map(|(key, unit)| (key, unit.to_vec()))
+          .collect();
+        assert_eq!(&held, apss, "{what}: the APSs of the IDR picture at {at}");
+      }
+      assert!(!at_open, "{what}: no copy said at open");
+      assert_eq!(after, said, "{what}: a copy said where one is written");
+    }
+  }
+}
+
+/// A case of [`copied_key_by_key`].
+#[cfg(feature = "test-support")]
+struct KeyCase {
+  case: &'static str,
+  /// The APSs the record holds beside the stream's SPS and PPS.
+  record: Vec<Vec<u8>>,
+  /// The APSs packets bring by their places: a prefix APS before the
+  /// picture, a suffix APS after it.
+  brought: Vec<(usize, Vec<u8>)>,
+  /// The APSs each IDR sample holds, by key, in order: the stream once
+  /// over for each.
+  idr: Vec<Vec<(u8, Vec<u8>)>>,
+  /// The IDR samples after the first, by their order, from which a reader
+  /// that seeks there makes the raw stream's pictures.
+  seek: &'static [usize],
+  /// Whether any packet is written with a copy, and it is said.
+  said: bool,
+}
+
+/// **L271 — a packet's prefix APS stands for the record's of its key
+/// alone** (Claude's review of 9672356, 26: its reproduction 1, and 28):
+/// before a picture, each of the record's APSs is written in band but one
+/// of a key — its type and identifier — the picture holds a prefix APS of,
+/// which it reads instead ([`copied_key_by_key`]). The first IDR picture
+/// holding an APS 6 of its own — VVenC's other stream's, renumbered —
+/// which no picture reads, and the second too, or not: the record's APS 7
+/// before both IDR pictures, beside the picture's own. Each IDR picture
+/// holding the record's APS 7 itself, as an encoder that repeats it does:
+/// no copy, and none said, at open or after. Of 9672356's files, whose
+/// copy a packet's APS of any key suppressed, FFmpeg's decoder made none;
+/// and 9672356 said a copy at open that it never wrote.
+///
+/// PLANT: the copy suppressed by an APS of another key: no picture; said
+/// where none is written: the report wrong.
+#[cfg(feature = "test-support")]
+#[test]
+fn l271_a_packets_prefix_aps_stands_for_the_records_of_its_key_alone() {
+  copied_key_by_key("l271", |seven, six, _, second| {
+    let both = [(7, seven.to_vec()), (6, six.to_vec())];
+    vec![
+      KeyCase {
+        case: "first",
+        record: vec![seven.to_vec()],
+        brought: vec![(0, six.to_vec())],
+        idr: vec![both.to_vec(), vec![(7, seven.to_vec())]],
+        seek: &[1],
+        said: true,
+      },
+      KeyCase {
+        case: "both",
+        record: vec![seven.to_vec()],
+        brought: vec![(0, six.to_vec()), (second, six.to_vec())],
+        idr: vec![both.to_vec(), both.to_vec()],
+        seek: &[1],
+        said: true,
+      },
+      KeyCase {
+        case: "own",
+        record: vec![seven.to_vec()],
+        brought: vec![(0, seven.to_vec()), (second, seven.to_vec())],
+        idr: vec![vec![(7, seven.to_vec())], vec![(7, seven.to_vec())]],
+        seek: &[1],
+        said: false,
+      },
+    ]
+  });
+}
+
+/// **L272 — a replacement in band suppresses the copy of its own key
+/// alone** (Claude's review of 9672356, 26: its reproduction 2): at an
+/// IRAP picture, each of the record's APSs is copied but one a packet has
+/// replaced in band before, whose copy would undo the replacement
+/// ([`copied_key_by_key`]). The record holding an APS 6 too — VVenC's
+/// other stream's, renumbered — which no picture reads, and the fourth
+/// picture replacing it in band: both of the record's before the first IDR
+/// picture, and its APS 7 before the second, its APS 6 not. Of 9672356's
+/// files, whose copy a replacement of any key suppressed, FFmpeg's decoder
+/// made no picture from the second IDR.
+///
+/// PLANT: the copy suppressed by the replacement of another key: no
+/// picture from the second IDR.
+#[cfg(feature = "test-support")]
+#[test]
+fn l272_a_replacement_in_band_suppresses_the_copy_of_its_own_key_alone() {
+  copied_key_by_key("l272", |seven, six, six_again, _| {
+    vec![KeyCase {
+      case: "replaced",
+      record: vec![seven.to_vec(), six.to_vec()],
+      brought: vec![(3, six_again.to_vec())],
+      idr: vec![
+        vec![(7, seven.to_vec()), (6, six.to_vec())],
+        vec![(7, seven.to_vec())],
+      ],
+      seek: &[1],
+      said: true,
+    }]
+  });
+}
+
+/// **L273 — FLV's tag holds the copy of a record's APSs within its 24
+/// bits** (Claude's reviews of 66572c8, 16, and of 9672356, 27: R10): the
+/// size of a tag's data, which FLV writes in 24 bits, counts the copy put
+/// before the picture ([`Rewrite::ParameterSetsInBand`]). VVenC's IDR
+/// picture of an APS in its configuration alone ([`VVENC_ALF_STREAM`]),
+/// a filler unit (type 25) after it making the tag's data, the copy with
+/// it, 2^24 − 5 bytes: refused by name ([`PayloadRule::TagSize`]), handed
+/// back untouched; of 2^24 − 6: written, and FFmpeg's decoder makes the
+/// picture. Neither file is kept.
+///
+/// PLANT: the copy left out of the count: FFmpeg's writer refuses the
+/// tag, the packet lost and the file unfinished.
+#[cfg(feature = "test-support")]
+#[test]
+fn l273_flvs_tag_holds_the_copy_of_a_records_apss_within_its_size() {
+  use ffmpeg_next::ffi::AVCodecID::AV_CODEC_ID_VVC as VVC;
+  use mediaencode::mediaspine::nal::annexb::units;
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let stream = unhex(VVENC_ALF_STREAM);
+  let all: Vec<&[u8]> = units(&stream).collect();
+  let (config, picture) = (start_coded(&all[..3]), all[3]);
+  let source = output(&corpus, "l273.266");
+  std::fs::write(&source, start_coded(&all[..4])).expect("the raw stream");
+  let expected = read_back(&source).map(|back| back.pictures);
+  // Each unit behind its 4-byte length: the copy, the picture, the filler.
+  let copy = 4 + all[2].len();
+  for short in [5, 6] {
+    let mut filler = vec![0xFF_u8; (1 << 24) - short - copy - (4 + picture.len()) - 4];
+    filler[..2].copy_from_slice(&[0, 25 << 3 | 1]);
+    *filler.last_mut().expect("a byte") = 0x80;
+    let target = output(&corpus, &format!("l273-{short}.flv"));
+    let mut muxer = muxer_into(
+      &target,
+      ContainerName::new("flv"),
+      vec![restated(&row, VVC, &config, None, None)],
+    );
+    let packet = video_at(
+      &video_holding(&frames[0], &start_coded(&[picture, &filler])).with_flags(PacketFlags::KEY),
+      Some(0),
+      0,
+    );
+    if short == 5 {
+      let (refusal, back) = by_container(refusing!(muxer.write_video(packet.clone())));
+      assert_eq!(
+        refusal,
+        payload(PayloadRule::TagSize),
+        "the tag's data with the copy, 2^24 - 5 bytes"
+      );
+      untouched!(packet, back);
+      muxer.finish().expect("finished");
+    } else {
+      wrote(
+        muxer.write_video(packet),
+        "the tag's data with the copy, 2^24 - 6 bytes",
+      );
+      muxer.finish().expect("finished");
+      if let (Some(expected), Some(back)) = (&expected, read_back(&target)) {
+        assert_eq!(&back.pictures, expected, "the picture");
+      }
+    }
+    std::fs::remove_file(&target).expect("the file removed");
+  }
+}
+
+/// **L274 — a key restored to the record's content is copied again** (Claude's
+/// review of 33d2977, O1: its `review6_restored`): a packet that brings an APS
+/// of a replaced key whose content — the bytes after its header — is the
+/// record's restores the key, and the record's is copied again before the IRAP
+/// pictures after it, where a reader that seeks there needs it
+/// ([`copied_key_by_key`], thrice over). The fourth picture replacing the
+/// record's APS 7 in band with VVenC's other stream's, of other filters, and
+/// the sixth bringing the record's back, as a prefix APS or as a suffix APS of
+/// the record's content: APS 7 before all three IDR pictures, and FFmpeg's
+/// decoder makes the raw stream's pictures whole and fresh from the second and
+/// the third. The fourth and the sixteenth replacing it alike: before the first
+/// IDR picture alone, the pictures whole as the raw stream's. Of 33d2977's
+/// files, whose replaced key no packet restored, FFmpeg's decoder made no
+/// picture from the second IDR.
+/// A packet's own suffix APS takes effect after its picture, which reads the
+/// key as the packets before it left it (H.266, 7.4.3.5, NOTE 3), so that the
+/// copy before an IRAP picture is judged by the keys replaced before its
+/// packet (Claude's review of 9a8979a, 33): the second IDR's own suffix APS 7
+/// of the record's content, after the fourth picture's replacement, no copy
+/// before it and one before the third, whose pictures read back whole and
+/// fresh from the third; the first IDR's own suffix APS 7 of other content,
+/// the copy before it and before neither later IDR, whole; the second IDR's
+/// own, the copy before the first two, whole and fresh from the second.
+///
+/// PLANT: a key never restored: no picture from the second IDR; restored
+/// by any APS of its key: the replacement undone, the pictures after the
+/// second IDR not the raw stream's; restored only by a unit of the
+/// record's bytes: the suffix APS not, no picture from the second IDR;
+/// the copy judged by the keys after its packet (O1l): the second IDR's
+/// pictures read with the record's APS where the raw stream's read
+/// another, no picture of the first, none from the second.
+#[cfg(feature = "test-support")]
+#[test]
+fn l274_a_key_restored_to_the_records_content_is_copied_again() {
+  copied_key_by_key("l274", |seven, six, _, second| {
+    // VVenC's other stream's ALF APS, of identifier 7; the record's APS 7
+    // as a suffix APS (H.266, 7.3.1.2: its type in the header's second
+    // byte's high five bits).
+    let mut other = six.to_vec();
+    other[2] = 7;
+    let mut suffix = seven.to_vec();
+    suffix[1] = 18 << 3 | (seven[1] & 0x07);
+    let mut other_suffix = other.clone();
+    other_suffix[1] = 18 << 3 | (other[1] & 0x07);
+    let copied = || vec![(7, seven.to_vec())];
+    vec![
+      KeyCase {
+        case: "restored",
+        record: vec![seven.to_vec()],
+        brought: vec![(3, other.clone()), (5, seven.to_vec())],
+        idr: vec![copied(), copied(), copied()],
+        seek: &[1, 2],
+        said: true,
+      },
+      KeyCase {
+        case: "restored-by-a-suffix",
+        record: vec![seven.to_vec()],
+        brought: vec![(3, other.clone()), (5, suffix.clone())],
+        idr: vec![copied(), copied(), copied()],
+        seek: &[1, 2],
+        said: true,
+      },
+      KeyCase {
+        case: "restored-by-an-irap-suffix",
+        record: vec![seven.to_vec()],
+        brought: vec![(3, other.clone()), (second, suffix)],
+        idr: vec![copied(), vec![], copied()],
+        seek: &[2],
+        said: true,
+      },
+      KeyCase {
+        case: "replaced-by-the-first-suffix",
+        record: vec![seven.to_vec()],
+        brought: vec![(0, other_suffix.clone())],
+        idr: vec![copied(), vec![], vec![]],
+        seek: &[],
+        said: true,
+      },
+      KeyCase {
+        case: "replaced-by-an-irap-suffix",
+        record: vec![seven.to_vec()],
+        brought: vec![(second, other_suffix)],
+        idr: vec![copied(), copied(), vec![]],
+        seek: &[1],
+        said: true,
+      },
+      KeyCase {
+        case: "replaced-again",
+        record: vec![seven.to_vec()],
+        brought: vec![(3, other.clone()), (second + 3, other)],
+        idr: vec![copied(), vec![], vec![]],
+        seek: &[],
+        said: true,
+      },
+    ]
+  });
 }

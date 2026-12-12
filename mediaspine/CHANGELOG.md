@@ -41,6 +41,107 @@ Its versions are its own: they do not move with the rest of the family's.
   context set up again and flushed.
 - `KeptReason::UnpairedField`, `KeptReason::PendingField` and
   `KeptReason::UnmatchedFields`: an interlaced packet kept for its fields.
+- **`nal::record`: the `avcC`, `hvcC` and `vvcC` of ISO/IEC 14496-15, made
+  of an Annex B configuration** (findit-studio/mediaio#94). `Avcc::of`,
+  `Hvcc::of` and `Vvcc::of` read a configuration's parameter sets where
+  they lie and answer a record in two steps: `len`, its exact size, and
+  `write`, into bytes of that size (`feed` hands the same bytes to a
+  closure, `same_record` compares two configurations as their records).
+  Pure functions over bytes: no I/O, nothing allocated — the modules
+  compile with neither `std` nor `alloc` — and nothing of FFmpeg's. Each
+  record is, byte for byte, the one libavformat's writer makes of the
+  same configuration (FFmpeg 9.0.2), held to it on x264's, x265's,
+  VideoToolbox's and VVenC's output. Where that writer reads a field
+  otherwise than the standard writes it, or writes one otherwise than
+  14496-15 lays it out, the record holds the standard — eight cases,
+  tabled in the module, and there the record is not FFmpeg's byte for
+  byte: HEVC's HRD parameters of a fixed picture rate, an HEVC SPS of 32
+  long-term reference pictures, an HEVC `min_spatial_segmentation_idc` of
+  4096, a VVC VPS of one layer or one sub-layer, a VVC SPS of subpictures
+  — whose positions FFmpeg's writer counts in 31 bits each, of
+  `AV_CEIL_RSHIFT` of an `unsigned`, reading the bit depth out of place,
+  where H.266 codes them in Ceil(Log2) of the picture's columns and rows
+  and FFmpeg's own CBS reads them so — a VVC VPS's profile, tier and level
+  that writes no profile and tier, whose general constraint information
+  and sub-profiles are the one before it's, which FFmpeg's writer folds
+  as none and as zeros; VVC's sub-layer level
+  flags, written from the high bit down as 14496-15's `VvcPTLRecord`
+  writes them and FFmpeg's readers read them, where FFmpeg's writer sets
+  them at the low bits — so that, but where the flags' count comes out
+  the same, FFmpeg's decoder reads its record's arrays out of place and
+  finds no parameter set; and VVC's general constraint information,
+  written whole as `VvcPTLRecord` holds it — its `gci_present_flag`,
+  every constraint bit, `gci_num_additional_bits` and the bits it counts,
+  `num_bytes_constraint_info` bytes — where FFmpeg's writer keeps nine
+  bytes, dropping the flag, the 65th constraint bit and the additional
+  bits; FFmpeg's readers and GPAC's skip it by its count either way. A
+  configuration no sound record is made of is refused by name
+  (`RecordError`: `NotAnnexB`, `Missing`, `Truncated`, `Invalid`, `UnitTooLong`,
+  `TooMany`, `Unrepresentable`, `UpperLayer`, `UnitType`, `Headerless`,
+  `Multilayer`), where FFmpeg reads zeros
+  past a parameter set's end or cuts a unit's length to 16 bits.
+- **`nal::record`, as 14496-15 and H.264/H.265/H.266 rule it** (the Codex
+  final review of 843c176, findit-studio/mediaio#94). Four more cases
+  where the record holds the standard and not FFmpeg's writer, tabled
+  with the others: `vvcC` keeps a DCI and a prefix APS (types 13 and 17)
+  in arrays of their own, the DCI's of no count and declared complete
+  where the record is, as 14496-15 (11.2.4.2.3) allows and FFmpeg's
+  writer drops them; a VVC record's general constraint information sets
+  a bit only where every profile, tier and level sets it, an absent one
+  counting as none set, so that the record no longer turns on the order
+  of the parameter sets; `vvcC`'s `constant_frame_rate` is 0, which a
+  configuration alone cannot say otherwise of, as `hvcC`'s is; and an
+  H.264 SPS of profile 135 writes its chroma format and bit depths
+  (7.3.2.1.1). Refused by name where FFmpeg's writer keeps or misreads
+  them: a VVC unit no array of `vvcC` holds that has a decoding process —
+  a suffix SEI unit among them (`RecordError::UnitType`); a unit that ends
+  inside its header (`RecordError::Headerless`); a VVC VPS of more than
+  one layer, whose output layer set no stream here derives
+  (`RecordError::Multilayer`); and, each by its field
+  (`RecordError::Invalid`), a kept unit's `forbidden_zero_bit`
+  (`Field::ForbiddenZeroBit`), H.266's `nuh_reserved_zero_bit`
+  (`ReservedZeroBit`), a reserved `nuh_layer_id` (`LayerId`), a
+  `nuh_temporal_id_plus1` of 0 or, of a parameter set that must be of
+  TemporalId 0, past 1 (`TemporalId`), H.264's `nal_ref_idc` of 0 for a
+  parameter set (`NalRefIdc`), a VVC VPS's `vps_ptl_max_tid` past its
+  `vps_max_sublayers_minus1` (`PtlMaxTid`), and an SPS of profile 135
+  that ends before its chroma format (`RecordError::Truncated`). VVC's AUD,
+  EOS, EOB and filler units, of no decoding meaning, are left out and said
+  so (`Vvcc::dropped_units`), and an HEVC `min_spatial_segmentation_idc`
+  of 4096 written as none is said so too (`Hvcc::segmentation_dropped`).
+  `UnitKind::Dci` and `UnitKind::PrefixAps` name the new kinds.
+  `Avcc::holds`, `Hvcc::holds` and `Vvcc::holds` say whether a record holds
+  a unit byte for byte, and `Vvcc::adaptation_parameter_sets` yields the
+  APSs it holds; none of them allocates. `Avcc::set_of`, `Hvcc::set_of`
+  and `Vvcc::set_of` say which parameter set a unit is — its kind and
+  identifier, a `SetRef` — and `Avcc::named_by`, `Hvcc::named_by` and
+  `Vvcc::named_by` which one it names: a slice's or a picture header's
+  PPS, a PPS's SPS, an SPS's VPS, each identifier read in place before any
+  field that depends on another parameter set, emulation prevention
+  dropped, nothing allocated; a unit that breaks before its name is
+  `Unreadable`. A muxer that holds a description's sets can so tell
+  whether a packet carries every set its pictures read (Claude's review
+  of 9672356, 25).
+- **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
+  as libavformat's splitter does (`nal_parse_units`), and
+  `length_prefixed_len` and `write_length_prefixed` rewrite them behind
+  four-byte lengths in two passes — the size, then the bytes into room of
+  that size — allocating nothing.
+- **`nal::scan`**: `start_codes`, the search for every `00 00 01` of a
+  run of bytes, and `find_start_code`, the first of them. Beside the
+  scalar kernel, the reference, a vector kernel in plain, safe Rust — the
+  crate still forbids `unsafe` — written as loops with no branch over a
+  step of sixty-four places, which the compiler makes sixteen-byte
+  compares of on the target's own baseline: NEON on little-endian
+  `aarch64`, SSE2 on `x86_64`. The search runs it there, chosen by the
+  target's features as the build is made, and the scalar kernel on every
+  other target, where the same loops would read every byte. A step keeps
+  every code it holds, so a stream is read once however many units it
+  holds. Both kernels are compiled and held equal on every target, at
+  every length and alignment and at every density of codes;
+  `benches/nal.rs` measures the gain, and a build made with
+  `--cfg mediaspine_force_scalar` runs the scalar kernel on every target.
+  `annexb::units` runs by it; `NalStream`'s own reading is as it was.
 
 ### Changed
 

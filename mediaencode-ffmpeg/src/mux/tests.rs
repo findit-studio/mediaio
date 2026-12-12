@@ -1176,6 +1176,9 @@ fn eac3_track(frame_size: i32) -> TrackState {
       extradata: Vec::new(),
     },
     written: false,
+    in_band: Vec::new(),
+    changed: None,
+    aps_replaced: 0,
     cues: Cues::default(),
     ac3: Ac3State::default(),
     remainder: 0,
@@ -1195,6 +1198,7 @@ fn eac3_track(frame_size: i32) -> TrackState {
     apv: Vec::new(),
     buffered: 0,
     flv_rewrites: false,
+    unconverted: false,
     presented: None,
     wav_last: None,
     configured: false,
@@ -2527,8 +2531,8 @@ fn the_configurations_mp4s_trailer_refuses_are_known_at_open() {
   const MP4: (Family, Audited) = (Family::Mp4, Audited::Mov(MovMode::Mp4));
   const MATROSKA: (Family, Audited) = (Family::Matroska, Audited::Matroska);
   // A stream of no tag, no pixel format, an unknown profile, not flagged
-  // multilayer.
-  const NONE: ((u32, i32, i32), bool) = ((0, -1, -99), false);
+  // multilayer, its records libavformat's.
+  const NONE: ((u32, i32, i32), bool, Option<OwnRecords>) = ((0, -1, -99), false, None);
   let flac = [0u8; 34];
   assert!(!configuration_invalid(MP4, CodecId::FLAC, NONE, &flac));
   assert!(configuration_invalid(MP4, CodecId::FLAC, NONE, &flac[..33]));
@@ -3680,6 +3684,72 @@ fn hevcs_configuration_is_judged_as_ff_isom_write_hvcc_writes_it() {
   );
 }
 
+/// **A record this muxer makes is judged as its writer writes a record**
+/// ([`records::Writer::writes_made`]; findit-studio/mediaio#94): `hvcC`'s
+/// of the Annex B the record is made of, its units walked and none parsed
+/// (`hevc.c` 917–919) — an SPS of 32 long-term reference pictures written
+/// whole, which the Annex B road refuses (`hevc.c` 749–751) — complete
+/// arrays judged by their counts (1087–1093), and a record under 23 bytes
+/// or past `init_get_bits8` refused (1303–1312); `avcC`'s and `vvcC`'s
+/// written as they are, of more than 6 bytes and of 6 or more (`avc.c`
+/// 40–47; `vvc.c` 886–892).
+#[test]
+fn a_record_this_muxer_makes_is_judged_as_its_writer_writes_a_record() {
+  use records::{GET_BITS_BYTES_MAX, Writer, Wrote, hvcc};
+  let (vps, sps, pps) = (hevc_vps(0, None), hevc_sps(0, 0, 1, None), hevc_pps());
+  let writer = |complete| Writer::Hvcc {
+    complete,
+    lhvc: false,
+  };
+  let made = |config: &[u8], complete: bool| {
+    let record = super::nal::Form::Hvcc { complete }
+      .record(config)
+      .expect("a record");
+    writer(complete).writes_made(config, record.len())
+  };
+  let long_term = start_coded(&[&vps, &hevc_sps(0, 0, 1, Some(32)), &pps]);
+  assert_eq!(
+    hvcc(&long_term, false),
+    Wrote::Failed,
+    "the premise: the Annex B road refuses 32 long-term pictures"
+  );
+  assert_eq!(
+    made(&long_term, false),
+    Wrote::Whole,
+    "32 long-term pictures"
+  );
+  assert_eq!(
+    made(&long_term, true),
+    Wrote::Whole,
+    "32 long-term pictures, complete"
+  );
+  let base = start_coded(&[&vps, &sps, &pps]);
+  let len = super::nal::Form::Hvcc { complete: false }
+    .record(&base)
+    .expect("a record")
+    .len();
+  let of_no_vps = start_coded(&[&sps, &pps]);
+  let seventeen = start_coded(&[&[&vps[..]][..], &[&sps[..]; 17], &[&pps[..]]].concat());
+  #[rustfmt::skip]
+  let cases: Vec<(&str, Writer, &[u8], usize, Wrote)> = vec![
+    ("the record", writer(true), &base, len, Wrote::Whole),
+    ("of no VPS, complete", writer(true), &of_no_vps, len, Wrote::Failed),
+    ("of no VPS, incomplete", writer(false), &of_no_vps, len, Wrote::Whole),
+    ("17 SPSs, complete", writer(true), &seventeen, len, Wrote::Failed),
+    ("of 22 bytes", writer(false), &base, 22, Wrote::Failed),
+    ("of 23 bytes", writer(false), &base, 23, Wrote::Whole),
+    ("past the reader", writer(false), &base, GET_BITS_BYTES_MAX + 1, Wrote::Failed),
+    ("of what the reader takes", writer(false), &base, GET_BITS_BYTES_MAX, Wrote::Whole),
+    ("an avcC of 6 bytes", Writer::Avcc, &[], 6, Wrote::Failed),
+    ("an avcC of 7 bytes", Writer::Avcc, &[], 7, Wrote::Whole),
+    ("a vvcC of 5 bytes", Writer::Vvcc, &[], 5, Wrote::Failed),
+    ("a vvcC of 6 bytes", Writer::Vvcc, &[], 6, Wrote::Whole),
+  ];
+  for (name, writer, config, len, wrote) in cases {
+    assert_eq!(writer.writes_made(config, len), wrote, "{name}");
+  }
+}
+
 /// A VVC NAL unit of `kind`, of a byte past its header.
 pub(super) fn vvc_unit(kind: u8) -> Vec<u8> {
   vec![0x00, (kind << 3) | 1, 0x80]
@@ -4545,32 +4615,32 @@ fn flvs_sequence_header_holds_its_bits() {
   assert_eq!(real.sequence, (1 << 24) - 1, "FLV's tag size, 24 bits");
   let aac = [0x12, 0x10];
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::AAC, &aac, 0),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::AAC, None), &aac, 0),
     Some(2 + 2),
     "AAC's legacy header"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::AAC, &aac, 1),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::AAC, None), &aac, 1),
     Some(7 + 2),
     "AAC past the first: extended, multitrack"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::MP3, &[], 0),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::MP3, None), &[], 0),
     None,
     "the first MP3: no sequence header"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::MP3, &[], 1),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::MP3, None), &[], 1),
     Some(7),
     "MP3 past the first: its header alone"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Audio, CodecId::EAC3, &[], 0),
+    super::flv_sequence_bytes(TrackKind::Audio, (CodecId::EAC3, None), &[], 0),
     Some(5),
     "E-AC-3's extended header, no record"
   );
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Video, CodecId::VP9, &[], 0),
+    super::flv_sequence_bytes(TrackKind::Video, (CodecId::VP9, None), &[], 0),
     Some(5 + 12),
     "VP9's vpcC"
   );
@@ -4579,7 +4649,7 @@ fn flvs_sequence_header_holds_its_bits() {
     1, 0x64, 0, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0x64, 1, 0, 2, 0x68, 0xEE,
   ];
   assert_eq!(
-    super::flv_sequence_bytes(TrackKind::Video, CodecId::H264, &avcc, 0),
+    super::flv_sequence_bytes(TrackKind::Video, (CodecId::H264, None), &avcc, 0),
     Some(5 + avcc.len() as u64)
   );
   // Of Annex B units: six bytes, the SPS behind its length, the count and
@@ -5411,5 +5481,599 @@ fn edit_spans_are_counted_as_movenc_counts_them() {
     rescale_rounded(i128::from(i64::MAX), 2, 1, true),
     i128::from(i64::MIN),
     "past INT64_MAX"
+  );
+}
+
+/// Every stream of `alphabet`'s bytes of `most` bytes or fewer.
+fn streams(alphabet: &[u8], most: u32) -> impl Iterator<Item = Vec<u8>> + '_ {
+  (0..=most).flat_map(move |len| {
+    (0..alphabet.len().pow(len)).map(move |mut index| {
+      (0..len)
+        .map(|_| {
+          let byte = alphabet[index % alphabet.len()];
+          index /= alphabet.len();
+          byte
+        })
+        .collect()
+    })
+  })
+}
+
+/// `bytes`' units as the mirror read them of FFmpeg's source, each behind
+/// its 4-byte length: `ff_nal_parse_units_buf`'s buffer (`nal.c` 74–111,
+/// 133–144).
+fn rewritten_reference(bytes: &[u8]) -> Vec<u8> {
+  records::nal_units_reference(bytes)
+    .flat_map(|unit| [&(unit.len() as u32).to_be_bytes()[..], unit].concat())
+    .collect()
+}
+
+/// `ff_hevc_annexb2mp4`'s walk where it filters the parameter sets, read of
+/// its source a line at a time (`hevc.c` 1215–1244): the rewrite's buffer
+/// walked while more than four bytes are left, a unit's type read of the
+/// byte after its length, and a VPS, an SPS and a PPS passed over.
+fn hevc_sample_reference(bytes: &[u8]) -> Vec<u8> {
+  let rewritten = rewritten_reference(bytes);
+  let mut out = Vec::new();
+  let mut at = 0;
+  while rewritten.len() - at > 4 {
+    let stated = u32::from_be_bytes([
+      rewritten[at],
+      rewritten[at + 1],
+      rewritten[at + 2],
+      rewritten[at + 3],
+    ]);
+    let len = (stated as usize).min(rewritten.len() - at - 4);
+    let kind = (rewritten[at + 4] >> 1) & 0x3F;
+    at += 4;
+    if !(32..=34).contains(&kind) {
+      out.extend_from_slice(&(len as u32).to_be_bytes());
+      out.extend_from_slice(&rewritten[at..at + len]);
+    }
+    at += len;
+  }
+  out
+}
+
+/// **The split the muxer writes by is the split its mirror read** (#94).
+/// The records and the packets this muxer makes are written by the pure
+/// layer's split ([`records::nal_units`], `mediaspine`'s `annexb::units`),
+/// and every rule counts by it; the mirror's own reading of FFmpeg's
+/// splitter, a byte at a time (`nal.c` 31–111), is held to it over every
+/// stream of nine bytes or fewer of a zero, a one and another byte —
+/// every arrangement of start codes, of the zeros before and after them,
+/// and of a start code the stream's end cuts.
+#[test]
+fn the_split_written_by_is_the_split_the_mirror_read() {
+  let mut units = 0;
+  for stream in streams(&[0, 1, 0x42], 9) {
+    assert!(
+      records::nal_units(&stream).eq(records::nal_units_reference(&stream)),
+      "{stream:?}"
+    );
+    units += records::nal_units(&stream).count();
+  }
+  assert!(units > 5_000, "the streams hold units: {units}");
+}
+
+/// A packet's rewrite with nothing put before it ([`nal::write_prefixed`]).
+fn write_rewritten(bytes: &[u8], kept: nal::Kept, room: &mut [u8]) -> bool {
+  nal::write_prefixed(bytes, kept, 0, |_| false, room)
+}
+
+/// **A rewrite fills the room counted of it, and no other** (#94). The
+/// decision counts a packet's rewrite ([`nal::rewritten_len`]) and the
+/// write fills the one packet allocated at that count
+/// ([`nal::write_prefixed`]): what is written is FFmpeg's rewrite
+/// (`ff_nal_parse_units`), byte for byte, and a room a byte longer or
+/// shorter is answered, not written past nor left short.
+#[test]
+fn a_rewrite_fills_the_room_counted_of_it_and_no_other() {
+  for stream in streams(&[0, 1, 0x26], 9) {
+    let expected = rewritten_reference(&stream);
+    let len = nal::rewritten_len(&stream, nal::Kept::All);
+    assert_eq!(len, expected.len() as u64, "{stream:?}");
+    assert_eq!(len, nal_rewritten_bytes(&stream), "{stream:?}");
+    let mut room = vec![0xA5_u8; expected.len()];
+    assert!(write_rewritten(&stream, nal::Kept::All, &mut room));
+    assert_eq!(room, expected, "{stream:?}");
+    let mut long = vec![0xA5_u8; expected.len() + 1];
+    assert!(!write_rewritten(&stream, nal::Kept::All, &mut long));
+    assert_eq!(long[expected.len()], 0xA5, "nothing past the rewrite");
+    if let Some(short) = expected.len().checked_sub(1) {
+      assert!(!write_rewritten(
+        &stream,
+        nal::Kept::All,
+        &mut vec![0; short]
+      ));
+    }
+  }
+}
+
+/// **MP4's `hvc1` sample holds the units FFmpeg's walk keeps** (#94; A22).
+/// Under `hvc1` movenc writes a packet's units but its VPSs, SPSs and PPSs
+/// (`ff_hevc_annexb2mp4`, `hevc.c` 1204–1250), by a walk of the rewrite's
+/// buffer that reads an empty unit's type of the next unit's length and
+/// leaves an empty last unit unwalked. What this muxer counts and writes
+/// of the packet is that walk's output, over every stream of eight bytes or
+/// fewer of a zero, a one, and the first bytes of a VPS, a PPS and a slice.
+#[test]
+fn mp4s_hvc1_sample_holds_the_units_ffmpegs_walk_keeps() {
+  let kept = nal::Kept::HevcSample;
+  let written = |stream: &[u8]| {
+    let mut room = vec![0xA5_u8; nal::rewritten_len(stream, kept) as usize];
+    assert!(write_rewritten(stream, kept, &mut room), "{stream:?}");
+    room
+  };
+  let (mut dropped, mut empty) = (0, 0);
+  for stream in streams(&[0, 1, 0x40, 0x44, 0x26], 8) {
+    let expected = hevc_sample_reference(&stream);
+    assert_eq!(written(&stream), expected, "{stream:?}");
+    dropped += usize::from(expected.len() < rewritten_reference(&stream).len());
+    empty += usize::from(expected.windows(4).any(|len| len == [0; 4]));
+  }
+  assert!(
+    dropped > 1000 && empty > 50,
+    "the streams reach the walk's turns: {dropped} dropped of, {empty} of an empty unit"
+  );
+
+  // The parameter sets dropped, the units around them kept in their order.
+  let aud = [0x46, 0x01, 0x50];
+  let slice = [0x26, 0x01, 0xAF, 0x08];
+  let sei = [0x4E, 0x01, 0x05];
+  let stream = start_coded(&[
+    &aud,
+    &[0x40, 0x01, 0x0C],
+    &[0x42, 0x01, 0x01],
+    &sei,
+    &[0x44, 0x01, 0xC0],
+    &slice,
+  ]);
+  assert_eq!(
+    written(&stream),
+    [
+      &[0, 0, 0, 3][..],
+      &aud,
+      &[0, 0, 0, 3],
+      &sei,
+      &[0, 0, 0, 4],
+      &slice
+    ]
+    .concat()
+  );
+  // An empty unit before a VPS: its type is read of the VPS's length, whose
+  // first byte is zero, and it is written, of no bytes; the VPS is not.
+  assert_eq!(written(&[0, 0, 1, 0, 0, 1, 0x40, 0x01]), [0, 0, 0, 0]);
+  // An empty last unit — a start code and a zero at the stream's end — is
+  // not walked, and one before it is.
+  assert_eq!(
+    written(&[0, 0, 1, 0x26, 0, 0, 1, 0]),
+    [0, 0, 0, 1, 0x26],
+    "the last, of no bytes, not written"
+  );
+  assert_eq!(
+    nal::rewritten_len(&[0, 0, 1, 0x26, 0, 0, 1, 0], nal::Kept::All),
+    5 + 4,
+    "which the whole rewrite writes"
+  );
+  // A packet of parameter sets alone writes a sample of no bytes.
+  assert_eq!(
+    nal::rewritten_len(
+      &start_coded(&[&[0x40, 0x01], &[0x42, 0x01], &[0x44, 0x01]]),
+      kept
+    ),
+    0
+  );
+}
+
+/// **A configuration is identified by the record libavformat holds**
+/// (#94). libavformat holds a track's record where this muxer makes it,
+/// and compares a packet's new configuration with it as records
+/// (`movenc.c` 7047–7054; `flvenc.c` 1259): two Annex B configurations
+/// that differ in what a record does not hold — a start code's length, a
+/// unit it leaves out — are one ([`nal::Form::same`]), and FLV's fold of a
+/// configuration is the fold of its record, never held
+/// ([`record_identity`]).
+#[test]
+fn a_configuration_is_identified_by_the_record_libavformat_holds() {
+  let sps: &[u8] = &[0x67, 66, 0, 31, 0xAA];
+  let pps: &[u8] = &[0x68, 0xCE];
+  let three = [&[0, 0, 1][..], sps, &[0, 0, 1], pps].concat();
+  let four = start_coded(&[sps, pps]);
+  let delimited = start_coded(&[&[0x09, 0xF0], sps, pps]);
+  let other = start_coded(&[sps, &[0x68, 0xCF]]);
+  let bare = start_coded(&[sps]);
+  let form = nal::Form::Avcc;
+  assert!(form.same(&three, &four) && form.same(&delimited, &four));
+  assert!(!form.same(&other, &four));
+  assert!(!form.same(&bare, &bare), "no record, none the same");
+
+  let own = Some(OwnRecords {
+    form,
+    converts_new: true,
+    out_of_band: None,
+  });
+  let identity = |config: &[u8]| record_identity(own, CodecId::H264, config);
+  let as_it_is = |config: &[u8]| (config.len() as u64, config_fold(CONFIG_SEED, config));
+  let made = form.record(&four).expect("a record");
+  let mut record = vec![0_u8; made.len()];
+  assert!(made.write(&mut record));
+  // The record's, folded in the runs it is written in.
+  assert_eq!(identity(&four), as_it_is(&record));
+  assert_eq!(identity(&three), identity(&four));
+  assert_eq!(identity(&delimited), identity(&four));
+  assert_ne!(identity(&other), identity(&four));
+  // A record is held as it is, as is a configuration no record is made
+  // of, and one of a track whose records are libavformat's.
+  assert_eq!(identity(&record), as_it_is(&record));
+  assert_eq!(identity(&bare), as_it_is(&bare));
+  assert_eq!(record_identity(None, CodecId::H264, &four), as_it_is(&four));
+}
+
+/// `units`, each behind its 4-byte length.
+fn length_prefixed(units: &[&[u8]]) -> Vec<u8> {
+  units
+    .iter()
+    .flat_map(|unit| [&(unit.len() as u32).to_be_bytes()[..], unit].concat())
+    .collect()
+}
+
+/// **The units an access unit opens on stay first** (Claude's review of
+/// 66572c8, 19; H.266, 7.4.2.4.3: an AUD "shall be the first NAL unit of
+/// the AU", an OPI "the first NAL unit following the AUD NAL unit, if any,
+/// and otherwise ... the first NAL unit of the AU"): the units put before a
+/// packet's own are written after its leading AUD and the OPI after it,
+/// each kept, and before every other — an OPI that follows another unit,
+/// an AUD that is not the first, a parameter set — the room filled
+/// exactly, a byte short or long answered. With nothing put before them,
+/// the packet's units are written in their order.
+#[test]
+fn the_units_an_access_unit_opens_on_stay_first() {
+  let header = |kind: u8| [0, kind << 3 | 1];
+  let (aud, opi) = (
+    [&header(20)[..], &[0x28]].concat(),
+    [&header(12)[..], &[0x80]].concat(),
+  );
+  let (sps, picture) = (
+    [&header(15)[..], &[0x00, 0x80]].concat(),
+    [&header(7)[..], &[0x5A, 0x80]].concat(),
+  );
+  let aps = [&header(17)[..], &[0x02, 0x80]].concat();
+  let put = length_prefixed(&[&aps]);
+  for (units, leading) in [
+    (vec![&aud, &opi, &sps, &picture], 2),
+    (vec![&aud, &sps, &picture], 1),
+    (vec![&opi, &picture], 1),
+    (vec![&sps, &picture], 0),
+    (vec![&sps, &aud, &picture], 0),
+    (vec![&aud, &sps, &opi, &picture], 1),
+    (vec![&picture], 0),
+  ] {
+    let units: Vec<&[u8]> = units.into_iter().map(Vec::as_slice).collect();
+    let bytes = start_coded(&units);
+    assert_eq!(nal::leading(&bytes).count(), leading, "{units:?}");
+    let expected = [
+      length_prefixed(&units[..leading]),
+      put.clone(),
+      length_prefixed(&units[leading..]),
+    ]
+    .concat();
+    let len = nal::rewritten_len(&bytes, nal::Kept::All) as usize + put.len();
+    assert_eq!(len, expected.len(), "{units:?}");
+    let prefix = |room: &mut [u8]| {
+      room.copy_from_slice(&put);
+      true
+    };
+    let mut room = vec![0xA5_u8; len];
+    assert!(nal::write_prefixed(
+      &bytes,
+      nal::Kept::All,
+      put.len(),
+      prefix,
+      &mut room
+    ));
+    assert_eq!(room, expected, "{units:?}");
+    for wrong in [len - 1, len + 1] {
+      let mut room = vec![0xA5_u8; wrong];
+      assert!(
+        !nal::write_prefixed(&bytes, nal::Kept::All, put.len(), prefix, &mut room),
+        "{units:?}: a room of {wrong}"
+      );
+    }
+    let mut room = vec![0xA5_u8; len - put.len()];
+    assert!(nal::write_prefixed(
+      &bytes,
+      nal::Kept::All,
+      0,
+      |_| false,
+      &mut room
+    ));
+    assert_eq!(room, length_prefixed(&units), "{units:?}: nothing put");
+  }
+  // Under an entry whose samples hold no set, the sets are dropped after
+  // the leading units are written.
+  let units: Vec<&[u8]> = vec![&aud, &sps, &picture];
+  let bytes = start_coded(&units);
+  let kept = nal::Kept::OutOfBand(nal::Sets::Vvc);
+  let mut room = vec![0_u8; nal::rewritten_len(&bytes, kept) as usize + put.len()];
+  assert!(nal::write_prefixed(
+    &bytes,
+    kept,
+    put.len(),
+    |room| {
+      room.copy_from_slice(&put);
+      true
+    },
+    &mut room
+  ));
+  assert_eq!(
+    room,
+    [
+      length_prefixed(&[&aud]),
+      put.clone(),
+      length_prefixed(&[&picture])
+    ]
+    .concat()
+  );
+}
+
+/// **A record's APS a packet replaces in band is named by its type and
+/// identifier** (Claude's review of 66572c8, 23; H.266, 7.3.2.6, 7.4.3.5): a
+/// prefix or suffix APS of a record APS's `aps_params_type` and
+/// `aps_adaptation_parameter_set_id` whose content, the bytes after its header,
+/// differs replaces it — its bit, of type `t` and identifier `i`, at
+/// `t * 32 + i` — so that no later IRAP picture is written with the record's
+/// copy; one of the same content, of another identifier or type, or of a
+/// reserved type decoders ignore, replaces none. One of the record's content,
+/// prefix or suffix, restores a key replaced before (Claude's review of
+/// 33d2977, O1), the packet's APSs taken in order; the other keys replaced
+/// before stay so.
+#[test]
+fn a_records_aps_a_packet_replaces_is_named_by_type_and_identifier() {
+  let aps =
+    |kind: u8, params: u8, id: u8, body: u8| vec![0, kind << 3 | 1, params << 5 | id, body, 0x80];
+  let stated = length_prefixed(&[&aps(17, 0, 3, 0x11), &aps(17, 1, 0, 0x22)]);
+  let after =
+    |before: u128, units: &[&[u8]]| nal::stated_aps_replaced(&stated, before, &start_coded(units));
+  let replaced = |units: &[&[u8]]| after(0, units);
+  let picture: &[u8] = &[0, 7 << 3 | 1, 0x5A, 0x80];
+  assert_eq!(replaced(&[picture]), 0);
+  assert_eq!(
+    replaced(&[&aps(17, 0, 3, 0x11), picture]),
+    0,
+    "the same bytes"
+  );
+  assert_eq!(replaced(&[&aps(17, 0, 3, 0x12), picture]), 1 << 3);
+  assert_eq!(
+    replaced(&[picture, &aps(18, 0, 3, 0x12)]),
+    1 << 3,
+    "a suffix APS"
+  );
+  assert_eq!(
+    replaced(&[picture, &aps(18, 0, 3, 0x11)]),
+    0,
+    "a suffix APS of the record's content"
+  );
+  assert_eq!(replaced(&[&aps(17, 1, 0, 0x23)]), 1 << 32, "LMCS's");
+  assert_eq!(
+    replaced(&[&aps(17, 0, 3, 0x12), &aps(17, 1, 0, 0x23)]),
+    1 << 3 | 1 << 32
+  );
+  assert_eq!(replaced(&[&aps(17, 0, 4, 0x12)]), 0, "another identifier");
+  assert_eq!(replaced(&[&aps(17, 2, 3, 0x12)]), 0, "another type");
+  assert_eq!(replaced(&[&aps(17, 7, 3, 0x12)]), 0, "a reserved type");
+  assert_eq!(
+    nal::stated_aps_replaced(&[], 0, &start_coded(&[&aps(17, 0, 3, 0x12)])),
+    0
+  );
+  // Replaced before: restored by the record's content, prefix or suffix;
+  // kept by another content, or by none.
+  let both = 1 << 3 | 1 << 32;
+  assert_eq!(after(both, &[picture]), both, "kept");
+  assert_eq!(
+    after(both, &[&aps(17, 0, 3, 0x11), picture]),
+    1 << 32,
+    "restored, the other kept"
+  );
+  assert_eq!(
+    after(1 << 3, &[picture, &aps(18, 0, 3, 0x11)]),
+    0,
+    "restored by a suffix APS"
+  );
+  assert_eq!(
+    after(1 << 3, &[&aps(17, 0, 3, 0x13), picture]),
+    1 << 3,
+    "replaced again"
+  );
+  assert_eq!(
+    after(1 << 3, &[&aps(17, 0, 4, 0x11), &aps(17, 2, 3, 0x11)]),
+    1 << 3,
+    "another identifier or type of the record's content"
+  );
+  assert_eq!(
+    after(0, &[&aps(17, 0, 3, 0x12), picture, &aps(18, 0, 3, 0x11)]),
+    0,
+    "replaced, then restored"
+  );
+  assert_eq!(
+    after(
+      1 << 3,
+      &[&aps(17, 0, 3, 0x11), picture, &aps(18, 0, 3, 0x12)]
+    ),
+    1 << 3,
+    "restored, then replaced"
+  );
+}
+
+/// **A record's APSs are copied key by key** (Claude's review of 9672356,
+/// 26; H.266, 7.4.3.5): of the stated APSs, a copy leaves out each whose
+/// type and identifier the skip holds — its bytes counted and written
+/// alike — and a packet's own keys are its prefix APSs', not its suffix
+/// APSs' nor a reserved type's.
+#[test]
+fn a_copy_leaves_out_the_apss_of_the_keys_it_skips() {
+  let aps =
+    |kind: u8, params: u8, id: u8, body: u8| vec![0, kind << 3 | 1, params << 5 | id, body, 0x80];
+  let (alf, lmcs, reserved) = (
+    aps(17, 0, 3, 0x11),
+    aps(17, 1, 0, 0x22),
+    aps(17, 7, 3, 0x33),
+  );
+  let stated = length_prefixed(&[&alf, &lmcs, &reserved]);
+  for (skip, kept) in [
+    (0, vec![&alf, &lmcs, &reserved]),
+    (1 << 3, vec![&lmcs, &reserved]),
+    (1 << 32, vec![&alf, &reserved]),
+    (1 << 3 | 1 << 32, vec![&reserved]),
+    (1 << 4 | 1 << 64, vec![&alf, &lmcs, &reserved]),
+  ] {
+    let expected = length_prefixed(&kept.iter().map(|unit| unit.as_slice()).collect::<Vec<_>>());
+    assert_eq!(
+      nal::stated_in_band_len(&stated, skip),
+      expected.len() as u64,
+      "{skip:#x}"
+    );
+    let mut room = vec![0; expected.len()];
+    assert!(nal::write_stated_in_band(&stated, skip, &mut room));
+    assert_eq!(room, expected, "{skip:#x}");
+    let mut short = vec![0; expected.len().saturating_sub(1)];
+    assert!(
+      expected.is_empty() || !nal::write_stated_in_band(&stated, skip, &mut short),
+      "{skip:#x}: a room too short not filled"
+    );
+  }
+  let picture: &[u8] = &[0, 7 << 3 | 1, 0x5A, 0x80];
+  for (units, own) in [
+    (vec![picture], 0),
+    (vec![&alf, picture], 1 << 3),
+    (vec![&alf, &lmcs, picture], 1 << 3 | 1 << 32),
+    (vec![picture, &aps(18, 0, 3, 0x11)], 0),
+    (vec![&reserved, picture], 0),
+    (vec![&aps(17, 2, 7, 0x44), picture], 1 << 71),
+  ] {
+    let units: Vec<&[u8]> = units.iter().map(|unit| &unit[..]).collect();
+    assert_eq!(nal::own_aps(&start_coded(&units)), own, "{units:02x?}");
+  }
+}
+
+/// **An IRAP picture ends a hold where it carries every set it reads**
+/// (Claude's review of 9672356, 25): the PPS its slices or picture header
+/// name, the SPS that PPS names, and the VPS that SPS names — HEVC's
+/// always, VVC's where it names one; not where any is missing, a slice
+/// names another, no unit names a PPS, or a unit breaks before its name.
+#[test]
+fn an_irap_picture_shows_the_sets_it_reads() {
+  type Case<'a> = (&'a str, Vec<&'a [u8]>, bool);
+  let check = |sets: nal::Sets, cases: &[Case<'_>]| {
+    for (what, units, carries) in cases {
+      assert_eq!(
+        sets.carries_what_it_reads(&start_coded(units)),
+        *carries,
+        "{sets:?}: {what}"
+      );
+    }
+  };
+  // H.264: SPSs 0 and 1; PPSs 0 and 1, each naming SPS 0; IDR slices of
+  // first_mb_in_slice 0 and slice_type 7, reading PPS 0 or 1.
+  let (sps0, sps1): (&[u8], &[u8]) = (&[0x67, 0x64, 0, 0x1F, 0x80], &[0x67, 0x64, 0, 0x1F, 0x40]);
+  let (pps0, pps1): (&[u8], &[u8]) = (&[0x68, 0xCE], &[0x68, 0x58]);
+  let (idr0, idr1): (&[u8], &[u8]) = (&[0x65, 0x88, 0x80], &[0x65, 0x88, 0x40]);
+  let (aud, sei): (&[u8], &[u8]) = (&[0x09, 0xF0], &[0x06, 0x05, 0x80]);
+  check(
+    nal::Sets::Avc,
+    &[
+      ("its sets", vec![sps0, pps0, idr0], true),
+      (
+        "behind an AUD, an SEI between",
+        vec![aud, sps0, pps0, sei, idr0, idr0],
+        true,
+      ),
+      ("of no sets", vec![aud, idr0], false),
+      ("its SPS alone", vec![sps0, idr0], false),
+      ("its PPS alone", vec![pps0, idr0], false),
+      ("a slice reading another PPS", vec![sps0, pps0, idr1], false),
+      (
+        "two slices, one reading another PPS",
+        vec![sps0, pps0, idr0, idr1],
+        false,
+      ),
+      ("that PPS, naming SPS 0", vec![sps0, pps1, idr1], true),
+      ("SPS 1 alone", vec![sps1, pps1, idr1], false),
+      ("no slice", vec![sps0, pps0], false),
+      ("a slice that breaks", vec![sps0, pps0, &[0x65]], false),
+      (
+        "a later slice that breaks",
+        vec![sps0, pps0, idr0, &[0x65]],
+        false,
+      ),
+    ],
+  );
+  // HEVC: VPSs 0 and 1; an SPS of VPS 0 and identifier 0, of no zeros to
+  // escape; PPSs 0 and 1 naming it; IDR slices reading PPS 0 or 1.
+  let (vps0, vps1): (&[u8], &[u8]) = (&[0x40, 0x01, 0x0C, 0x01], &[0x40, 0x01, 0x1C, 0x01]);
+  let sps: &[u8] = &[
+    0x42, 0x01, 0x01, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x5D, 0xA0,
+  ];
+  let (pps0, pps1): (&[u8], &[u8]) = (&[0x44, 0x01, 0xC0], &[0x44, 0x01, 0x58]);
+  let (idr0, idr1): (&[u8], &[u8]) = (&[0x26, 0x01, 0xA0], &[0x26, 0x01, 0x90]);
+  let aud: &[u8] = &[0x46, 0x01, 0x50];
+  check(
+    nal::Sets::Hevc,
+    &[
+      ("its sets", vec![aud, vps0, sps, pps0, idr0], true),
+      ("of no VPS", vec![sps, pps0, idr0], false),
+      ("of another VPS", vec![vps1, sps, pps0, idr0], false),
+      ("of no PPS", vec![vps0, sps, idr0], false),
+      ("of no sets", vec![aud, idr0], false),
+      (
+        "a slice reading another PPS",
+        vec![vps0, sps, pps0, idr1],
+        false,
+      ),
+      ("that PPS", vec![vps0, sps, pps1, idr1], true),
+      (
+        "a later slice that breaks",
+        vec![vps0, sps, pps0, idr0, &[0x26, 0x01]],
+        false,
+      ),
+    ],
+  );
+  // VVC: SPSs of VPS 0 and of VPS 2; VPS 2; PPSs 0 and 1 naming SPS 0;
+  // IDR slices holding their picture headers, reading PPS 0 or 1; a
+  // picture header unit reading PPS 0, and a slice that holds none. No
+  // unit ends in a zero byte, which Annex B's reading takes for a
+  // trailing zero.
+  let (sps, sps_of_vps): (&[u8], &[u8]) = (&[0, 0x79, 0x00, 0x80], &[0, 0x79, 0x02, 0x80]);
+  let vps: &[u8] = &[0, 0x71, 0x20];
+  let (pps0, pps1): (&[u8], &[u8]) = (&[0, 0x81, 0x00, 0x08], &[0, 0x81, 0x04, 0x08]);
+  let (idr0, idr1): (&[u8], &[u8]) = (&[0, 0x41, 0xC4], &[0, 0x41, 0xC2]);
+  let (ph, bare): (&[u8], &[u8]) = (&[0, 0x99, 0x88], &[0, 0x41, 0x40]);
+  check(
+    nal::Sets::Vvc,
+    &[
+      ("its sets", vec![sps, pps0, idr0], true),
+      ("of no sets", vec![idr0], false),
+      ("its SPS alone", vec![sps, idr0], false),
+      ("a slice reading another PPS", vec![sps, pps0, idr1], false),
+      ("that PPS", vec![sps, pps1, idr1], true),
+      ("its picture header a unit", vec![sps, pps0, ph, bare], true),
+      (
+        "its picture header a unit, of no PPS",
+        vec![sps, ph, bare],
+        false,
+      ),
+      ("no unit naming a PPS", vec![sps, pps0, bare], false),
+      (
+        "an SPS naming a VPS not carried",
+        vec![sps_of_vps, pps0, idr0],
+        false,
+      ),
+      ("that VPS carried", vec![vps, sps_of_vps, pps0, idr0], true),
+      (
+        "a later slice that breaks",
+        vec![sps, pps0, idr0, &[0, 0x41]],
+        false,
+      ),
+    ],
   );
 }

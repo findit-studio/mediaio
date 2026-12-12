@@ -13,6 +13,25 @@ crate moves only when it changes.
 
 ### Added
 
+- **A packet, and a stream's extradata, written in place** (for the
+  muxer's own configuration records and length-prefixed packets,
+  findit-studio/mediaio#94). `InPlace` is a length and a writer of exactly
+  that many bytes. `OutputPacket::VideoWritten` builds the one packet
+  libavformat is handed at the payload's stated size — `av_new_packet`
+  once, its body zeroed, then written by the caller's writer where it
+  lies, the packet's own payload never copied — and, where it names one,
+  writes the packet's entry of new extradata the same way, in that
+  entry's place; every other entry, the times and the flags go as the
+  copy road's. `check_packet_build_written` judges such a packet before
+  anything is allocated, as `check_packet_build` judges a copy.
+  `Output::write_stream_extradata` replaces a stream's extradata, while
+  the context is being built (`OutputCall::StreamExtradata`), with bytes
+  written in place into the one padded allocation libavutil makes of
+  them: a refused allocation is `Ffmpeg(ENOMEM)` and the stream holds
+  what it held. A writer that does not fill its room is answered
+  `Ffmpeg(Bug)`, the packet never built, the stream untouched.
+  `StreamCodec::with_extradata` and `into_extradata` keep a stream's
+  parameters as its caller stated them beside the form the stream holds.
 - **The tap on the write crossing** (hidden, for the muxer's write audit,
   findit-studio/mediaio#95): `writer_guard::SinkTap`, handed every run of
   bytes the caller's sink takes, at libavformat's offset, in the order the

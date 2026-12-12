@@ -120,6 +120,10 @@ jobs:
         include:
           - { target: thumbv7em-none-eabihf, packages: "-p mediaspine -p mediadecode -p mediaencode", alloc: true }
           - { target: thumbv6m-none-eabi, packages: "-p mediaspine", alloc: false }
+          # 64-bit Arm with no floating-point or vector registers, where no
+          # code may enable NEON: `mediaspine::nal::scan` runs its scalar
+          # kernel here, and the crates must still build.
+          - { target: aarch64-unknown-none-softfloat, packages: "-p mediaspine -p mediadecode -p mediaencode", alloc: true }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

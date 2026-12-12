@@ -412,60 +412,58 @@ fn annex_b(bytes: &[u8]) -> bool {
 /// trailing zeros, those before the first dropped (`nal_parse_units`,
 /// `nal.c` 74–111 in FFmpeg 9.0.1; `ff_nal_find_startcode`, 31–72): what
 /// the Annex B rewrite writes behind lengths, and the configuration
-/// writers walk.
+/// writers walk. The pure layer's split
+/// ([`annexb::units`](mediaencode::mediaspine::nal::annexb::units)), which
+/// the records and the packets this muxer makes itself are written by
+/// ([`super::nal`]): what is counted here is what is written there, one
+/// split.
 pub(super) fn nal_units(bytes: &[u8]) -> NalUnits<'_> {
-  NalUnits {
-    bytes,
-    start: start_code(bytes, 0),
-  }
-}
-
-/// `nal_find_startcode_internal`'s search from `from` (`nal.c` 31–66): no
-/// further than four bytes before the end — a start code in the last three
-/// is no start code — its zero before it taken with it.
-fn start_code(bytes: &[u8], from: usize) -> usize {
-  let found = (from..bytes.len().saturating_sub(3))
-    .find(|&at| bytes[at] == 0 && bytes[at + 1] == 0 && bytes[at + 2] == 1)
-    .unwrap_or(bytes.len());
-  if from < found && found < bytes.len() && bytes[found - 1] == 0 {
-    found - 1
-  } else {
-    found
-  }
+  mediaencode::mediaspine::nal::annexb::units(bytes)
 }
 
 /// The units [`nal_units`] finds, in order, read in place.
-#[derive(Clone)]
-pub(super) struct NalUnits<'a> {
-  bytes: &'a [u8],
-  start: usize,
-}
+pub(super) type NalUnits<'a> = mediaencode::mediaspine::nal::annexb::Units<'a>;
 
-impl<'a> Iterator for NalUnits<'a> {
-  type Item = &'a [u8];
-
-  fn next(&mut self) -> Option<&'a [u8]> {
-    let bytes = self.bytes;
+/// The split as this mirror read it of FFmpeg's source before the pure
+/// layer's took its place, a byte at a time: the laws' second reading,
+/// held to [`nal_units`] over every short stream.
+#[cfg(test)]
+pub(super) fn nal_units_reference(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+  /// `nal_find_startcode_internal`'s search from `from` (`nal.c` 31–66):
+  /// no further than four bytes before the end — a start code in the last
+  /// three is no start code — its zero before it taken with it.
+  fn start_code(bytes: &[u8], from: usize) -> usize {
+    let found = (from..bytes.len().saturating_sub(3))
+      .find(|&at| bytes[at] == 0 && bytes[at + 1] == 0 && bytes[at + 2] == 1)
+      .unwrap_or(bytes.len());
+    if from < found && found < bytes.len() && bytes[found - 1] == 0 {
+      found - 1
+    } else {
+      found
+    }
+  }
+  let mut start = start_code(bytes, 0);
+  core::iter::from_fn(move || {
     // Past the zeros and the 1 of the start code.
-    while self.start < bytes.len() {
-      let byte = bytes[self.start];
-      self.start += 1;
+    while start < bytes.len() {
+      let byte = bytes[start];
+      start += 1;
       if byte != 0 {
         break;
       }
     }
-    if self.start >= bytes.len() {
+    if start >= bytes.len() {
       return None;
     }
-    let end = start_code(bytes, self.start);
-    let mut size = end - self.start;
-    while size > 0 && bytes[self.start + size - 1] == 0 {
+    let end = start_code(bytes, start);
+    let mut size = end - start;
+    while size > 0 && bytes[start + size - 1] == 0 {
       size -= 1;
     }
-    let unit = &bytes[self.start..self.start + size];
-    self.start = end;
+    let unit = &bytes[start..start + size];
+    start = end;
     Some(unit)
-  }
+  })
 }
 
 /// Each unit the configuration writers' walk reads of the buffer
@@ -507,10 +505,15 @@ fn walked<'a>(units: impl Iterator<Item = &'a [u8]>) -> impl Iterator<Item = (&'
 /// 1024⌋ − 64` bytes — `2^31 − 1088` of the real bound — so that a unit
 /// ending past them is walked short, or not at all. A unit the walk keeps
 /// not, so cut, is lost to nothing the walk writes.
+///
+/// `keeps` is asked of every unit, in the walk's order, once the rewrite
+/// is known to pass `bound` — never before — so that a walk whose answer
+/// rests on the units before it ([`HvccKept`]) follows them, and a rewrite
+/// within the bound costs one count of its units and nothing else.
 pub(super) fn rewrite_cut_keeps(
   bytes: &[u8],
   bound: u64,
-  mut keeps: impl FnMut(usize, &[u8], [u8; 2]) -> bool,
+  mut keeps: impl FnMut(&[u8], [u8; 2]) -> bool,
 ) -> bool {
   let total: u64 = nal_units(bytes).map(|unit| 4 + unit.len() as u64).sum();
   if total <= bound {
@@ -518,35 +521,48 @@ pub(super) fn rewrite_cut_keeps(
   }
   let held = ((bound + 64) / 1024 * 1024).saturating_sub(64);
   let mut end = 0;
-  for (index, (unit, head)) in walked(nal_units(bytes)).enumerate() {
+  for (unit, head) in walked(nal_units(bytes)) {
     end += 4 + unit.len() as u64;
-    if end > held && keeps(index, unit, head) {
+    if keeps(unit, head) && end > held {
       return true;
     }
   }
   false
 }
 
-/// Of each unit of the Annex B configuration `config` the `hvcC` writer's
-/// walk reads ([`walked`]), whether it keeps it (`hvcc_add_nal_unit`,
-/// `hevc.c` 862–933): of the five kept types, of the base layer or the
-/// alpha layer a VPS extension named before it — of every layer where
-/// `lhvc`, `lhvC`'s walk (R22, the census of exactness).
-pub(super) fn hvcc_kept(config: &[u8], lhvc: bool) -> Vec<bool> {
-  let mut record = Hvcc::default();
-  walked(nal_units(config))
-    .map(|(unit, [first, _])| {
-      let kind = (first >> 1) & 0x3F;
-      HEVC_ARRAYS
-        .iter()
-        .position(|&kept| kept == kind)
-        .is_some_and(|array| {
-          let before = record.counts[array];
-          let _ = hvcc_add(&mut record, unit, array, (true, lhvc));
-          record.counts[array] > before
-        })
-    })
-    .collect()
+/// The `hvcC` writer's walk of an Annex B configuration, unit by unit in
+/// its order ([`walked`]): whether it keeps each (`hvcc_add_nal_unit`,
+/// `hevc.c` 862–933) — of the five kept types, of the base layer or the
+/// alpha layer a VPS extension named before it; of every layer where
+/// `lhvc`, `lhvC`'s walk (R22, the census of exactness). Of a fixed size:
+/// what it reads of a unit rests on the units before it, which it holds as
+/// the writer's own record does, and nothing of them is kept besides.
+pub(super) struct HvccKept {
+  record: Hvcc,
+  lhvc: bool,
+}
+
+impl HvccKept {
+  pub(super) fn new(lhvc: bool) -> Self {
+    Self {
+      record: Hvcc::default(),
+      lhvc,
+    }
+  }
+
+  /// Whether the walk keeps `unit`, the next it reads, its type read from
+  /// `first`.
+  pub(super) fn keeps(&mut self, unit: &[u8], first: u8) -> bool {
+    let kind = (first >> 1) & 0x3F;
+    HEVC_ARRAYS
+      .iter()
+      .position(|&kept| kept == kind)
+      .is_some_and(|array| {
+        let before = self.record.counts[array];
+        let _ = hvcc_add(&mut self.record, unit, array, (true, self.lhvc));
+        self.record.counts[array] > before
+      })
+  }
 }
 
 /// The `vvcC` writer's kept types, by the second byte of a unit's header
@@ -797,10 +813,47 @@ pub(super) fn hvcc(config: &[u8], complete: bool) -> Wrote {
 
 /// [`hvcc`] of a configuration read in place.
 fn hvcc_config(config: Config<'_>, complete: bool) -> Wrote {
-  let record = match hvcc_walk(config, false) {
-    Ok(record) => record,
-    Err(wrote) => return wrote,
-  };
+  match hvcc_walk(config, false) {
+    Ok(record) => hvcc_answer(&record, complete),
+    Err(wrote) => wrote,
+  }
+}
+
+/// What `ff_isom_write_hvcc` does with the record this muxer makes of the
+/// Annex B configuration `config`, `len` bytes long, its parameter set
+/// arrays `complete` or not ([`Writer::writes_made`]). Handed an `hvcC`,
+/// the writer refuses one of fewer than 23 bytes or of more than
+/// `init_get_bits8` takes, and walks its arrays, each unit read whole as
+/// an RBSP and an array's 65 536th refused — parsing none of their
+/// parameter sets (`hevc.c` 1303–1360, 847–848, 917–919), so that neither an
+/// SPS's long-term reference pictures nor its bit depths are judged; then,
+/// complete, it refuses arrays of no VPS, SPS or PPS, or of more than 16,
+/// 16 and 64 (1087–1093). The record's arrays hold `config`'s units of the
+/// five kinds it keeps, each whole and of the base layer, grouped by kind:
+/// the walk's answer is of their counts and lengths alone, so it is walked
+/// of `config`'s units, in their own order.
+fn hvcc_made(config: &[u8], len: usize, complete: bool) -> Wrote {
+  if !(23..=GET_BITS_BYTES_MAX).contains(&len) {
+    return Wrote::Failed;
+  }
+  let mut record = Hvcc::default();
+  for (unit, [first, _]) in walked(Config::Bytes(config).units()) {
+    let kind = (first >> 1) & 0x3F;
+    if let Some(array) = HEVC_ARRAYS.iter().position(|&kept| kept == kind)
+      && hvcc_add(&mut record, unit, array, (false, false)) == Parse::Failed
+    {
+      return Wrote::Failed;
+    }
+  }
+  hvcc_answer(&record, complete)
+}
+
+/// What `hvcc_write` answers of the walked `record`, its parameter set
+/// arrays `complete` or not (`hevc.c` 1084–1150): complete, arrays of no
+/// VPS, SPS or PPS, or of more than 16, 16 and 64, refused (1087–1093); a
+/// unit's length cut to its 16 bits, or a bit depth past the record's 3
+/// bits, written so.
+fn hvcc_answer(record: &Hvcc, complete: bool) -> Wrote {
   let [vps, sps, pps, ..] = record.counts;
   if complete && (vps == 0 || vps > 16 || sps == 0 || sps > 16 || pps == 0 || pps > 64) {
     Wrote::Failed
@@ -2778,6 +2831,23 @@ pub(super) enum Writer {
 }
 
 impl Writer {
+  /// What the writer does with the record this muxer makes of the Annex B
+  /// configuration `config`, `len` bytes long — what it is handed of a
+  /// track whose records are the muxer's ([`super::OwnRecords`]): `avcC`'s
+  /// writes a record of more than 6 bytes as it is (`avc.c` 40–47),
+  /// `vvcC`'s one of 6 or more, its first byte's reserved bits set
+  /// (`vvc.c` 886–892), and `hvcC`'s walks it ([`hvcc_made`]). No other
+  /// writer is handed one, nor `lhvC`'s: a multilayer track's records are
+  /// libavformat's.
+  pub(super) fn writes_made(self, config: &[u8], len: usize) -> Wrote {
+    match self {
+      Self::Avcc if len > 6 => Wrote::Whole,
+      Self::Vvcc if len >= 6 => Wrote::Whole,
+      Self::Hvcc { complete, .. } => hvcc_made(config, len, complete),
+      _ => Wrote::Failed,
+    }
+  }
+
   /// What the writer does with `config`.
   pub(super) fn writes(self, config: &[u8]) -> Wrote {
     match self {
