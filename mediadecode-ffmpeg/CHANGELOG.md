@@ -33,7 +33,8 @@ The backend-agnostic core it adapts has its own log at
   `ContentEncKeyID` — the one signal an encrypted Matroska track gives,
   its packets being the stored ciphertext with nothing to mark them. The
   demuxer opens such a file and hands those packets out as before, and
-  leaves such a track's bitstream unread as before, by the same lookup.
+  leaves such a track's bitstream unread as before, by the same
+  predicate.
 - `LayoutAgreement` and `layout_agreement`, re-exported from
   `mediaio-ffmpeg` beside the ticket's other names.
 

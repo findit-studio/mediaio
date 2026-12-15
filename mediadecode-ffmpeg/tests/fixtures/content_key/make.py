@@ -3,8 +3,8 @@
 Usage: python3 make.py
 
 Needs `openssl` (AES-128-CTR, for the ciphertext) and the `ffmpeg` tool
-(for `tag-only.mka`, which is `clear.mka` copied with a stream tag) on
-the PATH. Everything else is the EBML written out below, element by
+(for the files that are `clear.mka` copied with tags, and for the Ogg) on
+the PATH. The first four are the EBML written out below, element by
 element (RFC 8794, RFC 9559).
 """
 
@@ -143,16 +143,39 @@ FILES = {
 for name, data in FILES.items():
     (HERE / name).write_bytes(data)
 
-# No encoding at all, and a tag of that name: `clear.mka` copied by the
-# FFmpeg tool, whose Matroska writer spells the tag in capitals.
-run(
-    ["ffmpeg", "-v", "error", "-y", "-i", str(HERE / "clear.mka"), "-c", "copy",
-     "-fflags", "+bitexact", "-metadata:s:a:0", "enc_key_id=tag-only",
-     str(HERE / "tag-only.mka")],
-    check=True,
-)
+def ffmpeg(name, *arguments):
+    """The FFmpeg tool's copy of `clear.mka`'s one track, as `arguments` say."""
+    run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(HERE / "clear.mka"),
+         *arguments, "-fflags", "+bitexact", str(HERE / name)],
+        check=True,
+    )
+
+
+TWICE = ["-map", "0:a", "-map", "0:a", "-c", "copy"]
+COPIES = {
+    # No encoding at all, and a tag of that name: FFmpeg's Matroska writer
+    # spells a tag in capitals.
+    "tag-only.mka": ["-c", "copy", "-metadata:s:a:0", "enc_key_id=tag-only"],
+    # Two tracks of the same samples, the tag on the first alone, then on
+    # the second alone.
+    "first.mka": [*TWICE, "-metadata:s:a:0", "enc_key_id=first"],
+    "second.mka": [*TWICE, "-metadata:s:a:1", "enc_key_id=second"],
+    # Two tracks and the tag on the file, on neither track.
+    "global.mka": [*TWICE, "-metadata", "enc_key_id=global"],
+    # Two tracks, each with a tag whose name is not that name: one that
+    # begins with it, one that ends with it.
+    "near.mka": [*TWICE, "-metadata:s:a:0", "enc_key_id_alt=near",
+                 "-metadata:s:a:1", "old_enc_key_id=near"],
+    # Another container: the samples as FLAC in Ogg, the tag a Vorbis
+    # comment of the stream, spelled as given.
+    "tagged.ogg": ["-c:a", "flac", "-flags:a", "+bitexact",
+                   "-metadata:s:a:0", "enc_key_id=ogg"],
+}
+for name, arguments in COPIES.items():
+    ffmpeg(name, *arguments)
 
 print(f"plain  {len(PLAIN):5}  {sha256(PLAIN).hexdigest()}")
-for name in [*FILES, "tag-only.mka"]:
+for name in [*FILES, *COPIES]:
     data = (HERE / name).read_bytes()
     print(f"{name:14} {len(data):5}  {sha256(data).hexdigest()}")

@@ -633,12 +633,223 @@ fn dolby_vision_config_refuses_a_short_payload() {
   assert!(full_ticket.dolby_vision_config().is_some());
 }
 
+/// Every field of an `AVCodecParameters`, by name, as the value it holds:
+/// the thirty-two FFmpeg 9 declares, in the struct's own order — the
+/// enums as the integers they are stored as, the extradata and each
+/// side-data entry's payload as their bytes with the entry's kind beside
+/// them, the layout by the arm its order names. Two parameters are the
+/// same where this is: nothing here reads a byte that is no field.
+fn fields_of(parameters: &Parameters) -> Vec<(&'static str, String)> {
+  let mut fields = Vec::new();
+  // SAFETY: `parameters` owns a live `AVCodecParameters`. Each enum is
+  // read through its field's address as the integer it is stored as;
+  // `extradata` holds `extradata_size` bytes; `coded_side_data` holds
+  // `nb_coded_side_data` entries, each with `size` bytes at `data`; a
+  // custom order's map holds `nb_channels` entries.
+  unsafe {
+    let par = parameters.as_ptr();
+    macro_rules! scalar {
+      ($($name:ident),+) => {$(
+        fields.push((stringify!($name), format!("{:?}", (*par).$name)));
+      )+};
+    }
+    macro_rules! raw_enum {
+      ($($name:ident),+) => {$(
+        fields.push((
+          stringify!($name),
+          read_unaligned(addr_of!((*par).$name).cast::<i32>()).to_string(),
+        ));
+      )+};
+    }
+    macro_rules! rational {
+      ($($name:ident),+) => {$(
+        fields.push((
+          stringify!($name),
+          format!("{}/{}", (*par).$name.num, (*par).$name.den),
+        ));
+      )+};
+    }
+    let bytes = |data: *const u8, len: usize| {
+      if data.is_null() || len == 0 {
+        format!("{len} bytes")
+      } else {
+        format!("{:02x?}", core::slice::from_raw_parts(data, len))
+      }
+    };
+
+    raw_enum!(codec_type, codec_id);
+    scalar!(codec_tag, extradata_size);
+    fields.push((
+      "extradata",
+      bytes((*par).extradata, (*par).extradata_size.max(0) as usize),
+    ));
+    scalar!(nb_coded_side_data);
+    let mut side_data = String::new();
+    for index in 0..(*par).nb_coded_side_data.max(0) as usize {
+      let entry = (*par).coded_side_data.add(index);
+      let kind = read_unaligned(addr_of!((*entry).type_).cast::<i32>());
+      side_data.push_str(&format!(
+        "[kind {kind}, size {}: {}]",
+        (*entry).size,
+        bytes((*entry).data, (*entry).size),
+      ));
+    }
+    fields.push(("coded_side_data", side_data));
+    scalar!(
+      format,
+      bit_rate,
+      bits_per_coded_sample,
+      bits_per_raw_sample,
+      profile,
+      level,
+      width,
+      height
+    );
+    rational!(sample_aspect_ratio, framerate);
+    raw_enum!(
+      field_order,
+      color_range,
+      color_primaries,
+      color_trc,
+      color_space,
+      chroma_location
+    );
+    scalar!(video_delay);
+    let order = read_unaligned(addr_of!((*par).ch_layout.order).cast::<i32>());
+    let channels = (*par).ch_layout.nb_channels;
+    let arm = match crate::channel_layout::LayoutArm::of(order) {
+      crate::channel_layout::LayoutArm::Mask => format!("mask {:#x}", (*par).ch_layout.u.mask),
+      crate::channel_layout::LayoutArm::Map => (0..channels.max(0) as usize)
+        .map(|index| {
+          let entry = (*par).ch_layout.u.map.add(index);
+          format!(
+            "({}, {:02x?}, {:?})",
+            read_unaligned(addr_of!((*entry).id).cast::<i32>()),
+            read_unaligned(addr_of!((*entry).name).cast::<[u8; 16]>()),
+            (*entry).opaque,
+          )
+        })
+        .collect(),
+      // No order, or one this build does not name: the union holds
+      // nothing to read.
+      _ => String::new(),
+    };
+    fields.push((
+      "ch_layout",
+      format!(
+        "order {order}, {channels} channels, {arm}, opaque {:?}",
+        (*par).ch_layout.opaque
+      ),
+    ));
+    scalar!(
+      sample_rate,
+      block_align,
+      frame_size,
+      initial_padding,
+      trailing_padding,
+      seek_preroll
+    );
+    raw_enum!(alpha_mode);
+  }
+  assert_eq!(fields.len(), 32, "every field FFmpeg 9 declares");
+  fields
+}
+
+/// Every field of a ticket but the content key, each as its `Debug`
+/// rendering beside its name. The ticket is taken apart by name with no
+/// rest pattern, so a field added to it without a line here does not
+/// compile.
+fn all_but_the_key(ticket: &CodecTicket) -> Vec<(&'static str, String)> {
+  let CodecTicket {
+    stream_index,
+    codec_type,
+    codec_id,
+    codec_tag,
+    extradata,
+    coded_side_data,
+    format,
+    bit_rate,
+    bits_per_coded_sample,
+    bits_per_raw_sample,
+    profile,
+    level,
+    width,
+    height,
+    sample_aspect_ratio,
+    framerate,
+    field_order,
+    color_range,
+    color_primaries,
+    color_trc,
+    color_space,
+    chroma_location,
+    video_delay,
+    ch_layout,
+    sample_rate,
+    block_align,
+    frame_size,
+    initial_padding,
+    trailing_padding,
+    seek_preroll,
+    alpha_mode,
+    footprint_bytes,
+    content_key: _,
+  } = ticket;
+  macro_rules! named {
+    ($($name:ident),+) => { vec![$((stringify!($name), format!("{:?}", $name))),+] };
+  }
+  let mut fields = named!(
+    stream_index,
+    codec_type,
+    codec_id,
+    codec_tag,
+    format,
+    bit_rate,
+    bits_per_coded_sample,
+    bits_per_raw_sample,
+    profile,
+    level,
+    width,
+    height,
+    sample_aspect_ratio,
+    framerate,
+    field_order,
+    color_range,
+    color_primaries,
+    color_trc,
+    color_space,
+    chroma_location,
+    video_delay,
+    ch_layout,
+    sample_rate,
+    block_align,
+    frame_size,
+    initial_padding,
+    trailing_padding,
+    seek_preroll,
+    alpha_mode,
+    footprint_bytes
+  );
+  // The two a `Debug` would print as sizes: their bytes, and each
+  // side-data entry's kind.
+  fields.push(("extradata", format!("{:02x?}", extradata.as_slice())));
+  fields.push((
+    "coded_side_data",
+    coded_side_data
+      .iter()
+      .map(|entry| format!("[kind {}: {:02x?}]", entry.kind(), entry.data()))
+      .collect(),
+  ));
+  fields
+}
+
 /// LAW: **a declared content key is a fact beside the parameters**: a
 /// ticket mirrored from bare parameters states none, whatever they hold;
-/// the builder states it and takes it back; and the parameters a ticket
-/// rebuilds are the same bytes with it and without — field for field, the
-/// heap fields' contents among them — so that a ticket mirrored from
-/// those states none again.
+/// the builder states it and takes it back, and moves no other field of
+/// the ticket; and the parameters a ticket rebuilds are the same with it
+/// and without — every field by name, the extradata's bytes and each
+/// side-data entry's kind and bytes among them — so that a ticket
+/// mirrored from those states none again.
 ///
 /// PLANT: the mirror answering `true` turns this red at "bare parameters";
 /// `rebuild` writing it into a field of its own choosing, at "the same
@@ -658,42 +869,36 @@ fn a_declared_content_key_is_no_codec_parameter() {
     !declared.clone().with_content_key(false).content_key(),
     "and takes it back",
   );
-  // Nothing else moved with it.
-  assert_eq!(declared.stream_index(), ticket.stream_index());
-  assert_eq!(declared.extradata(), ticket.extradata());
-  assert_eq!(declared.footprint_bytes(), ticket.footprint_bytes());
-  assert_eq!(declared.ch_layout(), ticket.ch_layout());
+  assert_eq!(
+    all_but_the_key(&declared),
+    all_but_the_key(&ticket),
+    "nothing else moved with it",
+  );
 
-  // The scalar fields as the bytes they are, the three pointers left
-  // out, and what each points at compared beside them.
-  let image = |parameters: &Parameters| {
-    // SAFETY: `parameters` owns a live `AVCodecParameters`,
-    // `avcodec_parameters_alloc` zeroed it padding and all, and the
-    // rebuild wrote it field by field; `extradata` holds
-    // `extradata_size` bytes and the one side-data entry its `size`.
-    unsafe {
-      let par = parameters.as_ptr();
-      // A plain copy of the struct: it shares the original's buffers and
-      // owns none of them.
-      let mut copy = *par;
-      let extradata =
-        core::slice::from_raw_parts(copy.extradata, copy.extradata_size as usize).to_vec();
-      assert_eq!(copy.nb_coded_side_data, 1);
-      let entry = copy.coded_side_data;
-      let side_data = core::slice::from_raw_parts((*entry).data, (*entry).size).to_vec();
-      copy.extradata = core::ptr::null_mut();
-      copy.coded_side_data = core::ptr::null_mut();
-      let scalars = core::slice::from_raw_parts(
-        core::ptr::addr_of!(copy).cast::<u8>(),
-        core::mem::size_of::<AVCodecParameters>(),
-      )
-      .to_vec();
-      (scalars, extradata, side_data)
-    }
-  };
   let plain = ticket.rebuild().expect("rebuild");
   let rebuilt = declared.rebuild().expect("rebuild");
-  assert_eq!(image(&rebuilt), image(&plain), "the same parameters");
+  assert_eq!(
+    fields_of(&rebuilt),
+    fields_of(&plain),
+    "the same parameters"
+  );
+  // And they are the parameters the ticket was mirrored from: one entry
+  // of side data, of the kind and the bytes it was given.
+  assert_eq!(
+    fields_of(&rebuilt),
+    fields_of(&parameters),
+    "the original's"
+  );
+  let side_data = &fields_of(&rebuilt)[6];
+  assert_eq!(side_data.0, "coded_side_data");
+  assert!(
+    side_data.1.starts_with(&format!(
+      "[kind {}, size 4096: [cd, cd, ",
+      ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_ICC_PROFILE as i32
+    )),
+    "{}",
+    &side_data.1[..64],
+  );
   assert!(
     !CodecTicket::mirror(&rebuilt, 3, usize::MAX)
       .expect("mirror")

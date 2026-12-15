@@ -11,6 +11,11 @@
 //!
 //! The files are committed, small, and made by
 //! `tests/fixtures/content_key/make.py`; the README beside them says how.
+//!
+//! **Every row is held to an expectation written down here**
+//! ([`DECLARED`]): which tracks of which file declare a key, by file and
+//! by index, for each carrier lane on its own. The two lanes agreeing
+//! with each other is no part of it.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +28,26 @@ fn fixture(name: &str) -> PathBuf {
     .join(name)
 }
 
+/// Every fixture, and whether each of its tracks declares a content key,
+/// by index.
+const DECLARED: [(&str, &[bool]); 10] = [
+  ("clear.mka", &[false]),
+  ("encrypted.mka", &[true]),
+  ("scope2.mka", &[true]),
+  ("signed.mka", &[true]),
+  ("tag-only.mka", &[true]),
+  // Two tracks of the same samples, the tag on one of them.
+  ("first.mka", &[true, false]),
+  ("second.mka", &[false, true]),
+  // The tag on the file, on neither track.
+  ("global.mka", &[false, false]),
+  // A tag whose name begins with the name, and one whose name ends with
+  // it.
+  ("near.mka", &[false, false]),
+  // Another container, the tag spelled in small letters.
+  ("tagged.ogg", &[true]),
+];
+
 /// The fixtures' samples, clear: 240 of 24 bits, little-endian, sample
 /// `i` is `257 i`.
 fn plain() -> Vec<u8> {
@@ -31,9 +56,25 @@ fn plain() -> Vec<u8> {
     .collect()
 }
 
-/// What this crate's demuxer reads of a fixture: its one track's ticket,
-/// and its one packet's payload. Both lanes are opened, and must read the
-/// same.
+/// The ticket of every track of a fixture as each carrier lane's demuxer
+/// builds it: the owned lane's rows, then the view lane's.
+fn tickets(name: &str) -> [Vec<CodecTicket>; 2] {
+  let path = fixture(name);
+  macro_rules! rows {
+    ($lane:ty) => {{
+      let demuxer = <$lane>::open(&path).unwrap_or_else(|e| panic!("open {name}: {e}"));
+      demuxer
+        .tracks()
+        .iter()
+        .map(|track| track.extra().ticket().clone())
+        .collect::<Vec<_>>()
+    }};
+  }
+  [rows!(FfmpegOwnedDemuxer), rows!(FfmpegDemuxer)]
+}
+
+/// What the owned lane reads of a fixture of one track: the track's
+/// ticket, and its one packet's payload.
 fn read(name: &str) -> (CodecTicket, Vec<u8>) {
   let path = fixture(name);
   let mut owned = FfmpegOwnedDemuxer::open(&path).unwrap_or_else(|e| panic!("open {name}: {e}"));
@@ -47,14 +88,114 @@ fn read(name: &str) -> (CodecTicket, Vec<u8>) {
     payloads.push(packet.packet().data().as_ref().to_vec());
   }
   assert_eq!(payloads.len(), 1, "{name}: one packet");
-
-  let view = FfmpegDemuxer::open(&path).unwrap_or_else(|e| panic!("open {name}: {e}"));
-  assert_eq!(
-    view.tracks()[0].extra().ticket().content_key(),
-    ticket.content_key(),
-    "{name}: the two lanes build one row",
-  );
   (ticket, payloads.remove(0))
+}
+
+/// The value libavformat itself reads under `key` in a dictionary of a
+/// fixture, compared as `av_dict_get` compares keys: without regard to
+/// case, and whole.
+fn tag(metadata: &ffmpeg_next::DictionaryRef<'_>, key: &str) -> Option<String> {
+  metadata.get(key).map(str::to_owned)
+}
+
+/// LAW: **each track's ticket says whether that track's stream declared a
+/// content key** — every track of every fixture, by index, in each
+/// carrier lane, against what is written down for it. A key on one track
+/// of two is that track's and not its neighbour's, whichever comes first;
+/// a tag on the file is no track's; a tag whose name only begins or ends
+/// with the name is not the name.
+///
+/// The fixtures are held to the same list by libavformat's own reading
+/// first, so that a file that is not what the list says fails as that.
+///
+/// PLANT: the fact taken from the first track alone turns this red at
+/// "second.mka, track 1"; the key looked up as a prefix, at "near.mka,
+/// track 0"; the file's tags read for a track's, at "global.mka"; the key
+/// looked up with regard to case, at "tag-only.mka".
+#[test]
+fn each_tracks_ticket_says_whether_that_track_declared_a_key() {
+  for (name, want) in &DECLARED {
+    // libavformat's own reading of the file: the tag is on exactly the
+    // streams the list names.
+    let input = ffmpeg_next::format::input(&fixture(name))
+      .unwrap_or_else(|e| panic!("{name}: libavformat could not open the fixture: {e}"));
+    let tagged: Vec<bool> = input
+      .streams()
+      .map(|stream| tag(&stream.metadata(), "enc_key_id").is_some())
+      .collect();
+    assert_eq!(tagged, *want, "{name}: libavformat's own stream tags");
+
+    for (lane, rows) in ["owned", "view"].iter().zip(tickets(name)) {
+      assert_eq!(
+        rows.len(),
+        want.len(),
+        "{name}, the {lane} lane: its tracks"
+      );
+      for (index, (ticket, want)) in rows.iter().zip(*want).enumerate() {
+        assert_eq!(
+          ticket.content_key(),
+          *want,
+          "{name}, track {index}, the {lane} lane",
+        );
+      }
+    }
+  }
+
+  // The near misses are there to be missed: libavformat reads each tag
+  // where the README says it is.
+  let stream_tag = |name: &str, index: usize, key: &str| {
+    let input = ffmpeg_next::format::input(&fixture(name)).expect("the fixture");
+    tag(&input.stream(index).expect("the stream").metadata(), key)
+  };
+  let file_tag = |name: &str, key: &str| {
+    let input = ffmpeg_next::format::input(&fixture(name)).expect("the fixture");
+    tag(&input.metadata(), key)
+  };
+  assert_eq!(
+    file_tag("global.mka", "enc_key_id").as_deref(),
+    Some("global")
+  );
+  assert_eq!(
+    stream_tag("near.mka", 0, "enc_key_id_alt").as_deref(),
+    Some("near")
+  );
+  assert_eq!(
+    stream_tag("near.mka", 1, "old_enc_key_id").as_deref(),
+    Some("near")
+  );
+  assert_eq!(
+    stream_tag("first.mka", 0, "enc_key_id").as_deref(),
+    Some("first")
+  );
+  assert_eq!(
+    stream_tag("second.mka", 1, "enc_key_id").as_deref(),
+    Some("second")
+  );
+  assert_eq!(
+    stream_tag("tagged.ogg", 0, "enc_key_id").as_deref(),
+    Some("ogg")
+  );
+}
+
+/// LAW: **every fixture in the directory has a row in the list**, so a
+/// file added without an expectation is seen.
+#[test]
+fn every_fixture_has_a_row() {
+  let mut listed: Vec<&str> = DECLARED.iter().map(|(name, _)| *name).collect();
+  listed.sort_unstable();
+  let mut present: Vec<String> = std::fs::read_dir(fixture(""))
+    .expect("the fixtures")
+    .map(|entry| {
+      entry
+        .expect("an entry")
+        .file_name()
+        .into_string()
+        .expect("a name")
+    })
+    .filter(|name| name.ends_with(".mka") || name.ends_with(".ogg"))
+    .collect();
+  present.sort_unstable();
+  assert_eq!(present, listed);
 }
 
 /// LAW: **an encrypted Matroska track's ticket says its stream declared a
@@ -137,37 +278,26 @@ fn three_tracks_with_clear_blocks_declare_a_content_key_too() {
   }
 }
 
-/// LAW: **the fact is the stream's, not the parameters'**: the parameters
-/// rebuilt from a ticket that states it are the clear twin's, and a ticket
-/// mirrored from them states none.
+/// LAW: **the fact is the stream's, not the parameters'**: a ticket
+/// mirrored from the parameters a key-declaring ticket rebuilds states
+/// none. That those parameters are the stream's own, field for field, is
+/// `codec_ticket_parity.rs`'s to hold
+/// (`a_declared_content_key_changes_nothing_a_ticket_rebuilds`).
 ///
-/// PLANT: `rebuild` writing the fact into a field of the parameters turns
-/// this red at "the clear twin's"; a mirror that states one of bare
-/// parameters, at "states none".
+/// PLANT: a mirror that states one of bare parameters turns this red at
+/// "states none".
 #[test]
-fn the_fact_is_not_in_the_parameters_a_ticket_rebuilds() {
-  let (encrypted, _) = read("encrypted.mka");
-  let (clear, _) = read("clear.mka");
-  let rebuilt = encrypted.rebuild().expect("the parameters");
-  let again = CodecTicket::mirror(&rebuilt, 0, 1 << 20).expect("a ticket");
-  assert!(
-    !again.content_key(),
-    "bare parameters: a ticket states none"
-  );
-
-  let of_clear = clear.rebuild().expect("the parameters");
-  // SAFETY: each is a live `AVCodecParameters` of this test's own, with
-  // no extradata, no coded side data and a native layout — no pointer
-  // among its fields — allocated zeroed, padding and all, and written
-  // field by field; read as the bytes it is.
-  let bytes = |parameters: &ffmpeg_next::codec::Parameters| unsafe {
-    let par = parameters.as_ptr();
-    assert!((*par).extradata.is_null() && (*par).coded_side_data.is_null());
-    std::slice::from_raw_parts(
-      par.cast::<u8>(),
-      core::mem::size_of::<ffmpeg_next::ffi::AVCodecParameters>(),
-    )
-    .to_vec()
-  };
-  assert_eq!(bytes(&rebuilt), bytes(&of_clear), "the clear twin's");
+fn a_ticket_mirrored_from_rebuilt_parameters_states_no_key() {
+  for (name, want) in &DECLARED {
+    let [rows, _] = tickets(name);
+    for (index, (ticket, want)) in rows.iter().zip(*want).enumerate() {
+      assert_eq!(ticket.content_key(), *want, "{name}, track {index}");
+      let rebuilt = ticket.rebuild().expect("the parameters");
+      let again = CodecTicket::mirror(&rebuilt, index, 1 << 20).expect("a ticket");
+      assert!(
+        !again.content_key(),
+        "{name}, track {index}: bare parameters, and a ticket of them states none",
+      );
+    }
+  }
 }

@@ -36,7 +36,8 @@ pub enum LayoutAgreement {
   Contradiction,
   /// Everything stated is one layout of the ticket's channel count, and
   /// something is stated past the count: an order with its channels, a
-  /// name, or text that names nothing this crate can compare.
+  /// name, or text that names nothing this crate can compare. It is not
+  /// a promise that the channels are known: text alone gets this answer.
   BeyondCount,
   /// Nothing is stated but the channel count, and both state the same
   /// one.
@@ -104,10 +105,15 @@ pub enum LayoutAgreement {
 ///
 /// # What it costs
 ///
-/// No allocation and no call into FFmpeg. It reads the count, each of the
-/// two texts against the table's 86 short spellings, and each channel of
-/// the two structures once: there is no loop here for a vector
-/// instruction to shorten.
+/// No allocation and no call into FFmpeg. It reads the count and each of
+/// the two texts against the table's 86 short spellings. A mask is
+/// compared as the integer it is. A custom map or list is walked more
+/// than once: once to see that it is whole, once for its channels at
+/// each comparison with another layout — the other structure, and each
+/// name stated — and once more for its labels where both sides are
+/// custom. That is a few short walks over as many entries as the track
+/// has channels, once per track: there is no loop here for a vector
+/// instruction to shorten, and nothing worth keeping between them.
 pub fn layout_agreement(
   ticket: &ChannelLayoutTicket,
   description: &ChannelLayoutDescription,
@@ -480,10 +486,15 @@ impl Named {
 /// layout FFmpeg 9 gives it.
 ///
 /// The masks are written out, not taken from the bindings' `AV_CH_LAYOUT_*`
-/// constants: `ffmpeg-sys-next` 9 re-declares those from a header of its
-/// own, in which `5.1.4` is still FFmpeg 8's (see
-/// `ffmpeg_nines_own_5_1_4_is_named` in [`crate::channel_layout`]). What
-/// holds them to the linked library is
+/// constants, so that the table does not depend on which release of the
+/// bindings a build resolves. `ffmpeg-sys-next` re-declares those
+/// constants from a header of its own (`channel_layout_fixed.h`), and in
+/// 9.0.0 and 9.0.1 — both within this crate's requirement, `"9"` — that
+/// header gives `5.1.4` FFmpeg 8's formula, the back channels, where
+/// FFmpeg 9 names the side ones (see `ffmpeg_nines_own_5_1_4_is_named`
+/// in [`crate::channel_layout`]). 9.1.0 and 9.1.1, the release this
+/// workspace locks, choose the formula by libavutil's version and are
+/// right. What holds the masks to the linked library either way is
 /// `the_name_table_is_ffmpegs_and_the_familys`, which parses every
 /// spelling with `av_channel_layout_from_string` and compares the layout
 /// it answers, and walks the roster for a name without a row.

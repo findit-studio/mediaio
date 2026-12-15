@@ -287,10 +287,15 @@ impl ChannelLayoutTicket {
 /// the integers (or, for the two `AVRational` fields, the [`Ratio`])
 /// they are.
 ///
+/// One thing more is held that is no field of `AVCodecParameters`:
+/// whether the stream declared a content key ([`Self::content_key`]), a
+/// `bool` the mirror leaves `false`, the demuxer's row states, and
+/// [`Self::rebuild`] does not write.
+///
 /// # `Send + Sync`, by construction
 ///
-/// Every field is an integer, an [`FfmpegBytes`](crate::FfmpegBytes)
-/// (an `Arc<[u8]>`), or a `Vec` of those. There is no raw pointer, so
+/// Every field is an integer, a `bool`, an [`FfmpegBytes`] (an
+/// `Arc<[u8]>`), or a `Vec` of those. There is no raw pointer, so
 /// there is no `unsafe impl` and no safety argument to get wrong —
 /// which is exactly the point of the road this type is on. See
 /// `tests::the_ticket_is_send_and_sync`.

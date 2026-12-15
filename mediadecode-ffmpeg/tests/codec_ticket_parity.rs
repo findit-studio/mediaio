@@ -1410,3 +1410,72 @@ fn every_scalar_field_is_written_back() {
   // round trip above, not this line, is the assertion that matters.
   assert_eq!(ticket.codec_type(), 0);
 }
+
+// ---------------------------------------------------------------------------
+//  A fact beside the parameters: the declared content key.
+// ---------------------------------------------------------------------------
+
+/// LAW: **a declared content key changes nothing a ticket rebuilds**
+/// (`CodecTicket::content_key`). Over every track of the content-key
+/// fixtures — tracks that declare a key and tracks that do not, alone
+/// and two to a file — the parameters a row's ticket rebuilds are the
+/// file's own, field for field ([`compare`]: all thirty-two, the kind and
+/// the payload of each side-data entry among them); and the same ticket
+/// with the fact stated the other way rebuilds them too.
+///
+/// PLANT: `rebuild` writing the fact into a field of the parameters
+/// turns this red at "is not the file's".
+#[test]
+fn a_declared_content_key_changes_nothing_a_ticket_rebuilds() {
+  let fixtures =
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/content_key");
+  let (mut declaring, mut silent) = (0, 0);
+  for name in [
+    "clear.mka",
+    "encrypted.mka",
+    "scope2.mka",
+    "signed.mka",
+    "tag-only.mka",
+    "first.mka",
+    "second.mka",
+    "global.mka",
+    "near.mka",
+    "tagged.ogg",
+  ] {
+    let path = fixtures.join(name);
+    let input = ffmpeg_next::format::input(&path)
+      .unwrap_or_else(|e| panic!("{name}: libavformat could not open the fixture: {e}"));
+    let reference: Vec<Parameters> = input.streams().map(|s| s.parameters()).collect();
+    let demuxer = FfmpegOwnedDemuxer::open(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(
+      demuxer.tracks().len(),
+      reference.len(),
+      "{name}: its tracks"
+    );
+    for (index, track) in demuxer.tracks().iter().enumerate() {
+      let ticket = track.extra().ticket();
+      if ticket.content_key() {
+        declaring += 1;
+      } else {
+        silent += 1;
+      }
+      for stated in [ticket.content_key(), !ticket.content_key()] {
+        let rebuilt = ticket
+          .clone()
+          .with_content_key(stated)
+          .rebuild()
+          .unwrap_or_else(|e| panic!("{name} track {index}: {e}"));
+        // SAFETY: both own a live `AVCodecParameters`.
+        let bad = unsafe { compare(reference[index].as_ptr(), rebuilt.as_ptr()) };
+        assert!(
+          bad.is_empty(),
+          "{name} track {index}, a key stated {stated}: the rebuild is not the file's:\n  {}",
+          bad.join("\n  "),
+        );
+      }
+    }
+  }
+  // Both kinds were swept: seven tracks that declare a key, seven that do
+  // not.
+  assert_eq!((declaring, silent), (7, 7));
+}
