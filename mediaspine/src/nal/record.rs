@@ -85,16 +85,29 @@
 //! a truncated parameter set as zeros past its end and writes what that
 //! gives; nothing here reads past a unit.
 //!
-//! Each parameter set is read only as far as the record's fields lie —
-//! H.264's SPS to its bit depths, HEVC's to its VUI's bitstream
-//! restriction, VVC's to its bit depth — so a unit whose later syntax is
-//! malformed is not refused for it.
+//! **A record a decoder can read.** Every parameter set a record holds is
+//! read to its own identifier and to that of the set it names — a PPS's SPS,
+//! HEVC's SPS's VPS, VVC's where it names one — and every VVC APS to its own
+//! ([`RecordError::Unidentified`]). The set named must be in the record
+//! ([`RecordError::Unresolved`]): a PPS whose SPS is not there leaves every
+//! picture that reads it undecoded. And two of one identifier must be one,
+//! byte for byte ([`RecordError::Conflicting`]): a decoder keeps the last it
+//! reads, so that the pictures of the other are decoded by it, unsaid. A
+//! unit repeated whole is written as often as the configuration holds it.
+//!
+//! **Nothing deeper is checked.** Past its identifiers each parameter set is
+//! read only as far as the record's fields lie — H.264's first SPS to its
+//! bit depths, HEVC's to its VUI's bitstream restriction, VVC's to its bit
+//! depth, an H.264 PPS and a VVC PPS no further — so a unit whose later
+//! syntax is malformed makes a record all the same, and it is the decoder
+//! that refuses it.
 
 use core::fmt;
 
 mod avcc;
 mod bits;
 mod hvcc;
+mod identified;
 mod refs;
 mod vvcc;
 
@@ -298,6 +311,29 @@ pub enum RecordError {
   /// left out, and said so ([`Vvcc::dropped_units`]).
   #[error("the configuration holds a NAL unit of type {0}, which the record holds no array of")]
   UnitType(u8),
+  /// A parameter set or an APS that ends, or breaks its syntax, before its
+  /// own identifier or the one of the set it names: no decoder finds it.
+  #[error("a {0} ends or breaks its syntax before the identifiers it is found by")]
+  Unidentified(UnitKind),
+  /// Two parameter sets of one kind and identifier, or two APSs of one type
+  /// and identifier, that are not one, byte for byte: a decoder keeps the
+  /// last, and the pictures that read the other are not told.
+  #[error("the configuration holds two {kind}s of the identifier {id} and different content")]
+  Conflicting {
+    /// The kind of unit.
+    kind: UnitKind,
+    /// Its identifier: an APS's `aps_adaptation_parameter_set_id`.
+    id: u8,
+  },
+  /// A parameter set that names one the configuration does not hold: what
+  /// reads it is not decoded.
+  #[error("the {set} names the {names}, which the configuration does not hold")]
+  Unresolved {
+    /// The set.
+    set: SetRef,
+    /// The one it names.
+    names: SetRef,
+  },
   /// A NAL unit that ends inside its two-byte header: VVC's alone, whose
   /// type is its second byte's.
   #[error("a NAL unit ends inside its header")]

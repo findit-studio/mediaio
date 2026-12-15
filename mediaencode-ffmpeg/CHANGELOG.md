@@ -108,40 +108,22 @@ crate moves only when it changes.
   holds it (L261) — H.264's and HEVC's alone, whose FFmpeg decoders read
   a new description's sets: under `vvc1` a set the description in use
   does not hold is refused whatever new extradata brings it, FFmpeg's VVC
-  decoder reading none (L265). The refusal holds the track: each packet
-  after it is refused under the same name until an IRAP picture whose own
-  bytes show the description in use holds every set its pictures read —
-  it carries the PPS its slices or picture header name, the SPS that PPS
-  names and the VPS that SPS names, each byte for byte one the
-  description holds, read in place by `mediaspine::nal::record`'s new
-  `Avcc::named_by`, `Hvcc::named_by` and `Vvcc::named_by` — or that
-  brings new extradata a record is made of: the refused one brought again
-  with its new extradata, or the old sequence's next, its sets repeated
-  or its configuration brought as new extradata where its encoder writes
-  its sets once. An IRAP picture of no sets, or of some of those it
-  reads, is refused under the same name, as is any picture that opens
-  nothing, the description's own sets before it or not (L266). FFmpeg's
-  conversion keeps them in `avc1`'s and `vvc1`'s samples and drops every
-  one by its type under `hvc1`, a changed one lost and the pictures after
-  it decoded by the description's.
+  decoder reading none (L265). FFmpeg's conversion keeps them in `avc1`'s
+  and `vvc1`'s samples and drops every one by its type under `hvc1`, a
+  changed one lost and the pictures after it decoded by the description's.
   `avc3`, `hev1`, `vvi1`, Matroska and FLV keep them in band; FLV's VVC
   record no longer declares its arrays complete. VVC's prefix APSs, which
   `vvcC` now holds and FFmpeg's decoder reads in band alone
   (`vvc/dec.c` 1280–1284), are also written in band, in MP4, Matroska
-  and FLV alike, before the first picture under each record and every
-  IRAP picture after it, and every GDR picture by H.266's reading alone
-  (untested: no GDR stream is at hand) — after the AUD and OPI its access
-  unit opens on (H.266, 7.4.2.4.3) — key by key, a key being
-  `aps_params_type` and identifier: each APS is copied unless the picture
-  holds a prefix APS of its key, or, at a later IRAP picture, a packet
-  before it has replaced its key in band — the packet's own APSs, a
-  suffix APS among them, take effect after its picture (L274); the other
-  keys are copied still (L271, L272). A key a later packet brings the
-  record's content of again, prefix or suffix, is copied again (L274),
-  an APS whose `nuh_reserved_zero_bit` is 1 counting as the APS it names,
-  as FFmpeg reads it; a new record restarts the replaced keys (L269). An
-  APS of a reserved type, which decoders ignore, is copied whatever the
-  packet holds. The copy is
+  and FLV alike, where a decoder may read one and lacks it: before the
+  first picture under a record, and before each random access point after
+  it — an IRAP or a GDR picture, or a packet marked a key — after the AUD
+  and OPI its access unit opens on (H.266, 7.4.2.4.3). Key by key, a key
+  being `aps_params_type` and identifier: not one the picture holds a
+  prefix APS of, nor one whose content the source has replaced since, by a
+  prefix or a suffix APS, until a packet or a new record brings the
+  record's content again (L267, L269, L271, L272, L274). An APS of a
+  reserved type, which decoders ignore, is never copied. The copy is
   said at the first packet written with one
   (`Rewrite::ParameterSetsInBand`; L260, L267, L269), no longer at open,
   where a stream whose pictures hold their own APSs has none. FLV's tag
@@ -149,12 +131,54 @@ crate moves only when it changes.
   A configuration `mediaspine::nal::record` refuses is refused at open by
   `MuxOpenError::ConfigurationRecord { track, codec, refusal }`, which
   names the refusal — a bad NAL header field (L262), a VVC unit no array
-  holds, a multilayer VVC VPS; units of no decoding meaning left out of
+  holds, a multilayer VVC VPS, two contents of one identifier, a set that
+  ends before its identifiers, or that names one the configuration does not
+  hold (L278); units of no decoding meaning left out of
   `vvcC` are said (`Rewrite::ConfigurationUnitsDropped`), as is an HEVC
   `min_spatial_segmentation_idc` of 4096 written as none
   (`Rewrite::SegmentationDropped`; L270). An owned track's packet is judged
   against the packet's own bounds on the bytes it retains, no longer
   against the buffer libavformat's conversion would have opened.
+- **A picture is written only by the sets it was coded with** (the Codex
+  final review of bebd091; the rules the coordinator's rulings on it). Of
+  an H.264, HEVC or VVC track whose record this muxer makes, one state
+  (`mediaspine::nal::sets`) answers which parameter sets and APSs FFmpeg's
+  decoder holds at each packet, reading the file from its start and
+  starting at this random access point, and every decision follows from it:
+  - `PayloadRule::ParameterSetUnheld`: a picture that reads a set the file's
+    reader does not hold, or holds with other content than the source last
+    gave it — beside a new configuration that does not hold it (L275); of a
+    VVC configuration that changes beside its packets alone, which no
+    decoder reads, in every container (L276); in Matroska, which writes no
+    new configuration.
+  - `PayloadRule::TrackHeld`: after a picture refused whose sets the file
+    lacks, every picture is, until that one comes again with its sets, no
+    other refused between, or an IDR picture whose sets are held: H.264's
+    type 5, HEVC's 19 and 20, VVC's 7 and 8. A CRA, BLA or GDR picture ends
+    no hold: pictures it opens may read what was lost.
+  - `Uncarried::RandomAccess { track, at }`: a random access point that is
+    written, and that a reader starting there cannot decode: a set sent in
+    band before it and not again, FLV's new sequence header, which a reader
+    that seeks past it is not handed, or an APS replaced since the record
+    and neither in its packet nor copied.
+  - `Uncarried::AdaptationSetsUnread { track }`: a VVC track with a random
+    access point that does not repeat an APS packets before it held and no
+    configuration did. Which APSs a picture reads is not read, so this is
+    said once a track: of VVenC's streams it is so at nearly every IRAP
+    picture, which reads none of them (L284).
+
+  Held to one law over real streams, every way a set may change by every
+  container, loss before it and picture that resumes (L277): 4,251 tracks,
+  each file read from its start and from every key it advertises against the
+  raw stream — pictures, sizes, times and frame side data.
+- `Rewrite::ConfigurationSeiUnread`: an SEI unit of the configuration that
+  FFmpeg's decoder hands back from no part of the file — H.264's, which
+  `avcC` has no place for, and VVC's, which its decoder reads of packets
+  alone — is said at open, or at the packet that brings it (L279).
+- Matroska's block is held to its bound with the APSs copied into it (L280),
+  and a track whose record this muxer makes is added to libavformat without
+  the configuration the record is made of, which it held a copy of until the
+  record replaced it (L282).
 - **The write audit** (findit-studio/mediaio#95): what FFmpeg wrote, read
   as the caller's sink takes it — the base's tap on the writer guard,
   walking the file in constant memory, keeping no byte and allocating

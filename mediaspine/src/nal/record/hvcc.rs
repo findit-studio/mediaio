@@ -1,8 +1,10 @@
 //! HEVC's `HEVCDecoderConfigurationRecord`.
 
 use super::{
-  super::annexb, Fed, Field, Frame, Group, Put, RecordError, ShortBuffer, Sink, Stop, UnitKind,
+  super::{annexb, sets::SetCodec},
+  Fed, Field, Frame, Group, Put, RecordError, ShortBuffer, Sink, Stop, UnitKind,
   bits::Bits,
+  identified,
 };
 
 /// The NAL unit types the record keeps, in its arrays' order (H.265, Table
@@ -145,7 +147,12 @@ impl<'a> Hvcc<'a> {
   /// record's fields ([`RecordError::Truncated`]) or holds a value the
   /// standard does not allow on the way to them ([`RecordError::Invalid`]);
   /// a last SPS of a bit depth of sixteen, which the record's three bits do
-  /// not hold ([`RecordError::Unrepresentable`]).
+  /// not hold ([`RecordError::Unrepresentable`]); a parameter set that ends
+  /// before its identifiers ([`RecordError::Unidentified`]), one of two of an
+  /// identifier that differ ([`RecordError::Conflicting`]), and an SPS or a
+  /// PPS that names a VPS or an SPS the configuration does not hold
+  /// ([`RecordError::Unresolved`]) — of a record that is not complete too, so
+  /// that one of an SPS and a PPS and no VPS is refused.
   pub fn of(config: &'a [u8], complete: bool) -> Result<Self, RecordError> {
     if !annexb::opens_on_start_code(config) {
       return Err(RecordError::NotAnnexB);
@@ -210,6 +217,10 @@ impl<'a> Hvcc<'a> {
         }
       }
     }
+    identified::check(
+      SetCodec::Hevc,
+      annexb::units(config).filter_map(|unit| Some((ARRAYS[array(unit)?].1, unit))),
+    )?;
     Ok(record)
   }
 
@@ -623,20 +634,12 @@ impl<'a> Hvcc<'a> {
     // The most a record frames: its 23 bytes, and of each of five arrays
     // its type and count.
     let frame = |record: &Self| Frame::<38>::of(|frame| record.put(frame));
-    frame(self).as_bytes() == frame(other).as_bytes() && self.kept().eq(other.kept())
-  }
-
-  /// Whether the record holds `unit` — a NAL unit as [`annexb::units`]
-  /// reads it of a packet, its start code and trailing zeros left out —
-  /// byte for byte: for the caller that judges a parameter set a sample
-  /// carries against the sample entry's. Nothing is allocated.
-  pub fn holds(&self, unit: &[u8]) -> bool {
-    self.kept().any(|kept| kept == unit)
+    frame(self).as_bytes() == frame(other).as_bytes() && self.units().eq(other.units())
   }
 
   /// The units the record holds, in its order: an array's after the one
-  /// before it.
-  fn kept(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+  /// before it. Nothing is allocated.
+  pub fn units(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
     (0..ARRAYS.len()).flat_map(move |index| {
       annexb::units(self.config).filter(move |unit| array(unit) == Some(index))
     })

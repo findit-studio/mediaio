@@ -1,15 +1,22 @@
 //! H.264's `AVCDecoderConfigurationRecord`.
 
 use super::{
-  super::annexb::{self, Units},
+  super::{
+    annexb::{self, Units},
+    sets::SetCodec,
+  },
   Fed, Field, Frame, Group, Put, RecordError, ShortBuffer, Sink, Stop, UnitKind,
   bits::Bits,
+  identified,
 };
 
 /// H.264's NAL unit types the record keeps (H.264, Table 7-1).
 const SPS: u8 = 7;
 const PPS: u8 = 8;
 const SPS_EXTENSION: u8 = 13;
+
+/// An SEI unit (H.264, Table 7-1), which the record holds no place for.
+const SEI: u8 = 6;
 
 /// The most of each a record counts: its SPSs in five bits, its PPSs and
 /// its SPS extensions in eight (`avc.c` 75–76, 83–84, 91–92).
@@ -77,7 +84,8 @@ struct Format {
 /// - and, where the first SPS's profile is none of 66, 77 and 88, its
 ///   chroma format and bit depths, and every SPS extension (type 13).
 ///
-/// Units of any other type are left out. The chroma format and the bit
+/// Units of any other type are left out, an SEI unit among them, which is
+/// said ([`sei_dropped`](Self::sei_dropped)). The chroma format and the bit
 /// depths are read of the first SPS alone, and only of a profile whose SPS
 /// writes them (H.264, 7.3.2.1.1): of any other they are 4:2:0 at 8 bits
 /// (`avc.c` 226–258). Profile 135 is among the first, as H.264 lists it,
@@ -92,6 +100,8 @@ pub struct Avcc<'a> {
   extensions: Group,
   /// The chroma format and bit depths, where the record holds them.
   format: Option<Format>,
+  /// Whether an SEI unit was left out.
+  sei_dropped: bool,
 }
 
 impl<'a> Avcc<'a> {
@@ -107,14 +117,20 @@ impl<'a> Avcc<'a> {
   /// 0 ([`RecordError::Invalid`]); a first SPS
   /// that ends before its level, or before the chroma format and bit depths
   /// its profile writes ([`RecordError::Truncated`]), or whose chroma
-  /// format is past 3 or bit depth past 14 ([`RecordError::Invalid`]).
+  /// format is past 3 or bit depth past 14 ([`RecordError::Invalid`]); a
+  /// parameter set that ends before its identifiers
+  /// ([`RecordError::Unidentified`]), one of two of an identifier that differ
+  /// ([`RecordError::Conflicting`]), and one that names an SPS the
+  /// configuration does not hold ([`RecordError::Unresolved`]).
   pub fn of(config: &'a [u8]) -> Result<Self, RecordError> {
     if !annexb::opens_on_start_code(config) {
       return Err(RecordError::NotAnnexB);
     }
     let (mut sps, mut pps, mut extensions) = (Group::default(), Group::default(), Group::default());
     let mut first: Option<&[u8]> = None;
+    let mut sei_dropped = false;
     for unit in annexb::units(config) {
+      sei_dropped |= unit.first().is_some_and(|&first| first & 0x1F == SEI);
       if let (Some(kind), Some(&first)) = (kind(unit), unit.first()) {
         header(first).map_err(|field| RecordError::Invalid { kind, field })?;
       }
@@ -143,6 +159,10 @@ impl<'a> Avcc<'a> {
     } else {
       Some(Self::format(first, profile).map_err(|stop| stop.of(UnitKind::Sps))?)
     };
+    identified::check(
+      SetCodec::Avc,
+      annexb::units(config).filter_map(|unit| Some((kind(unit)?, unit))),
+    )?;
     Ok(Self {
       config,
       head: [profile, constraints, level],
@@ -150,7 +170,15 @@ impl<'a> Avcc<'a> {
       pps,
       extensions,
       format,
+      sei_dropped,
     })
+  }
+
+  /// Whether the configuration holds an SEI unit (type 6), which the record
+  /// has no place for: for the caller to say so, a decoder handed the record
+  /// alone knowing nothing of it.
+  pub const fn sei_dropped(&self) -> bool {
+    self.sei_dropped
   }
 
   /// The chroma format and bit depths of the SPS `sps`, of `profile`
@@ -233,20 +261,12 @@ impl<'a> Avcc<'a> {
     // The most a record frames: its six bytes, the PPSs' count, and the
     // four before the SPS extensions.
     let frame = |record: &Self| Frame::<11>::of(|frame| record.put(frame));
-    frame(self).as_bytes() == frame(other).as_bytes() && self.kept().eq(other.kept())
-  }
-
-  /// Whether the record holds `unit` — a NAL unit as [`annexb::units`]
-  /// reads it of a packet, its start code and trailing zeros left out —
-  /// byte for byte: for the caller that judges a parameter set a sample
-  /// carries against the sample entry's. Nothing is allocated.
-  pub fn holds(&self, unit: &[u8]) -> bool {
-    self.kept().any(|kept| kept == unit)
+    frame(self).as_bytes() == frame(other).as_bytes() && self.units().eq(other.units())
   }
 
   /// The units the record holds, in its order: the SPSs, the PPSs, and the
-  /// SPS extensions where it writes them.
-  fn kept(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+  /// SPS extensions where it writes them. Nothing is allocated.
+  pub fn units(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
     [
       Some(UnitKind::Sps),
       Some(UnitKind::Pps),
@@ -254,7 +274,7 @@ impl<'a> Avcc<'a> {
     ]
     .into_iter()
     .flatten()
-    .flat_map(move |kept| self.units().filter(move |unit| kind(unit) == Some(kept)))
+    .flat_map(move |kept| self.stated().filter(move |unit| kind(unit) == Some(kept)))
   }
 
   /// The record, into `put`.
@@ -281,14 +301,15 @@ impl<'a> Avcc<'a> {
   /// Every unit of `kept`, in the configuration's order, each behind its
   /// 16-bit length.
   fn group(&self, put: &mut impl Sink, kept: UnitKind) {
-    for unit in self.units() {
+    for unit in self.stated() {
       if kind(unit) == Some(kept) {
         put.unit(unit);
       }
     }
   }
 
-  fn units(&self) -> Units<'a> {
+  /// The configuration's units, kept or left out.
+  fn stated(&self) -> Units<'a> {
     annexb::units(self.config)
   }
 }

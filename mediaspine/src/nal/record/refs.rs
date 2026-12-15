@@ -6,12 +6,15 @@
 //! allocated. A caller that holds a description's parameter sets can then
 //! tell whether a packet carries every set its pictures read.
 
+use core::fmt;
+
 use super::{Avcc, Hvcc, UnitKind, Vvcc, bits::Bits};
 
 /// A parameter set, by its kind and its identifier — `sps_seq_parameter_set_id`,
 /// `pps_pic_parameter_set_id` and the like. A record's sets of one kind are
-/// told apart by it; the kind is [`UnitKind::Vps`], [`UnitKind::Sps`] or
-/// [`UnitKind::Pps`].
+/// told apart by it; the kind is [`UnitKind::Vps`], [`UnitKind::Sps`],
+/// [`UnitKind::Pps`], [`UnitKind::SpsExtension`] — by the SPS it extends —
+/// or [`UnitKind::Dci`], of which a stream has one, 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SetRef {
   /// The kind of parameter set.
@@ -23,6 +26,12 @@ pub struct SetRef {
 impl SetRef {
   const fn of(kind: UnitKind, id: u32) -> Self {
     Self { kind, id: id as u8 }
+  }
+}
+
+impl fmt::Display for SetRef {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{} {}", self.kind, self.id)
   }
 }
 
@@ -50,9 +59,10 @@ fn fixed(bits: &mut Bits<'_>, count: u32) -> Result<u32, Unreadable> {
 
 impl Avcc<'_> {
   /// The parameter set the H.264 NAL unit `unit` is: an SPS (type 7), its
-  /// `seq_parameter_set_id` (7.3.2.1.1, 0 to 31), or a PPS (type 8), its
-  /// `pic_parameter_set_id` (7.3.2.2, 0 to 255). `None` of any other unit,
-  /// or of one that ends before its identifier.
+  /// `seq_parameter_set_id` (7.3.2.1.1, 0 to 31); a PPS (type 8), its
+  /// `pic_parameter_set_id` (7.3.2.2, 0 to 255); or an SPS extension (type
+  /// 13), its SPS's `seq_parameter_set_id`, its first field (7.3.2.1.2).
+  /// `None` of any other unit, or of one that ends before its identifier.
   pub fn set_of(unit: &[u8]) -> Option<SetRef> {
     let mut bits = payload(unit, 1).ok()?;
     match unit.first()? & 0x1F {
@@ -62,6 +72,7 @@ impl Avcc<'_> {
         Some(SetRef::of(UnitKind::Sps, ue(&mut bits, 31).ok()?))
       }
       8 => Some(SetRef::of(UnitKind::Pps, ue(&mut bits, 255).ok()?)),
+      13 => Some(SetRef::of(UnitKind::SpsExtension, ue(&mut bits, 31).ok()?)),
       _ => None,
     }
   }
@@ -69,17 +80,20 @@ impl Avcc<'_> {
   /// The parameter set the H.264 NAL unit `unit` names: a slice's (types
   /// 1, 2 and 5) PPS, its `pic_parameter_set_id` after `first_mb_in_slice`
   /// and `slice_type` (7.3.3); a PPS's SPS, its `seq_parameter_set_id`
-  /// after its own identifier (7.3.2.2). `Ok(None)` of any other unit — an
+  /// after its own identifier (7.3.2.2); an SPS extension's SPS, whose
+  /// identifier is its own (7.3.2.1.2). `Ok(None)` of any other unit — an
   /// SPS names none, and a slice data partition B or C (types 3, 4) names
   /// its PPS through partition A.
   pub fn named_by(unit: &[u8]) -> Result<Option<SetRef>, Unreadable> {
     let kind = unit.first().ok_or(Unreadable)? & 0x1F;
-    if !matches!(kind, 1 | 2 | 5 | 8) {
+    if !matches!(kind, 1 | 2 | 5 | 8 | 13) {
       return Ok(None);
     }
     let mut bits = payload(unit, 1)?;
     if kind == 8 {
       ue(&mut bits, 255)?;
+    }
+    if kind == 8 || kind == 13 {
       return Ok(Some(SetRef::of(UnitKind::Sps, ue(&mut bits, 31)?)));
     }
     // first_mb_in_slice, slice_type.
@@ -116,27 +130,32 @@ fn hevc_profile_tier_level(bits: &mut Bits<'_>, sub_layers: u32) -> Result<(), U
 
 impl Hvcc<'_> {
   /// The parameter set the HEVC NAL unit `unit` is: a VPS (type 32), its
-  /// `vps_video_parameter_set_id` (7.3.2.1, 0 to 15); an SPS of the base
-  /// layer (33), its `sps_seq_parameter_set_id` after its profile, tier and
-  /// level (7.3.2.2.1, 0 to 15); a PPS (34), its `pps_pic_parameter_set_id`
-  /// (7.3.2.3.1, 0 to 63). `None` of any other unit, an SPS of a layer above
-  /// the base — whose syntax is another — or one that ends before its
-  /// identifier.
+  /// `vps_video_parameter_set_id` (7.3.2.1, 0 to 15); an SPS (33), its
+  /// `sps_seq_parameter_set_id` after its profile, tier and level
+  /// (7.3.2.2.1, 0 to 15), which an SPS of a layer above the base leaves out
+  /// where its `sps_ext_or_max_sub_layers_minus1` is 7 (Annex F; `hevc/ps.c`
+  /// 1262–1282); a PPS (34), its `pps_pic_parameter_set_id` (7.3.2.3.1, 0 to
+  /// 63). Sets of every layer share one space of identifiers, as FFmpeg
+  /// keeps them (`hevc/ps.c` 1736–1779, 2255). `None` of any other unit, or
+  /// one that ends before its identifier.
   pub fn set_of(unit: &[u8]) -> Option<SetRef> {
     let mut bits = payload(unit, 2).ok()?;
     let layer = (u16::from(*unit.first()? & 1) << 5) | u16::from(*unit.get(1)? >> 3);
     match (unit.first()? >> 1) & 0x3F {
       32 => Some(SetRef::of(UnitKind::Vps, fixed(&mut bits, 4).ok()?)),
-      33 if layer == 0 => {
+      33 => {
         // sps_video_parameter_set_id.
         bits.skip(4).ok()?;
-        let sub_layers = fixed(&mut bits, 3).ok()?;
-        if sub_layers > 6 {
-          return None;
+        // sps_max_sub_layers_minus1, or sps_ext_or_max_sub_layers_minus1.
+        match fixed(&mut bits, 3).ok()? {
+          7 if layer == 0 => return None,
+          7 => {}
+          sub_layers => {
+            // sps_temporal_id_nesting_flag.
+            bits.skip(1).ok()?;
+            hevc_profile_tier_level(&mut bits, sub_layers).ok()?;
+          }
         }
-        // sps_temporal_id_nesting_flag.
-        bits.skip(1).ok()?;
-        hevc_profile_tier_level(&mut bits, sub_layers).ok()?;
         Some(SetRef::of(UnitKind::Sps, ue(&mut bits, 15).ok()?))
       }
       34 => Some(SetRef::of(UnitKind::Pps, ue(&mut bits, 63).ok()?)),
@@ -178,11 +197,13 @@ impl Vvcc<'_> {
   /// The parameter set the VVC NAL unit `unit` is: a VPS (type 14), its
   /// `vps_video_parameter_set_id` (7.3.2.3, 4 bits); an SPS (15), its
   /// `sps_seq_parameter_set_id` (7.3.2.4, 4 bits); a PPS (16), its
-  /// `pps_pic_parameter_set_id` (7.3.2.5, 6 bits). `None` of any other
-  /// unit, or of one that ends before its identifier.
+  /// `pps_pic_parameter_set_id` (7.3.2.5, 6 bits); or the decoding
+  /// capability information (13), which has no identifier: 0. `None` of any
+  /// other unit, or of one that ends before its identifier.
   pub fn set_of(unit: &[u8]) -> Option<SetRef> {
     let mut bits = payload(unit, 2).ok()?;
     match unit.get(1)? >> 3 {
+      13 => Some(SetRef::of(UnitKind::Dci, 0)),
       14 => Some(SetRef::of(UnitKind::Vps, fixed(&mut bits, 4).ok()?)),
       15 => Some(SetRef::of(UnitKind::Sps, fixed(&mut bits, 4).ok()?)),
       16 => Some(SetRef::of(UnitKind::Pps, fixed(&mut bits, 6).ok()?)),

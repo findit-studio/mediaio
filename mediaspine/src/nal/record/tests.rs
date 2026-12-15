@@ -6,7 +6,10 @@
 
 use std::{format, vec, vec::Vec};
 
-use super::{super::annexb, *};
+use super::{
+  super::{annexb, sets::SetCodec},
+  *,
+};
 
 /// The bytes a string of hexadecimal digits writes.
 fn hex(digits: &str) -> Vec<u8> {
@@ -94,11 +97,12 @@ impl Made<'_> {
     }
   }
 
-  fn holds(&self, unit: &[u8]) -> bool {
+  /// The units the record holds.
+  fn units(&self) -> Vec<&[u8]> {
     match self {
-      Self::Avcc(record) => record.holds(unit),
-      Self::Hvcc(record) => record.holds(unit),
-      Self::Vvcc(record) => record.holds(unit),
+      Self::Avcc(record) => record.units().collect(),
+      Self::Hvcc(record) => record.units().collect(),
+      Self::Vvcc(record) => record.units().collect(),
     }
   }
 
@@ -614,32 +618,38 @@ fn variants(config: &[u8], dropped: &[u8]) -> Vec<Vec<u8>> {
   ]
 }
 
-/// A record holds a unit exactly where it writes it behind its length: of
-/// every vector, each unit of its configuration, and each of those with a
-/// byte changed, which none holds.
+/// A record's units are those it writes, in the order it writes them, each
+/// behind its length, and no others: of every vector, and of its units in the
+/// reverse order with one no record keeps before them.
 ///
-/// PLANT: a unit held by its type alone; one held where it is a prefix of
-/// another.
+/// PLANT: the units in the configuration's order, not the record's; one left
+/// out that the record writes, or given that it does not.
 #[test]
-fn a_record_holds_the_units_it_writes_byte_for_byte() {
+fn a_records_units_are_those_it_writes_in_its_order() {
   for &(name, kind, config, _) in VECTORS {
     let config = hex(config);
-    let made = kind.of(&config).expect("a record");
-    let written = made.bytes();
-    let writes = |unit: &[u8]| {
-      let framed = [&(unit.len() as u16).to_be_bytes()[..], unit].concat();
-      written.windows(framed.len()).any(|window| window == framed)
+    let dropped: &[u8] = match kind {
+      Kind::Avcc => &[0x09, 0xF0],
+      Kind::Hvcc { .. } => &[0x46, 0x01, 0x50],
+      Kind::Vvcc { .. } => &[0x00, 0xA1, 0x18],
     };
-    for unit in annexb::units(&config) {
-      assert_eq!(made.holds(unit), writes(unit), "{name}");
-      let mut changed = unit.to_vec();
-      if let Some(last) = changed.last_mut() {
-        *last ^= 0x01;
-        assert!(!made.holds(&changed), "{name}: a byte changed");
+    let mut units: Vec<&[u8]> = annexb::units(&config).collect();
+    units.push(dropped);
+    units.reverse();
+    for config in [config.clone(), annex_b(&units)] {
+      let made = kind.of(&config).expect("a record");
+      let written = made.bytes();
+      let mut rest = &written[..];
+      for unit in made.units() {
+        let framed = [&(unit.len() as u16).to_be_bytes()[..], unit].concat();
+        let at = rest
+          .windows(framed.len())
+          .position(|window| window == framed)
+          .unwrap_or_else(|| panic!("{name}: {unit:02x?} in its order"));
+        rest = &rest[at + framed.len()..];
       }
-      if unit.len() > 2 {
-        assert!(!made.holds(&unit[..unit.len() - 1]), "{name}: cut short");
-      }
+      // Every unit of the vectors' is kept: they hold no other.
+      assert_eq!(made.units().len(), units.len() - 1, "{name}");
     }
   }
 }
@@ -666,7 +676,8 @@ fn a_vvcc_names_the_adaptation_parameter_sets_it_holds() {
         [aps, other],
         "{name}"
       );
-      assert!(made.holds(aps) && made.holds(other), "{name}");
+      let units: Vec<&[u8]> = made.units().collect();
+      assert!(units.contains(&aps) && units.contains(&other), "{name}");
     }
   }
 }
@@ -748,19 +759,18 @@ fn avc_sps(profile: u8, chroma: u32, luma: u32, chroma_depth: u32) -> Vec<u8> {
 
 const AVC_PPS: &[u8] = &[0x68, 0xCE, 0x3C, 0x80];
 
+/// A second SPS, of identifier 1, which ends past it: nothing after its
+/// identifier is read.
 #[test]
 fn avcc_reads_the_first_sps_alone() {
-  let config = annex_b(&[
-    &avc_sps(100, 2, 2, 1),
-    &[0x67, 0x64],
-    AVC_PPS,
-    &[0x6D, 0xAA],
-  ]);
+  const SECOND: &[u8] = &[0x67, 0x64, 0, 40, 0x50];
+  let config = annex_b(&[&avc_sps(100, 2, 2, 1), SECOND, AVC_PPS, &[0x6D, 0xAA]]);
   let record = Kind::Avcc.record(&config).expect("a record");
   let first = avc_sps(100, 2, 2, 1);
   let mut expected = vec![1, 100, 0, 31, 0xFF, 0xE2, 0, first.len() as u8];
   expected.extend_from_slice(&first);
-  expected.extend_from_slice(&[0, 2, 0x67, 0x64]);
+  expected.extend_from_slice(&[0, 5]);
+  expected.extend_from_slice(SECOND);
   expected.extend_from_slice(&[1, 0, 4]);
   expected.extend_from_slice(AVC_PPS);
   // 4:2:2, ten bits of luma and nine of chroma, and the SPS extension.
@@ -850,7 +860,8 @@ fn avcc_refuses_by_name() {
   );
 
   // A unit of the record's 16-bit length, and one byte past it.
-  let long = |len: usize| Kind::Avcc.record(&annex_b(&[&sized(&[0x67, 66, 0, 31], len), AVC_PPS]));
+  let long =
+    |len: usize| Kind::Avcc.record(&annex_b(&[&sized(&[0x67, 66, 0, 31, 0x80], len), AVC_PPS]));
   assert!(long(65_535).is_ok());
   assert_eq!(
     long(65_536),
@@ -927,7 +938,11 @@ fn avcc_refuses_a_header_by_its_field() {
       let mut units: Vec<Vec<u8>> = units.iter().map(|unit| unit.to_vec()).collect();
       units[at] = with(&units[at], first);
       let mut all: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
-      all.push(AVC_PPS);
+      // Beside the PPS altered, its like unaltered would be another of its
+      // identifier.
+      if kind == UnitKind::SpsExtension {
+        all.push(AVC_PPS);
+      }
       Kind::Avcc.record(&annex_b(&all))
     };
     let kept = units[at][0] & 0x1F;
@@ -1028,6 +1043,8 @@ enum Rate {
 /// What an HEVC SPS of the laws' writes.
 #[derive(Clone, Copy)]
 struct HevcSps {
+  /// Its `sps_seq_parameter_set_id`.
+  id: u32,
   sub_layers: u32,
   chroma: u32,
   luma: u32,
@@ -1045,6 +1062,7 @@ struct HevcSps {
 
 impl HevcSps {
   const PLAIN: Self = Self {
+    id: 0,
     sub_layers: 0,
     chroma: 1,
     luma: 0,
@@ -1064,7 +1082,7 @@ impl HevcSps {
       .u(u64::from(self.sub_layers), 3)
       .u(1, 1);
     syntax = hevc_ptl_of(syntax, self.sub_layers, self.flags)
-      .ue(0)
+      .ue(self.id)
       .ue(self.chroma);
     if self.chroma == 3 {
       syntax = syntax.u(0, 1);
@@ -1150,11 +1168,17 @@ impl HevcSps {
   }
 }
 
-/// An HEVC PPS, of tiles or of wavefronts (H.265, 7.3.2.3.1).
+/// An HEVC PPS of identifier 0, of tiles or of wavefronts.
 fn hevc_pps(tiles: bool, wavefronts: bool) -> Vec<u8> {
+  hevc_pps_of(0, 0, tiles, wavefronts)
+}
+
+/// An HEVC PPS of identifier `id` and of SPS `sps`, of tiles or of
+/// wavefronts (H.265, 7.3.2.3.1).
+fn hevc_pps_of(id: u32, sps: u32, tiles: bool, wavefronts: bool) -> Vec<u8> {
   let syntax = Syntax::default()
-    .ue(0)
-    .ue(0)
+    .ue(id)
+    .ue(sps)
     .u(0, 7)
     .ue(0)
     .ue(0)
@@ -1247,8 +1271,9 @@ fn hvcc_takes_the_standards_most_long_term_pictures() {
 fn hvcc_folds_the_segmentation_and_the_parallelism() {
   let record = |segmentations: &[Option<u32>], pps: &[(bool, bool)]| {
     let mut units = vec![hevc_vps(0)];
-    units.extend(segmentations.iter().map(|&segmentation| {
+    units.extend(segmentations.iter().zip(0..).map(|(&segmentation, id)| {
       HevcSps {
+        id,
         segmentation,
         ..HevcSps::PLAIN
       }
@@ -1257,7 +1282,8 @@ fn hvcc_folds_the_segmentation_and_the_parallelism() {
     units.extend(
       pps
         .iter()
-        .map(|&(tiles, wavefronts)| hevc_pps(tiles, wavefronts)),
+        .zip(0..)
+        .map(|(&(tiles, wavefronts), id)| hevc_pps_of(id, 0, tiles, wavefronts)),
     );
     let units: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
     let record = Kind::Hvcc { complete: true }
@@ -1283,8 +1309,9 @@ fn hvcc_folds_the_segmentation_and_the_parallelism() {
 
   let dropped = |segmentations: &[Option<u32>]| {
     let mut units = vec![hevc_vps(0), hevc_pps(true, false)];
-    units.extend(segmentations.iter().map(|&segmentation| {
+    units.extend(segmentations.iter().zip(0..).map(|(&segmentation, id)| {
       HevcSps {
+        id,
         segmentation,
         ..HevcSps::PLAIN
       }
@@ -1645,8 +1672,9 @@ fn hvcc_refuses_a_header_by_its_field() {
 /// sixteen bits there is past them, and sixteen bits before it is not.
 #[test]
 fn hvcc_holds_the_last_spss_bit_depths_to_its_field() {
-  let deep = |luma, chroma_depth| {
+  let deep = |id, luma, chroma_depth| {
     HevcSps {
+      id,
       luma,
       chroma_depth,
       ..HevcSps::PLAIN
@@ -1661,10 +1689,10 @@ fn hvcc_holds_the_last_spss_bit_depths_to_its_field() {
     kind: UnitKind::Sps,
     field: Field::BitDepth,
   });
-  assert_eq!(record(&[&deep(8, 0)]), past);
-  assert_eq!(record(&[&deep(0, 8)]), past);
-  assert_eq!(record(&[&deep(2, 2), &deep(8, 8)]), past);
-  let record = record(&[&deep(8, 8), &deep(4, 2)]).expect("a record");
+  assert_eq!(record(&[&deep(0, 8, 0)]), past);
+  assert_eq!(record(&[&deep(0, 0, 8)]), past);
+  assert_eq!(record(&[&deep(0, 2, 2), &deep(1, 8, 8)]), past);
+  let record = record(&[&deep(0, 8, 8), &deep(1, 4, 2)]).expect("a record");
   assert_eq!(record[17..19], [0xF8 | 4, 0xF8 | 2]);
 }
 
@@ -1789,6 +1817,8 @@ fn vvc_vps_of(levels: &[Option<u8>], gci: Option<Gci>, sub_profiles: &[u32]) -> 
 /// What a VVC SPS of the laws' writes.
 #[derive(Clone, Copy)]
 struct VvcSps {
+  /// Its `sps_seq_parameter_set_id`; it names no VPS.
+  id: u8,
   sub_layers: u32,
   /// Whether it writes a profile, tier and level.
   profile: bool,
@@ -1806,6 +1836,7 @@ struct VvcSps {
 
 impl VvcSps {
   const PLAIN: Self = Self {
+    id: 0,
     sub_layers: 0,
     profile: false,
     width: 64,
@@ -1819,7 +1850,8 @@ impl VvcSps {
   /// The SPS (H.266, 7.3.2.4), 4:2:0 in coding tree blocks of 128.
   fn unit(self) -> Vec<u8> {
     let mut syntax = Syntax::default()
-      .u(0, 8)
+      .u(u64::from(self.id), 4)
+      .u(0, 4)
       .u(u64::from(self.sub_layers), 3)
       .u(1, 2)
       .u(2, 2)
@@ -1844,7 +1876,9 @@ impl VvcSps {
   }
 }
 
-const VVC_PPS: &[u8] = &[0, 16 << 3 | 1, 0x80];
+/// A VVC PPS of identifier 0 and of SPS 0, which ends past the two (H.266,
+/// 7.3.2.5: six bits, then four).
+const VVC_PPS: &[u8] = &[0, 16 << 3 | 1, 0x00, 0x20];
 
 /// The `vvcC` of `units`, complete.
 fn vvcc_of(units: &[&[u8]]) -> Result<Vec<u8>, RecordError> {
@@ -1866,7 +1900,7 @@ fn vvcc_without_a_profile_writes_no_picture() {
   let record = vvcc_of(&[&sps, VVC_PPS]).expect("a record");
   let mut expected = vec![0xFE, 2, 0x80 | 15, 0, 1, 0, sps.len() as u8];
   expected.extend_from_slice(&sps);
-  expected.extend_from_slice(&[0x80 | 16, 0, 1, 0, 3]);
+  expected.extend_from_slice(&[0x80 | 16, 0, 1, 0, VVC_PPS.len() as u8]);
   expected.extend_from_slice(VVC_PPS);
   assert_eq!(record, expected);
 }
@@ -1899,16 +1933,20 @@ fn vvcc_holds_the_picture_and_the_bit_depth_to_their_fields() {
     ..profiled
   });
   let plain = sps(profiled);
+  let second = VvcSps { id: 1, ..profiled };
   assert_eq!(vvcc_of(&[&wide, VVC_PPS]), past(Field::PictureWidth));
   assert_eq!(vvcc_of(&[&tall, VVC_PPS]), past(Field::PictureHeight));
   assert_eq!(vvcc_of(&[&deep, VVC_PPS]), past(Field::BitDepth));
   // The largest picture is any SPS's; the bit depth the last one's.
   assert_eq!(
-    vvcc_of(&[&wide, &plain, VVC_PPS]),
+    vvcc_of(&[&wide, &sps(second), VVC_PPS]),
     past(Field::PictureWidth)
   );
-  assert_eq!(vvcc_of(&[&plain, &deep, VVC_PPS]), past(Field::BitDepth));
-  assert!(vvcc_of(&[&deep, &plain, VVC_PPS]).is_ok());
+  assert_eq!(
+    vvcc_of(&[&plain, &sps(VvcSps { depth: 8, ..second }), VVC_PPS]),
+    past(Field::BitDepth)
+  );
+  assert!(vvcc_of(&[&deep, &sps(second), VVC_PPS]).is_ok());
   // A profile, tier and level any unit writes: a VPS's, beside an SPS that
   // writes none.
   let bare = sps(VvcSps {
@@ -2165,6 +2203,7 @@ fn vvcc_holds_the_most_sub_profiles_as_ffmpeg_folds_them() {
   }
   .unit();
   let second = VvcSps {
+    id: 1,
     profile: true,
     sub_profiles: &[0x3333_3333],
     ..VvcSps::PLAIN
@@ -2175,12 +2214,12 @@ fn vvcc_holds_the_most_sub_profiles_as_ffmpeg_folds_them() {
     (
       true,
       "ff00115f01023380023333333300000000004000400000028f000200160079000d0233800211111111222222\
-       2200820411804000120079000d02338001333333330082041180409000010003008180",
+       2200820411804000120079100d0233800133333333008204118040900001000400810020",
     ),
     (
       false,
       "ff00115f01023380023333333300000000004000400000020f000200160079000d0233800211111111222222\
-       2200820411804000120079000d02338001333333330082041180401000010003008180",
+       2200820411804000120079100d0233800133333333008204118040100001000400810020",
     ),
   ] {
     let made = Kind::Vvcc { complete }.record(&config).expect("a record");
@@ -2763,6 +2802,325 @@ fn vvcc_refuses_a_header_by_its_field() {
   }
 }
 
+// ---------------------------------------------------------------------------
+//  The identifiers
+// ---------------------------------------------------------------------------
+
+/// A set of each kind the three codecs' records hold, of identifier `id` and
+/// of SPS or VPS `of`; `salt` tells two of one identifier apart past it.
+fn named_set(codec: SetCodec, kind: UnitKind, id: u32, of: u32, salt: u8) -> Vec<u8> {
+  use SetCodec::{Avc, Hevc, Vvc};
+  let salt = u64::from(salt);
+  match (codec, kind) {
+    (Avc, UnitKind::Sps) => unit(
+      &[0x67],
+      Syntax::default()
+        .u(66, 8)
+        .u(0, 8)
+        .u(31, 8)
+        .ue(id)
+        .u(salt, 8),
+    ),
+    (Avc, UnitKind::Pps) => unit(&[0x68], Syntax::default().ue(id).ue(of).u(salt, 8)),
+    (Avc, UnitKind::SpsExtension) => unit(&[0x6D], Syntax::default().ue(id).u(salt, 8)),
+    (Hevc, UnitKind::Vps) => {
+      let mut vps = hevc_vps(0);
+      vps[2] |= (id as u8) << 4;
+      vps.push(salt as u8 | 0x80);
+      vps
+    }
+    (Hevc, UnitKind::Sps) => {
+      let mut sps = HevcSps {
+        id,
+        ..HevcSps::PLAIN
+      }
+      .unit();
+      sps[2] |= (of as u8) << 4;
+      sps.push(salt as u8 | 0x80);
+      sps
+    }
+    (Hevc, UnitKind::Pps) => {
+      let mut pps = hevc_pps_of(id, of, false, false);
+      pps.push(salt as u8 | 0x80);
+      pps
+    }
+    (Vvc, UnitKind::Dci) => unit(&vvc_header(13), Syntax::default().u(salt, 8)),
+    (Vvc, UnitKind::Vps) => {
+      let mut vps = vvc_vps(&[]);
+      vps[2] = (id as u8) << 4 | vps[2] & 0x0F;
+      vps.push(salt as u8 | 0x80);
+      vps
+    }
+    (Vvc, UnitKind::Sps) => {
+      let mut sps = VvcSps::PLAIN.unit();
+      sps[2] = (id << 4 | of) as u8;
+      sps.push(salt as u8 | 0x80);
+      sps
+    }
+    (Vvc, UnitKind::Pps) => unit(
+      &vvc_header(16),
+      Syntax::default()
+        .u(u64::from(id), 6)
+        .u(u64::from(of), 4)
+        .u(salt, 8),
+    ),
+    (Vvc, UnitKind::PrefixAps) => unit(
+      &vvc_header(17),
+      Syntax::default()
+        .u(u64::from(of), 3)
+        .u(u64::from(id), 5)
+        .u(salt, 8),
+    ),
+    _ => panic!("{codec:?} holds no {kind}"),
+  }
+}
+
+/// The record of `units` under `codec`, of either completeness the same.
+fn record_under(codec: SetCodec, units: &[Vec<u8>]) -> Result<Vec<u8>, RecordError> {
+  let config = annex_b(&units.iter().map(Vec::as_slice).collect::<Vec<_>>());
+  let made = |complete| match codec {
+    SetCodec::Avc => Kind::Avcc.record(&config),
+    SetCodec::Hevc => Kind::Hvcc { complete }.record(&config),
+    SetCodec::Vvc => Kind::Vvcc { complete }.record(&config),
+  };
+  let (complete, incomplete) = (made(true), made(false));
+  assert_eq!(complete.as_ref().err(), incomplete.as_ref().err());
+  complete
+}
+
+/// A set of each kind `codec`'s record is of, each of `salt`, the PPS last.
+fn sets_of(codec: SetCodec, salt: u8) -> Vec<Vec<u8>> {
+  let set = |kind| {
+    // VVC's VPS 1: its SPS's 0 names none.
+    let vps = u32::from(codec == SetCodec::Vvc);
+    let (id, of) = match kind {
+      UnitKind::Vps => (vps, 0),
+      UnitKind::Sps => (0, vps),
+      _ => (0, 0),
+    };
+    named_set(codec, kind, id, of, salt)
+  };
+  match codec {
+    SetCodec::Avc => vec![set(UnitKind::Sps), set(UnitKind::Pps)],
+    _ => vec![set(UnitKind::Vps), set(UnitKind::Sps), set(UnitKind::Pps)],
+  }
+}
+
+/// **Two different units of one identifier make no record** (Codex final
+/// review of `bebd091`, 106 and 107; the coordinator's ruling): of each kind
+/// of parameter set, wherever the second lies among the others, by its name
+/// and its identifier; a unit that is the first's, byte for byte, is written
+/// again. Two APSs are of one key where their type and their identifier are
+/// both one, and one of a reserved type, which no decoder reads, conflicts
+/// with none.
+///
+/// PLANT: the last kept, unsaid; the APSs' type left out of their key; the
+/// same unit twice refused.
+#[test]
+fn two_different_units_of_one_identifier_make_no_record() {
+  for codec in [SetCodec::Avc, SetCodec::Hevc, SetCodec::Vvc] {
+    let sets = sets_of(codec, 1);
+    let others = sets_of(codec, 2);
+    let alone = record_under(codec, &sets).expect("a record");
+    for (at, set) in sets.iter().enumerate() {
+      let named = codec.set_of(set).expect("a set");
+      for place in 0..=sets.len() {
+        let mut two = sets.clone();
+        two.insert(place, others[at].clone());
+        assert_eq!(
+          record_under(codec, &two),
+          Err(RecordError::Conflicting {
+            kind: named.kind,
+            id: named.id
+          }),
+          "{codec:?}: {named} at {place}"
+        );
+        let mut same = sets.clone();
+        same.insert(place, set.clone());
+        let record = record_under(codec, &same).expect("a unit repeated whole");
+        assert_eq!(record.len(), alone.len() + 2 + set.len(), "{named}");
+      }
+    }
+  }
+  // H.264's SPS extension, of the SPS it extends.
+  let high = avc_sps(100, 1, 0, 0);
+  let extension = |salt| named_set(SetCodec::Avc, UnitKind::SpsExtension, 0, 0, salt);
+  let with = |units: &[Vec<u8>]| {
+    let sets = [high.clone(), AVC_PPS.to_vec()];
+    record_under(SetCodec::Avc, &[&sets[..], units].concat())
+  };
+  assert!(with(&[extension(1), extension(1)]).is_ok());
+  assert_eq!(
+    with(&[extension(1), extension(2)]),
+    Err(RecordError::Conflicting {
+      kind: UnitKind::SpsExtension,
+      id: 0
+    })
+  );
+  // VVC's APSs, by type and identifier.
+  let vvc = SetCodec::Vvc;
+  let aps = |params, id, salt| named_set(vvc, UnitKind::PrefixAps, id, params, salt);
+  let with = |units: &[Vec<u8>]| record_under(vvc, &[&sets_of(vvc, 1)[..], units].concat());
+  for params in 0..8 {
+    for id in [0, 7, 31] {
+      let conflict = if params <= 2 {
+        Err(RecordError::Conflicting {
+          kind: UnitKind::PrefixAps,
+          id: id as u8,
+        })
+      } else {
+        Ok(())
+      };
+      let two = with(&[aps(params, id, 1), aps(params, id, 2)]);
+      assert_eq!(two.map(|_| ()), conflict, "{params} {id}");
+      assert!(with(&[aps(params, id, 1), aps(params, id, 1)]).is_ok());
+      let apart = with(&[
+        aps(params, id, 1),
+        aps((params + 1) % 8, id, 2),
+        aps(params, 5, 2),
+      ]);
+      assert!(apart.is_ok(), "{params} {id}");
+    }
+  }
+}
+
+/// **A parameter set names one its record holds** (Codex final review of
+/// `bebd091`, 109; the coordinator's ruling): a PPS its SPS, HEVC's SPS its
+/// VPS, VVC's where it names one — 0 names none — and an H.264 SPS extension
+/// its SPS. Of one that names another, the record is refused by both names,
+/// whatever else it holds; each PPS is asked, not the first.
+///
+/// PLANT: the first PPS alone asked; HEVC's VPS not asked for; VVC's VPS 0
+/// asked for.
+#[test]
+fn a_parameter_set_names_one_its_record_holds() {
+  use UnitKind::{Pps, Sps, SpsExtension, Vps};
+  let set = |kind, id| SetRef { kind, id };
+  for codec in [SetCodec::Avc, SetCodec::Hevc, SetCodec::Vvc] {
+    let sets = sets_of(codec, 1);
+    let mut more = sets.clone();
+    more.push(named_set(codec, Pps, 3, 5, 1));
+    assert_eq!(
+      record_under(codec, &more),
+      Err(RecordError::Unresolved {
+        set: set(Pps, 3),
+        names: set(Sps, 5)
+      })
+    );
+    more.push(named_set(
+      codec,
+      Sps,
+      5,
+      u32::from(codec == SetCodec::Vvc),
+      1,
+    ));
+    assert!(record_under(codec, &more).is_ok(), "{codec:?}");
+  }
+  for (codec, vps) in [(SetCodec::Hevc, 0), (SetCodec::Vvc, 1)] {
+    // Beside another VPS; and beside none, of a record that is not complete.
+    let mut sets = sets_of(codec, 1);
+    sets[0] = named_set(codec, Vps, 4, 0, 1);
+    let unresolved = Err(RecordError::Unresolved {
+      set: set(Sps, 0),
+      names: set(Vps, vps),
+    });
+    assert_eq!(record_under(codec, &sets), unresolved);
+    let without = annex_b(&[&sets[1], &sets[2]]);
+    let kind = match codec {
+      SetCodec::Hevc => Kind::Hvcc { complete: false },
+      _ => Kind::Vvcc { complete: false },
+    };
+    assert_eq!(kind.record(&without), unresolved);
+  }
+  let none = [
+    named_set(SetCodec::Vvc, Sps, 0, 0, 1),
+    named_set(SetCodec::Vvc, Pps, 0, 0, 1),
+  ];
+  assert!(record_under(SetCodec::Vvc, &none).is_ok());
+  let extension = [
+    avc_sps(100, 1, 0, 0),
+    AVC_PPS.to_vec(),
+    named_set(SetCodec::Avc, SpsExtension, 2, 0, 1),
+  ];
+  assert_eq!(
+    record_under(SetCodec::Avc, &extension),
+    Err(RecordError::Unresolved {
+      set: set(SpsExtension, 2),
+      names: set(Sps, 2)
+    })
+  );
+}
+
+/// **Every parameter set of a record is read to its identifiers** (Codex
+/// final review of `bebd091`, 109; the coordinator's ruling), and no
+/// further: the review's PPS of its header alone, and each cut before its
+/// own identifier or before the one it names, or past its range, makes no
+/// record, though a whole one lies before it; one cut after them makes one.
+///
+/// PLANT: the review's, taken; the one a PPS names not read.
+#[test]
+fn every_parameter_set_of_a_record_is_read_to_its_identifiers() {
+  use SetCodec::{Avc, Hevc, Vvc};
+  use UnitKind::{Pps, PrefixAps, Sps};
+  let unidentified = |kind| Err(RecordError::Unidentified(kind));
+  for (codec, kind, unit, made) in [
+    (Avc, Pps, &[0x68][..], unidentified(Pps)),
+    // pic_parameter_set_id 256; of PPS 1, seq_parameter_set_id cut, and 32.
+    (Avc, Pps, &[0x68, 0x00, 0x80, 0x80], unidentified(Pps)),
+    (Avc, Pps, &[0x68, 0x40], unidentified(Pps)),
+    (Avc, Pps, &[0x68, 0x40, 0x86], unidentified(Pps)),
+    (Avc, Pps, &[0x68, 0x58], Ok(())),
+    // A second SPS cut before its identifier, and after it.
+    (Avc, Sps, &[0x67, 66, 0, 31], unidentified(Sps)),
+    (Avc, Sps, &[0x67, 66, 0, 31, 0x50], Ok(())),
+    // HEVC's is read past them, to its parallelism.
+    (Hevc, Pps, &[0x44, 1], Err(RecordError::Truncated(Pps))),
+    (
+      Hevc,
+      Pps,
+      &[0x44, 1, 0x40],
+      Err(RecordError::Truncated(Pps)),
+    ),
+    (Vvc, Pps, &[0, 0x81], unidentified(Pps)),
+    (Vvc, Pps, &[0, 0x81, 0x04], unidentified(Pps)),
+    (Vvc, Pps, &[0, 0x81, 0x04, 0x20], Ok(())),
+    (Vvc, PrefixAps, &[0, 0x89], unidentified(PrefixAps)),
+    (Vvc, PrefixAps, &[0, 0x89, 0x07], Ok(())),
+  ] {
+    let mut sets = sets_of(codec, 1);
+    sets.push(unit.to_vec());
+    let record = record_under(codec, &sets).map(|_| ());
+    assert_eq!(record, made, "{codec:?} {kind} {unit:02x?}");
+  }
+}
+
+/// What a record leaves out or a decoder does not read of it is said: an
+/// H.264 configuration's SEI units, which `avcC` has no place for, and a
+/// VVC one's prefix SEI units, which FFmpeg's decoder reads of packets
+/// alone (Codex final review of `bebd091`, 108).
+///
+/// PLANT: either said of every configuration, or of none.
+#[test]
+fn a_configurations_sei_is_said_where_it_is_not_handed_back() {
+  let avc = |units: &[&[u8]]| {
+    let config = annex_b(&[&[&avc_sps(66, 0, 0, 0)[..], AVC_PPS], units].concat());
+    Avcc::of(&config).expect("a record").sei_dropped()
+  };
+  assert!(!avc(&[]));
+  assert!(!avc(&[&[0x09, 0xF0]]));
+  assert!(avc(&[&[0x06, 0x05, 0x01, 0x80]]));
+  let vvc = |units: &[&[u8]]| {
+    let config = annex_b(&[&[&VvcSps::PLAIN.unit()[..], VVC_PPS], units].concat());
+    Vvcc::of(&config, true).expect("a record").holds_sei()
+  };
+  assert!(!vvc(&[]));
+  assert!(!vvc(&[
+    &[0, 17 << 3 | 1, 0x07, 0x80],
+    &[0, 20 << 3 | 1, 0x80]
+  ]));
+  assert!(vvc(&[&[0, 23 << 3 | 1, 0x90, 0x80]]));
+}
+
 /// Each refusal says what it refuses.
 #[test]
 fn a_refusal_is_displayed_by_its_name() {
@@ -2819,6 +3177,26 @@ fn a_refusal_is_displayed_by_its_name() {
       "the configuration holds a NAL unit of type 24, which the record holds no array of",
     ),
     (RecordError::Headerless, "a NAL unit ends inside its header"),
+    (
+      RecordError::Unidentified(UnitKind::Pps),
+      "a picture parameter set ends or breaks its syntax before the identifiers it is found by",
+    ),
+    (
+      RecordError::Conflicting { kind: sps, id: 3 },
+      "the configuration holds two sequence parameter sets of the identifier 3 and different \
+       content",
+    ),
+    (
+      RecordError::Unresolved {
+        set: SetRef {
+          kind: UnitKind::Pps,
+          id: 1,
+        },
+        names: SetRef { kind: sps, id: 2 },
+      },
+      "the picture parameter set 1 names the sequence parameter set 2, which the configuration \
+       does not hold",
+    ),
     (
       RecordError::Multilayer(UnitKind::Vps),
       "a video parameter set of more than one layer, whose output layer sets this record does \
@@ -2962,11 +3340,17 @@ fn an_hevc_unit_names_its_set() {
   assert_eq!(Hvcc::set_of(&sps), set(UnitKind::Sps, 5));
   assert_eq!(Hvcc::named_by(&sps), Ok(set(UnitKind::Vps, 3)));
   assert_eq!(Hvcc::set_of(&HevcSps::PLAIN.unit()), set(UnitKind::Sps, 0));
-  // An SPS of a layer above the base is of another syntax; of more
-  // sub-layers than H.265 allows, none.
+  // An SPS of a layer above the base, of the same syntax, and of the one it
+  // has where its sub-layers' field is 7: its identifier with no profile,
+  // tier or level before it. Of the base, 7 is past the most H.265 allows.
   let mut upper = HevcSps::PLAIN.unit();
   upper[..2].copy_from_slice(&hevc_header(33, 1));
-  assert_eq!(Hvcc::set_of(&upper), None);
+  assert_eq!(Hvcc::set_of(&upper), set(UnitKind::Sps, 0));
+  let extended = Syntax::default().u(2, 4).u(7, 3).ue(6).u(0, 8);
+  let upper = unit(&hevc_header(33, 1), extended.clone());
+  assert_eq!(Hvcc::set_of(&upper), set(UnitKind::Sps, 6));
+  assert_eq!(Hvcc::named_by(&upper), Ok(set(UnitKind::Vps, 2)));
+  assert_eq!(Hvcc::set_of(&unit(&hevc_header(33, 0), extended)), None);
   let seven = unit(
     &hevc_header(33, 0),
     Syntax::default().u(0, 4).u(7, 3).u(1, 1),

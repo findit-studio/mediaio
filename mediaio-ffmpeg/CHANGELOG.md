@@ -30,8 +30,13 @@ crate moves only when it changes.
   them: a refused allocation is `Ffmpeg(ENOMEM)` and the stream holds
   what it held. A writer that does not fill its room is answered
   `Ffmpeg(Bug)`, the packet never built, the stream untouched.
-  `StreamCodec::with_extradata` and `into_extradata` keep a stream's
-  parameters as its caller stated them beside the form the stream holds.
+  `StreamSpec::without_extradata` adds a stream with none, for the caller
+  that writes it so, and `Output::stream_codec_stated` answers the stream's
+  parameters with the extradata its caller stated in place of the form the
+  stream holds: libavformat never holds the configuration a record is made
+  of. `add_stream` allocates a stream's extradata once, as the stream's,
+  where it copied the ticket's twice, and once more where its caller
+  replaced it. `StreamCodec::into_extradata` hands back what it holds.
 - **The tap on the write crossing** (hidden, for the muxer's write audit,
   findit-studio/mediaio#95): `writer_guard::SinkTap`, handed every run of
   bytes the caller's sink takes, at libavformat's offset, in the order the

@@ -110,18 +110,37 @@ Its versions are its own: they do not move with the rest of the family's.
   so (`Vvcc::dropped_units`), and an HEVC `min_spatial_segmentation_idc`
   of 4096 written as none is said so too (`Hvcc::segmentation_dropped`).
   `UnitKind::Dci` and `UnitKind::PrefixAps` name the new kinds.
-  `Avcc::holds`, `Hvcc::holds` and `Vvcc::holds` say whether a record holds
-  a unit byte for byte, and `Vvcc::adaptation_parameter_sets` yields the
-  APSs it holds; none of them allocates. `Avcc::set_of`, `Hvcc::set_of`
+  `Avcc::units`, `Hvcc::units` and `Vvcc::units` yield the units a record
+  holds, in its order, and `Vvcc::adaptation_parameter_sets` its APSs; none
+  of them allocates. `Avcc::set_of`, `Hvcc::set_of`
   and `Vvcc::set_of` say which parameter set a unit is — its kind and
   identifier, a `SetRef` — and `Avcc::named_by`, `Hvcc::named_by` and
   `Vvcc::named_by` which one it names: a slice's or a picture header's
   PPS, a PPS's SPS, an SPS's VPS, each identifier read in place before any
   field that depends on another parameter set, emulation prevention
   dropped, nothing allocated; a unit that breaks before its name is
-  `Unreadable`. A muxer that holds a description's sets can so tell
-  whether a packet carries every set its pictures read (Claude's review
-  of 9672356, 25).
+  `Unreadable` (Claude's review of 9672356, 25). Every set of a record is
+  read so far (the Codex final review of bebd091): one that ends before its
+  identifiers is refused (`RecordError::Unidentified`), as are two contents
+  of one identifier, or of one APS's type and identifier
+  (`RecordError::Conflicting`), and a set that names one the configuration
+  does not hold (`RecordError::Unresolved`); a unit repeated whole is
+  taken, and nothing deeper is checked. `Avcc::sei_dropped` and
+  `Vvcc::holds_sei` say of an SEI unit that a decoder is handed from no
+  part of the record.
+- **`nal::sets`: which parameter sets a decoder holds at each packet** (the
+  Codex final review of bebd091, findit-studio/mediaio#94). `HeldSets` is
+  the state a writer of H.264, HEVC or VVC keeps of a track: by the rules
+  of FFmpeg's decoders, which sets and APSs one that reads the file from
+  its start holds, and one that starts at this random access point, under a
+  description that every reader is handed, that only one reading on is, or
+  that none is (`Route`, `Readers`). `judge` answers a packet with what it
+  may be written as — its length, the record's APSs to copy before it,
+  whether a decoder that starts there lacks a set or an APS, or may
+  (`Judgment`) — or why it may not be
+  (`Refusal`: `Changed`, `Unheld`, `Held`); `written` and `refused` take
+  what became of it. It performs no I/O, holds no set's bytes but 128 bits
+  of each (SipHash-2-4), is of one size, some 27 KB, and allocates nothing.
 - **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
   as libavformat's splitter does (`nal_parse_units`), and
   `length_prefixed_len` and `write_length_prefixed` rewrite them behind

@@ -1,8 +1,10 @@
 //! VVC's `VvcDecoderConfigurationRecord`.
 
 use super::{
-  super::annexb, Fed, Field, Frame, Group, Put, RecordError, ShortBuffer, Sink, Stop, UnitKind,
+  super::{annexb, sets::SetCodec},
+  Fed, Field, Frame, Group, Put, RecordError, ShortBuffer, Sink, Stop, UnitKind,
   bits::Bits,
+  identified,
 };
 
 /// The NAL unit types the record keeps, in its arrays' order, and the kind
@@ -28,6 +30,7 @@ const OPI: usize = 1;
 const VPS: usize = 2;
 const SPS: usize = 3;
 const PPS: usize = 4;
+const PREFIX_SEI: usize = 6;
 
 /// The types of the units of no decoding process — an access unit
 /// delimiter, an end of sequence, an end of bitstream, filler data (H.266,
@@ -341,6 +344,17 @@ fn header(first: u8, second: u8, index: usize) -> Result<(), Field> {
 /// constraint information and no sub-layer level, which is what VVenC
 /// writes by default.
 ///
+/// **What FFmpeg's stream-copy filter does not read.** FFmpeg's decoder
+/// reads the record this makes, and its `vvc_mp4toannexb` — which its
+/// MPEG-TS and raw VVC writers put before a track copied out of MP4,
+/// Matroska or FLV (`mpegtsenc.c` 2321; `rawenc.c` 416) — not every one. Two
+/// it cannot, and the record is written as 14496-15 has it all the same:
+/// one that holds a sub-layer's level, above; and one that holds a prefix
+/// APS, whose array 14496-15 allows (11.2.4.2.3), and which the filter,
+/// knowing the types 12 to 16, 23 and 24 alone, refuses whole, `Invalid NAL
+/// unit type in extradata: 17` (`vvc_mp4toannexb.c` 148–155): no packet of
+/// the copy is written.
+///
 /// # The standard's reading, where it is not FFmpeg's
 ///
 /// Where FFmpeg's writer reads a parameter set otherwise than H.266 writes
@@ -404,7 +418,12 @@ impl<'a> Vvcc<'a> {
   /// tier and level — the picture's size and the bit depth are written
   /// with it, and not without — a picture past 65 535 samples in any SPS,
   /// or a bit depth of sixteen in the last, which the record's fields do
-  /// not hold ([`RecordError::Unrepresentable`]).
+  /// not hold ([`RecordError::Unrepresentable`]); a parameter set or an APS
+  /// that ends before its identifiers ([`RecordError::Unidentified`]); two
+  /// parameter sets of one kind and identifier, or two APSs of one type and
+  /// identifier, that differ ([`RecordError::Conflicting`]); and a PPS that
+  /// names an SPS, or an SPS that names a VPS, the configuration does not
+  /// hold ([`RecordError::Unresolved`]).
   pub fn of(config: &'a [u8], complete: bool) -> Result<Self, RecordError> {
     if !annexb::opens_on_start_code(config) {
       return Err(RecordError::NotAnnexB);
@@ -476,6 +495,10 @@ impl<'a> Vvcc<'a> {
         });
       }
     }
+    identified::check(
+      SetCodec::Vvc,
+      annexb::units(config).filter_map(|unit| Some((ARRAYS[array(unit)?].1, unit))),
+    )?;
     Ok(record)
   }
 
@@ -799,15 +822,15 @@ impl<'a> Vvcc<'a> {
     // arrays its type, and its count but the decoding capability and
     // operating point information's: 1 102 bytes.
     let frame = |record: &Self| Frame::<1102>::of(|frame| record.put(frame));
-    frame(self).as_bytes() == frame(other).as_bytes() && self.kept().eq(other.kept())
+    frame(self).as_bytes() == frame(other).as_bytes() && self.units().eq(other.units())
   }
 
-  /// Whether the record holds `unit` — a NAL unit as [`annexb::units`]
-  /// reads it of a packet, its start code and trailing zeros left out —
-  /// byte for byte: for the caller that judges a parameter set a sample
-  /// carries against the sample entry's. Nothing is allocated.
-  pub fn holds(&self, unit: &[u8]) -> bool {
-    self.kept().any(|kept| kept == unit)
+  /// Whether the record holds a prefix SEI unit (type 23), which 14496-15
+  /// allows it and FFmpeg's decoder does not read there: its record is read
+  /// for the parameter sets alone (`vvc/dec.c` 1280–1284), a picture's SEI of
+  /// its packet (744). For the caller to say so. Nothing is allocated.
+  pub fn holds_sei(&self) -> bool {
+    self.groups[PREFIX_SEI].count > 0
   }
 
   /// The prefix APSs the record holds (type 17), in its order: for the
@@ -816,13 +839,13 @@ impl<'a> Vvcc<'a> {
   /// writes them in band too. Nothing is allocated.
   pub fn adaptation_parameter_sets(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
     self
-      .kept()
+      .units()
       .filter(|unit| unit.get(1).is_some_and(|&second| second >> 3 == 17))
   }
 
   /// The units the record holds, in its order: an array's after the one
-  /// before it.
-  fn kept(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+  /// before it. Nothing is allocated.
+  pub fn units(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
     (0..ARRAYS.len()).flat_map(move |index| {
       annexb::units(self.config).filter(move |unit| array(unit) == Some(index))
     })
