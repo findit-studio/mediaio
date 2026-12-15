@@ -350,6 +350,10 @@ pub struct CodecTicket {
   /// What [`Self::rebuild`] will ask FFmpeg's allocator for — see
   /// [`Self::footprint_bytes`].
   footprint_bytes: usize,
+  /// Whether the stream this was mirrored from declared a content key —
+  /// see [`Self::content_key`]. No field of `AVCodecParameters`: a fact
+  /// of the stream beside them, which [`Self::rebuild`] does not write.
+  content_key: bool,
 }
 
 impl CodecTicket {
@@ -490,6 +494,9 @@ impl CodecTicket {
         seek_preroll: (*par).seek_preroll,
         alpha_mode: read_unaligned(addr_of!((*par).alpha_mode).cast::<i32>()),
         footprint_bytes,
+        // The parameters hold no such fact; the stream's metadata does,
+        // and only the road that read a stream can state it.
+        content_key: false,
       }
     };
     Ok(ticket)
@@ -865,6 +872,60 @@ impl CodecTicket {
   pub const fn alpha_mode(&self) -> i32 {
     self.alpha_mode
   }
+  /// Whether the stream declared a content key at its open: FFmpeg's one
+  /// signal of protection that comes by stream and with no mark on any
+  /// packet.
+  ///
+  /// The FFmpeg demuxer's rows set it where the stream's metadata holds
+  /// `enc_key_id`, the name libavformat's Matroska demuxer gives a
+  /// track's `ContentEncKeyID` (`libavformat/matroskadec.c` 2062–2076 and
+  /// 3274–3277 in FFmpeg 9.0.1). That demuxer takes no key and decodes
+  /// only a compression, so every block of such a track reaches a caller
+  /// as the file stores it — under WebM's convention a signal byte, an
+  /// initialization vector and ciphertext — in packets with the track's
+  /// own codec, sizes and times and no side data to tell them from clear
+  /// ones. A writer that copies payloads has this and nothing else to
+  /// refuse the track by.
+  ///
+  /// **It says the stream names a key. It does not say a payload is
+  /// ciphertext**, and three tracks whose blocks are stored clear carry
+  /// it as well:
+  ///
+  /// - a track whose encoding is of another kind than encryption with a
+  ///   key id beside it — a signed one: the demuxer exports the key id of
+  ///   any encoding that is not a compression, and reads no algorithm;
+  /// - a track whose encryption is scoped to its `CodecPrivate` alone
+  ///   (`ContentEncodingScope` 2, RFC 9559 §5.1.4.1.31.2);
+  /// - a track of any container with no encoding at all and a tag of that
+  ///   name, in any case: `av_dict_get` compares keys without regard to
+  ///   it.
+  ///
+  /// Nor is `false` a proof of plaintext. The other protections FFmpeg
+  /// signals are not carried here, because each stays on a stream FFmpeg
+  /// has decrypted: MOV's `encv` sample entry and its `pssh`, in the
+  /// coded side data. There the evidence is by packet — the
+  /// `AV_PKT_DATA_ENCRYPTION_INFO` entry libavformat attaches to exactly
+  /// the samples it leaves encrypted — and a protection FFmpeg signals
+  /// nowhere passes unmarked.
+  ///
+  /// `false` for a ticket mirrored from bare parameters
+  /// ([`Self::mirror`]), which state no such thing. [`Self::rebuild`]
+  /// does not read it: it is no codec parameter, and a decoder opened
+  /// from the rebuilt parameters is the same decoder either way.
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  pub const fn content_key(&self) -> bool {
+    self.content_key
+  }
+  /// The ticket, stating whether its stream declared a content key
+  /// ([`Self::content_key`]). For the road that read the stream — and for
+  /// a caller who decrypts a track itself and offers its samples as
+  /// clear: the ticket it builds is its claim that they are, as for
+  /// every field it sets.
+  #[must_use]
+  pub const fn with_content_key(mut self, declared: bool) -> Self {
+    self.content_key = declared;
+    self
+  }
 }
 
 impl core::fmt::Debug for CodecTicket {
@@ -888,6 +949,7 @@ impl core::fmt::Debug for CodecTicket {
       .field("extradata_len", &self.extradata.len())
       .field("coded_side_data", &self.coded_side_data.len())
       .field("footprint_bytes", &self.footprint_bytes)
+      .field("content_key", &self.content_key)
       .finish_non_exhaustive()
   }
 }
@@ -1390,6 +1452,9 @@ unsafe fn write_channel_layout(
   }
   Ok(())
 }
+
+mod agreement;
+pub use agreement::{LayoutAgreement, layout_agreement};
 
 #[cfg(test)]
 mod tests;

@@ -108,7 +108,10 @@ pub use resampler::{
   UnsupportedChannelCount as UnsupportedSpecChannelCount,
 };
 pub use sample_format::SampleFormat;
-pub use ticket::{ChannelLayoutTicket, CodecTicket, CustomChannel, DolbyVisionConfig, Ratio};
+pub use ticket::{
+  ChannelLayoutTicket, CodecTicket, CustomChannel, DolbyVisionConfig, LayoutAgreement, Ratio,
+  layout_agreement,
+};
 pub use view::FfmpegBuffer;
 
 /// The resampler, on the **view** lane — planes shared out of its own

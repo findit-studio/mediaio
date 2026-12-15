@@ -1,0 +1,158 @@
+"""Writes the content-key fixtures beside this file. See README.md.
+
+Usage: python3 make.py
+
+Needs `openssl` (AES-128-CTR, for the ciphertext) and the `ffmpeg` tool
+(for `tag-only.mka`, which is `clear.mka` copied with a stream tag) on
+the PATH. Everything else is the EBML written out below, element by
+element (RFC 8794, RFC 9559).
+"""
+
+from hashlib import sha256
+from pathlib import Path
+from subprocess import run
+import struct
+
+HERE = Path(__file__).resolve().parent
+
+# 240 samples of 24-bit little-endian mono at 48 kHz, 5 ms: sample i is
+# 257 * i, a ramp no cipher would leave standing.
+PLAIN = b"".join((257 * i).to_bytes(3, "little") for i in range(240))
+
+KEY = bytes(range(0x00, 0x10))
+KEY_ID = bytes(range(0x10, 0x20))
+IV = bytes(range(0x01, 0x09))
+
+
+def element(tag, data):
+    """One EBML element: its id, its size as the shortest vint, its data."""
+    if isinstance(data, int):
+        data = data.to_bytes(max(1, (data.bit_length() + 7) // 8), "big")
+    width = 1
+    while len(data) >= (1 << (7 * width)) - 1:
+        width += 1
+    size = ((1 << (7 * width)) | len(data)).to_bytes(width, "big")
+    return bytes.fromhex(tag) + size + data
+
+
+def master(tag, *children):
+    return element(tag, b"".join(children))
+
+
+def aes_ctr(key, iv, data):
+    """AES-128 in counter mode, the counter block the 8-byte IV and 8 zeros."""
+    done = run(
+        ["openssl", "enc", "-aes-128-ctr", "-K", key.hex(), "-iv", (iv + bytes(8)).hex()],
+        input=data, capture_output=True, check=True,
+    )
+    return done.stdout
+
+
+HEAD = master(
+    "1a45dfa3",                      # EBML
+    element("4286", 1),              # EBMLVersion
+    element("42f7", 1),              # EBMLReadVersion
+    element("42f2", 4),              # EBMLMaxIDLength
+    element("42f3", 8),              # EBMLMaxSizeLength
+    element("4282", b"matroska"),    # DocType
+    element("4287", 4),              # DocTypeVersion
+    element("4285", 2),              # DocTypeReadVersion
+)
+INFO = master(
+    "1549a966",                      # Info
+    element("2ad7b1", 1_000_000),    # TimestampScale: 1 ms
+    element("4d80", b"mediaio"),     # MuxingApp
+    element("5741", b"mediaio"),     # WritingApp
+)
+AUDIO = master(
+    "e1",                            # Audio
+    element("b5", struct.pack(">d", 48000.0)),  # SamplingFrequency
+    element("9f", 1),                # Channels
+    element("6264", 24),             # BitDepth
+)
+
+
+def encodings(scope, encryption):
+    """ContentEncodings of one encoding, an encryption, over `scope`."""
+    return master(
+        "6d80",                      # ContentEncodings
+        master(
+            "6240",                  # ContentEncoding
+            element("5031", 0),      # ContentEncodingOrder
+            element("5032", scope),  # ContentEncodingScope: 1 blocks, 2 CodecPrivate
+            element("5033", 1),      # ContentEncodingType: 1, encryption
+            master("5035", *encryption),  # ContentEncryption
+        ),
+    )
+
+
+AES = [
+    element("47e1", 5),              # ContentEncAlgo: 5, AES
+    element("47e2", KEY_ID),         # ContentEncKeyID
+    master("47e7", element("47e8", 1)),  # ContentEncAESSettings: cipher mode 1, CTR
+]
+# No cipher at all: ContentEncAlgo 0, "not encrypted", with a key id, and
+# the signature elements earlier Matroska versions defined (now
+# deprecated, RFC 9559 Appendix A.36-A.39), which libavformat skips.
+SIGNED = [
+    element("47e1", 0),              # ContentEncAlgo: 0, not encrypted
+    element("47e2", KEY_ID),         # ContentEncKeyID
+    element("47e5", 1),              # ContentSigAlgo: 1, RSA
+    element("47e6", 1),              # ContentSigHashAlgo: 1, SHA1-160
+    element("47e4", KEY_ID),         # ContentSigKeyID
+    element("47e3", bytes(range(0x40, 0x60))),  # ContentSignature
+]
+
+
+def matroska(block, *track_extra):
+    """A file of one PCM track and one cluster of one SimpleBlock."""
+    track = master(
+        "ae",                        # TrackEntry
+        element("d7", 1),            # TrackNumber
+        element("73c5", 1),          # TrackUID
+        element("83", 2),            # TrackType: audio
+        element("86", b"A_PCM/INT/LIT"),  # CodecID
+        AUDIO,
+        *track_extra,
+    )
+    cluster = master(
+        "1f43b675",                  # Cluster
+        element("e7", 0),            # Timestamp
+        # SimpleBlock: track 1, timestamp 0, keyframe.
+        element("a3", bytes.fromhex("81000080") + block),
+    )
+    return HEAD + master("18538067", INFO, master("1654ae6b", track), cluster)
+
+
+FILES = {
+    # The clear twin: no ContentEncodings.
+    "clear.mka": matroska(PLAIN),
+    # Every block encrypted, under WebM's convention: a signal byte (1,
+    # encrypted), the 8-byte IV, the ciphertext.
+    "encrypted.mka": matroska(b"\x01" + IV + aes_ctr(KEY, IV, PLAIN), encodings(1, AES)),
+    # The encryption scoped to the CodecPrivate alone: the blocks clear.
+    "scope2.mka": matroska(
+        PLAIN,
+        element("63a2", b"\x01" + IV + aes_ctr(KEY, IV, b"private data")),  # CodecPrivate
+        encodings(2, AES),
+    ),
+    # An encoding of the encryption type that encrypts nothing: signed.
+    "signed.mka": matroska(PLAIN, encodings(1, SIGNED)),
+}
+
+for name, data in FILES.items():
+    (HERE / name).write_bytes(data)
+
+# No encoding at all, and a tag of that name: `clear.mka` copied by the
+# FFmpeg tool, whose Matroska writer spells the tag in capitals.
+run(
+    ["ffmpeg", "-v", "error", "-y", "-i", str(HERE / "clear.mka"), "-c", "copy",
+     "-fflags", "+bitexact", "-metadata:s:a:0", "enc_key_id=tag-only",
+     str(HERE / "tag-only.mka")],
+    check=True,
+)
+
+print(f"plain  {len(PLAIN):5}  {sha256(PLAIN).hexdigest()}")
+for name in [*FILES, "tag-only.mka"]:
+    data = (HERE / name).read_bytes()
+    print(f"{name:14} {len(data):5}  {sha256(data).hexdigest()}")

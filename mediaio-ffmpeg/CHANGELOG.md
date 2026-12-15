@@ -155,6 +155,27 @@ crate moves only when it changes.
   subsampling and its first component's depth — or `None` where it keeps
   no descriptor for the integer asked, any integer a valid question
   (`av_pix_fmt_desc_get`).
+- **`CodecTicket::content_key`: whether the stream declared a content
+  key**, with the builder `CodecTicket::with_content_key`. The FFmpeg
+  demuxer's rows state it where the stream's metadata holds `enc_key_id`
+  — libavformat's name for a Matroska track's `ContentEncKeyID`, whose
+  blocks it hands out as the file stores them, in packets nothing tells
+  from clear ones. It says the stream names a key and not that a payload
+  is ciphertext: a signed track, a track whose encryption is scoped to
+  its `CodecPrivate` and a track with a tag of that name carry it with
+  clear blocks. `CodecTicket::mirror` leaves it `false` and
+  `CodecTicket::rebuild` does not read it; no muxer of this release
+  reads it either.
+- **`ticket::layout_agreement`: whether everything a track states of its
+  channel layout is one layout** — the ticket's (`ChannelLayoutTicket`)
+  and the portable `ChannelLayoutDescription`, both borrowed, answered as
+  a `LayoutAgreement`: `Contradiction`, `BeyondCount` or `CountAlone`. It
+  reads the structures (no order, native, ambisonic, custom), the 43
+  closed names in FFmpeg's spelling and the family's, the rendering
+  "N channels" and other text, and holds two layouts equal by
+  `av_channel_layout_compare`'s rule; a part that makes no layout is a
+  contradiction. It allocates nothing and renders nothing. The name table
+  is pinned against `av_channel_layout_from_string` by the tests.
 
 ### Changed
 

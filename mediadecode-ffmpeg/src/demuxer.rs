@@ -2678,13 +2678,23 @@ fn build_tracks<C: crate::FfmpegCarrier + crate::CarrierOps>(
         std::ptr::null_mut(),
       )
     };
+    // The one protection FFmpeg signals by stream, with no mark on any
+    // packet, for the writer the ticket reaches: a writer that copies
+    // payloads has nothing else to know such a track by
+    // (`CodecTicket::content_key`). The same reading that ends this
+    // demuxer's own ([`declares_content_key`]).
+    //
+    // SAFETY: `stream` keeps the `AVStream` — and so its metadata
+    // dictionary — live for the call, which reads it and keeps no borrow.
+    let content_key = unsafe { declares_content_key((*stream.as_ptr()).metadata) };
     let ticket = crate::ticket::CodecTicket::mirror_with(
       &parameters,
       index,
       limits.max_codec_parameter_bytes(),
       extradata_policy,
     )?
-    .with_sample_aspect_ratio(crate::ticket::Ratio::new(guess.num, guess.den));
+    .with_sample_aspect_ratio(crate::ticket::Ratio::new(guess.num, guess.den))
+    .with_content_key(content_key);
     let extra = TrackExtra::new(index as i32, ticket)
       .with_disposition(disposition)
       .with_start_time((raw_start != AV_NOPTS_VALUE).then_some(raw_start))
@@ -3576,6 +3586,30 @@ const ENCRYPTED_SIDE_DATA: &[AVPacketSideDataType] = &[
   AVPacketSideDataType::AV_PKT_DATA_ENCRYPTION_INIT_INFO,
 ];
 
+/// Whether a stream's `metadata` holds `enc_key_id`: the name
+/// `matroska` gives a track's content key (`libavformat/matroskadec.c`
+/// 2062–2076, 3274–3277 in FFmpeg 9.0.1), and the one signal of
+/// [`encrypted_at_open`] that the row's ticket carries to a writer
+/// (`CodecTicket::content_key`). Read once, here, for both: the reading
+/// this demuxer ends and the fact it hands on cannot then differ.
+///
+/// The key is found as `av_dict_get` finds it, without regard to case,
+/// and a value of any kind counts — one with no terminator within
+/// [`METADATA_VALUE_MAX_BYTES`] among them: the question is whether the
+/// stream names a key, not what the key is.
+///
+/// # Safety
+///
+/// `metadata` is null or a live `AVDictionary` for the call.
+unsafe fn declares_content_key(metadata: *const AVDictionary) -> bool {
+  // SAFETY: the caller's contract; the borrow `metadata_value` answers is
+  // dropped before this returns.
+  !matches!(
+    unsafe { metadata_value(metadata, c"enc_key_id") },
+    MetadataValue::Absent
+  )
+}
+
 /// Whether `stream` is one FFmpeg names encrypted at the open, before any
 /// of its packets is read: **its payloads may be ciphertext with no packet
 /// side data to say so**, so its bitstream is never read, from its first
@@ -3605,12 +3639,8 @@ unsafe fn encrypted_at_open(stream: *const AVStream) -> bool {
   /// `MKTAG('e','n','c','v')` spells a four-cc: its first byte lowest.
   const PROTECTED_VIDEO_ENTRY: u32 = u32::from_le_bytes(*b"encv");
   // SAFETY: the caller's contract; `metadata` is the stream's own
-  // dictionary, read by `metadata_value` without being modified.
-  let metadata = unsafe { (*stream).metadata };
-  if !matches!(
-    unsafe { metadata_value(metadata, c"enc_key_id") },
-    MetadataValue::Absent
-  ) {
+  // dictionary, read without being modified.
+  if unsafe { declares_content_key((*stream).metadata) } {
     return true;
   }
   // SAFETY: the caller's contract; the three fields are a pointer and two

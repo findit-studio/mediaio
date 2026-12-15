@@ -632,3 +632,75 @@ fn dolby_vision_config_refuses_a_short_payload() {
   let full_ticket = CodecTicket::mirror(&full, 12, usize::MAX).expect("mirror");
   assert!(full_ticket.dolby_vision_config().is_some());
 }
+
+/// LAW: **a declared content key is a fact beside the parameters**: a
+/// ticket mirrored from bare parameters states none, whatever they hold;
+/// the builder states it and takes it back; and the parameters a ticket
+/// rebuilds are the same bytes with it and without — field for field, the
+/// heap fields' contents among them — so that a ticket mirrored from
+/// those states none again.
+///
+/// PLANT: the mirror answering `true` turns this red at "bare parameters";
+/// `rebuild` writing it into a field of its own choosing, at "the same
+/// parameters"; the builder setting it for good, at "takes it back".
+#[test]
+fn a_declared_content_key_is_no_codec_parameter() {
+  let parameters = parameters_with(64, 4096);
+  let ticket = CodecTicket::mirror(&parameters, 3, usize::MAX).expect("mirror");
+  assert!(
+    !ticket.content_key(),
+    "bare parameters state no content key"
+  );
+
+  let declared = ticket.clone().with_content_key(true);
+  assert!(declared.content_key(), "the builder states it");
+  assert!(
+    !declared.clone().with_content_key(false).content_key(),
+    "and takes it back",
+  );
+  // Nothing else moved with it.
+  assert_eq!(declared.stream_index(), ticket.stream_index());
+  assert_eq!(declared.extradata(), ticket.extradata());
+  assert_eq!(declared.footprint_bytes(), ticket.footprint_bytes());
+  assert_eq!(declared.ch_layout(), ticket.ch_layout());
+
+  // The scalar fields as the bytes they are, the three pointers left
+  // out, and what each points at compared beside them.
+  let image = |parameters: &Parameters| {
+    // SAFETY: `parameters` owns a live `AVCodecParameters`,
+    // `avcodec_parameters_alloc` zeroed it padding and all, and the
+    // rebuild wrote it field by field; `extradata` holds
+    // `extradata_size` bytes and the one side-data entry its `size`.
+    unsafe {
+      let par = parameters.as_ptr();
+      // A plain copy of the struct: it shares the original's buffers and
+      // owns none of them.
+      let mut copy = *par;
+      let extradata =
+        core::slice::from_raw_parts(copy.extradata, copy.extradata_size as usize).to_vec();
+      assert_eq!(copy.nb_coded_side_data, 1);
+      let entry = copy.coded_side_data;
+      let side_data = core::slice::from_raw_parts((*entry).data, (*entry).size).to_vec();
+      copy.extradata = core::ptr::null_mut();
+      copy.coded_side_data = core::ptr::null_mut();
+      let scalars = core::slice::from_raw_parts(
+        core::ptr::addr_of!(copy).cast::<u8>(),
+        core::mem::size_of::<AVCodecParameters>(),
+      )
+      .to_vec();
+      (scalars, extradata, side_data)
+    }
+  };
+  let plain = ticket.rebuild().expect("rebuild");
+  let rebuilt = declared.rebuild().expect("rebuild");
+  assert_eq!(image(&rebuilt), image(&plain), "the same parameters");
+  assert!(
+    !CodecTicket::mirror(&rebuilt, 3, usize::MAX)
+      .expect("mirror")
+      .content_key(),
+    "and a ticket mirrored from them states none",
+  );
+
+  let debug = format!("{declared:?}");
+  assert!(debug.contains("content_key: true"), "{debug}");
+}

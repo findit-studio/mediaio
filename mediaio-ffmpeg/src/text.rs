@@ -1,7 +1,8 @@
 //! Lossy text out of a container's bytes, priced before it is built.
 //!
-//! The metadata road and the channel-label road share these two: a
-//! second copy of a lossy-decoding rule would be a second rule.
+//! The metadata road and the channel-label road share these — the
+//! price, the text and the comparison: a second copy of a
+//! lossy-decoding rule would be a second rule.
 
 use std::collections::TryReserveError;
 
@@ -100,9 +101,101 @@ pub fn lossy_text(bytes: &[u8], decoded: usize) -> Result<Utf8Bytes, TryReserveE
   Ok(Utf8Bytes::from(buffer))
 }
 
+/// Whether `text` is what [`lossy_text`] decodes `bytes` to, **without
+/// decoding them**.
+///
+/// The third of the three: [`lossy_len`] prices the decoding and
+/// [`lossy_text`] builds it, and this compares it, for the caller that
+/// holds the bytes on one side and text another road decoded on the
+/// other — a custom channel's name on a codec ticket beside the label
+/// the description road made of the same sixteen bytes. It walks the
+/// same faults in the same order, so the three cannot come to different
+/// answers about a sequence, and it allocates nothing.
+pub(crate) fn lossy_eq(bytes: &[u8], text: &str) -> bool {
+  const REPLACEMENT: &[u8] = "\u{FFFD}".as_bytes();
+
+  let mut rest = bytes;
+  let mut text = text.as_bytes();
+  loop {
+    match std::str::from_utf8(rest) {
+      Ok(valid) => return valid.as_bytes() == text,
+      Err(fault) => {
+        let (valid, after) = rest.split_at(fault.valid_up_to());
+        let Some(past) = text
+          .strip_prefix(valid)
+          .and_then(|past| past.strip_prefix(REPLACEMENT))
+        else {
+          return false;
+        };
+        text = past;
+        match fault.error_len() {
+          Some(skip) => rest = &after[skip..],
+          None => return text.is_empty(),
+        }
+      }
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// **`lossy_eq` answers what comparing the decoded text would**, for
+  /// the text itself and for every text near it.
+  ///
+  /// Asserted against `from_utf8_lossy` over the shapes the other two
+  /// are held to, each beside its own decoding, beside each other
+  /// case's, and beside its decoding cut short, run long and with the
+  /// replacement character spelled as the byte it replaced: a compare
+  /// that stopped at the first fault, or took an invalid byte for
+  /// itself, passes none of those.
+  #[test]
+  fn lossy_eq_answers_what_the_decoded_text_would() {
+    let cases: [&[u8]; 11] = [
+      b"",
+      b"FL",
+      "héllo wörld".as_bytes(),
+      b"\xff",
+      b"\xff\xfe\xfd",
+      b"before\xffafter",
+      b"\xe2\x82",
+      b"ok\xe2\x82",
+      b"\xf0\x9f\x92\xa9ok",
+      b"FrontLeftSurrnd",
+      &[0xff; 16],
+    ];
+    for raw in cases {
+      let decoded = std::string::String::from_utf8_lossy(raw);
+      assert!(lossy_eq(raw, &decoded), "{raw:?} is its own decoding");
+      for other in cases {
+        let theirs = std::string::String::from_utf8_lossy(other);
+        assert_eq!(
+          lossy_eq(raw, &theirs),
+          decoded == theirs,
+          "{raw:?} beside the decoding of {other:?}",
+        );
+      }
+      let mut longer = decoded.clone().into_owned();
+      longer.push('x');
+      assert!(
+        !lossy_eq(raw, &longer),
+        "{raw:?} beside its decoding and more"
+      );
+      if let Some((last, _)) = decoded.char_indices().next_back() {
+        assert!(
+          !lossy_eq(raw, &decoded[..last]),
+          "{raw:?} beside its decoding cut short",
+        );
+      }
+      if decoded.contains('\u{FFFD}') {
+        assert!(
+          !lossy_eq(raw, &decoded.replace('\u{FFFD}', "?")),
+          "{raw:?}: a replaced sequence is the replacement character and no other",
+        );
+      }
+    }
+  }
 
   /// **`lossy_len` prices exactly what `from_utf8_lossy` builds.**
   ///
