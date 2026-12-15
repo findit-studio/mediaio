@@ -236,6 +236,40 @@ fn the_size_counted_is_the_size_written() {
   }
 }
 
+/// **Units behind lengths are read back as they were written**, of every size
+/// of length, an empty one among them, and as far as each fits: one cut short,
+/// in its length or past it, is not read, nor is what follows it.
+///
+/// PLANT: the length read little-endian; four bytes taken for every size; a
+/// unit past the end given as far as it goes.
+#[test]
+fn units_behind_lengths_are_read_as_far_as_each_fits() {
+  let units: [&[u8]; 4] = [&[0x67, 0xAA], &[], &[0x68; 200], &[0x65, 0, 0, 1, 7]];
+  for size in [
+    LengthSize::One,
+    LengthSize::Two,
+    LengthSize::Three,
+    LengthSize::Four,
+  ] {
+    let mut bytes = Vec::new();
+    let mut ends = vec![];
+    for unit in units {
+      bytes.extend_from_slice(&(unit.len() as u32).to_be_bytes()[4 - size.bytes()..]);
+      bytes.extend_from_slice(unit);
+      ends.push(bytes.len());
+    }
+    for len in 0..=bytes.len() {
+      let whole = ends.iter().filter(|&&end| end <= len).count();
+      let read: Vec<_> = prefixed_units(&bytes[..len], size).collect();
+      assert_eq!(read, units[..whole], "{size:?}, {len} bytes");
+    }
+  }
+  // A length of two bytes, its first one read first.
+  let long = [&[1, 2][..], &[9; 258]].concat();
+  let read: Vec<_> = prefixed_units(&long, LengthSize::Two).collect();
+  assert_eq!(read, [&[9; 258][..]]);
+}
+
 /// A caller that leaves units out hands both passes what is left: the
 /// parameter sets an `hvc1` sample may not hold.
 #[test]

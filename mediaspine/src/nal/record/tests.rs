@@ -7,7 +7,7 @@
 use std::{format, vec, vec::Vec};
 
 use super::{
-  super::{annexb, sets::SetCodec},
+  super::{LengthSize, annexb, sets::SetCodec},
   *,
 };
 
@@ -650,6 +650,113 @@ fn a_records_units_are_those_it_writes_in_its_order() {
       }
       // Every unit of the vectors' is kept: they hold no other.
       assert_eq!(made.units().len(), units.len() - 1, "{name}");
+    }
+  }
+}
+
+/// The codec of a vector's record.
+fn codec_of(kind: Kind) -> SetCodec {
+  match kind {
+    Kind::Avcc => SetCodec::Avc,
+    Kind::Hvcc { .. } => SetCodec::Hevc,
+    Kind::Vvcc { .. } => SetCodec::Vvc,
+  }
+}
+
+/// `record`, read back: its lengths' size, and its units.
+fn read_back(codec: SetCodec, record: &[u8]) -> Option<(LengthSize, Vec<&[u8]>)> {
+  read(codec, record).map(|(size, units)| (size, units.collect()))
+}
+
+/// **A record is read back as the units it was made of**, in its order,
+/// whoever wrote it: every vector, FFmpeg's bytes and this writer's. Its
+/// lengths are of the size its field says, less one. Cut short, it is read as
+/// the arrays that are whole, where the cut leaves no unit in two, or not at
+/// all, and never past its end; and one of another version, or the Annex B
+/// configuration itself, is none.
+///
+/// PLANT: an array's count taken for its units' bytes; the lengths of four
+/// bytes whatever the record says; a unit cut short given; the profile, tier
+/// and level of a `vvcC` not stepped over.
+#[test]
+fn a_record_is_read_back_as_the_units_it_holds() {
+  for &(name, kind, config, written) in VECTORS {
+    let (config, codec) = (hex(config), codec_of(kind));
+    let made = kind.of(&config).expect("a record");
+    // The SPS extensions follow the PPSs, where no decoder reads on.
+    let units: Vec<&[u8]> = made
+      .units()
+      .into_iter()
+      .filter(|unit| codec != SetCodec::Avc || unit[0] & 0x1F != 13)
+      .collect();
+    for record in [made.bytes(), hex(written)] {
+      let expected = Some((LengthSize::Four, units.clone()));
+      assert_eq!(read_back(codec, &record), expected, "{name}");
+      // The bytes of each unit it counts, where they lie.
+      let bytes: Vec<_> = read(codec, &record)
+        .into_iter()
+        .flat_map(|(_, units)| units)
+        .map(<[u8]>::as_ptr_range)
+        .collect();
+      for len in 0..record.len() {
+        let cut = &record[..len];
+        let end = cut.as_ptr_range().end;
+        let read = read_back(codec, cut);
+        if bytes.iter().any(|unit| unit.contains(&end)) {
+          assert_eq!(read, None, "{name}: a unit in two at {len} bytes");
+        } else if let Some((_, read)) = read {
+          assert!(units.starts_with(&read), "{name}: {len} bytes");
+          assert!(read.len() < units.len() || codec == SetCodec::Avc, "{name}");
+        }
+      }
+      // The field: two bits, at the fifth byte, at the 22nd, and in the first.
+      let (at, shift) = match codec {
+        SetCodec::Avc => (4, 0),
+        SetCodec::Hevc => (21, 0),
+        SetCodec::Vvc => (0, 1),
+      };
+      for (value, size) in [
+        (0, LengthSize::One),
+        (1, LengthSize::Two),
+        (2, LengthSize::Three),
+      ] {
+        let mut record = record.clone();
+        record[at] = record[at] & !(3 << shift) | value << shift;
+        assert_eq!(read_back(codec, &record), Some((size, units.clone())));
+      }
+      // `configurationVersion`, or the `vvcC`'s reserved bits.
+      let mut other = record.clone();
+      other[0] = if codec == SetCodec::Vvc { 0x07 } else { 2 };
+      assert_eq!(read_back(codec, &other), None, "{name}");
+    }
+    // An Annex B configuration is none.
+    assert!(read(codec, &config).is_none(), "{name}");
+    assert!(read(codec, &[]).is_none(), "{name}");
+  }
+}
+
+/// A `vvcC` of a profile, tier and level is read past it whatever it holds:
+/// constraint information, sub-layers' levels and sub-profiles of every count;
+/// and the DCI's array, whose one unit is not counted, with the rest.
+///
+/// PLANT: the sub-layers' levels counted from the low bit; the levels taken to
+/// be there of every sub-layer; the DCI's array read with a count.
+#[test]
+fn a_vvccs_units_are_read_past_every_profile() {
+  for lower in 0..=6_u32 {
+    for present in 0..1_u32 << lower {
+      let levels: Vec<Option<u8>> = (0..lower)
+        .map(|i| (present >> i & 1 == 1).then_some(16 + i as u8))
+        .collect();
+      for (gci, sub_profiles) in [(None, &[][..]), (Some(GCIS[1]), &[7, 9][..])] {
+        let vps = vvc_vps_of(&levels, gci, sub_profiles);
+        let sps = VvcSps::PLAIN.unit();
+        let dci = [0, 13 << 3 | 1, 0x10, 0x80];
+        let units = [&dci[..], &vps, &sps, VVC_PPS];
+        let record = vvcc_of(&units).expect("a record");
+        let (size, read) = read_back(SetCodec::Vvc, &record).expect("a record");
+        assert_eq!((size, read), (LengthSize::Four, units.to_vec()));
+      }
     }
   }
 }
@@ -3097,12 +3204,14 @@ fn every_parameter_set_of_a_record_is_read_to_its_identifiers() {
   }
 }
 
-/// What a record leaves out or a decoder does not read of it is said: an
-/// H.264 configuration's SEI units, which `avcC` has no place for, and a
-/// VVC one's prefix SEI units, which FFmpeg's decoder reads of packets
-/// alone (Codex final review of `bebd091`, 108).
+/// What a record leaves out or a decoder reads otherwise of it is said: an
+/// H.264 configuration's SEI units, which `avcC` has no place for; a VVC one's
+/// prefix SEI units, which FFmpeg's decoder reads of packets alone (Codex
+/// final review of `bebd091`, 108); and an HEVC one's, prefix and suffix,
+/// which it hands with every picture (Codex final review of `8d58d67`, 201).
 ///
-/// PLANT: either said of every configuration, or of none.
+/// PLANT: any said of every configuration, or of none; HEVC's suffix SEI
+/// units not counted.
 #[test]
 fn a_configurations_sei_is_said_where_it_is_not_handed_back() {
   let avc = |units: &[&[u8]]| {
@@ -3122,6 +3231,17 @@ fn a_configurations_sei_is_said_where_it_is_not_handed_back() {
     &[0, 20 << 3 | 1, 0x80]
   ]));
   assert!(vvc(&[&[0, 23 << 3 | 1, 0x90, 0x80]]));
+  let sets = sets_of(SetCodec::Hevc, 1);
+  let hevc = |units: &[&[u8]]| {
+    let sets: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+    let config = annex_b(&[&sets[..], units].concat());
+    Hvcc::of(&config, true).expect("a record").holds_sei()
+  };
+  assert!(!hevc(&[]));
+  assert!(!hevc(&[&[35 << 1, 1, 0x50]]));
+  for kind in [39, 40] {
+    assert!(hevc(&[&[kind << 1, 1, 0x05, 0x01, 0xAA, 0x80]]), "{kind}");
+  }
 }
 
 /// Each refusal says what it refuses.

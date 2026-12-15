@@ -6,7 +6,7 @@ use std::{
   vec::Vec,
 };
 
-use super::*;
+use super::{super::LengthSize, *};
 
 // ---------------------------------------------------------------------------
 //  Units
@@ -162,6 +162,17 @@ fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
     .collect()
 }
 
+/// `units`, each behind its length of `size` bytes.
+fn prefixed(units: &[Vec<u8>], size: LengthSize) -> Vec<u8> {
+  units
+    .iter()
+    .flat_map(|unit| {
+      let len = (unit.len() as u32).to_be_bytes();
+      [&len[4 - size.bytes()..], unit].concat()
+    })
+    .collect()
+}
+
 fn lengths(units: &[Vec<u8>]) -> u64 {
   units.iter().map(|unit| (4 + unit.len()) as u64).sum()
 }
@@ -177,6 +188,7 @@ struct Offer {
   units: Vec<Vec<u8>>,
   key: bool,
   record: Option<(Vec<Vec<u8>>, Reach)>,
+  framing: Framing,
 }
 
 impl Offer {
@@ -185,6 +197,28 @@ impl Offer {
       units: units.to_vec(),
       key: false,
       record: None,
+      framing: Framing::AnnexB,
+    }
+  }
+
+  /// Behind lengths, and written as it is.
+  fn given(mut self) -> Self {
+    self.framing = Framing::Length(LengthSize::Four);
+    self
+  }
+
+  fn bytes(&self) -> Vec<u8> {
+    match self.framing {
+      Framing::AnnexB => annex_b(&self.units),
+      Framing::Length(size) => prefixed(&self.units, size),
+    }
+  }
+
+  fn packet<'a>(&self, bytes: &'a [u8]) -> Packet<'a> {
+    Packet {
+      bytes,
+      framing: self.framing,
+      key: self.key,
     }
   }
 
@@ -212,11 +246,8 @@ impl Track {
 
   /// Offers `offer`: it is written where it may be, refused where not.
   fn offer(&mut self, offer: &Offer) -> Result<Judgment, Refusal> {
-    let bytes = annex_b(&offer.units);
-    let packet = Packet {
-      bytes: &bytes,
-      key: offer.key,
-    };
+    let bytes = offer.bytes();
+    let packet = offer.packet(&bytes);
     let brought = || {
       offer.record.as_ref().map(|(units, reach)| Brought::Record {
         units: units.iter().map(Vec::as_slice),
@@ -235,11 +266,8 @@ impl Track {
 
   /// Hands `offer` back by a rule of the caller's own.
   fn refuse(&mut self, offer: &Offer) {
-    let bytes = annex_b(&offer.units);
-    let packet = Packet {
-      bytes: &bytes,
-      key: offer.key,
-    };
+    let bytes = offer.bytes();
+    let packet = offer.packet(&bytes);
     let brought = offer.record.as_ref().map(|(units, reach)| Brought::Record {
       units: units.iter().map(Vec::as_slice),
       reach: *reach,
@@ -1047,6 +1075,7 @@ fn an_unread_configuration_leaves_no_set_known() {
     let bytes = annex_b(&[picture(codec, Pic::Idr, 1)]);
     let packet = Packet {
       bytes: &bytes,
+      framing: Framing::AnnexB,
       key: true,
     };
     let mut track = Track::new(mp4(codec, false), &first);
@@ -1078,7 +1107,11 @@ fn a_track_of_an_unknown_description_is_judged_once_one_is_read() {
     let bytes = annex_b(&[picture(codec, Pic::Idr, 4)]);
     // Behind their lengths, as a configuration that is a record has them.
     for bytes in [&bytes[..], &[0, 0, 0, 2, 0x55, 0x55]] {
-      let packet = Packet { bytes, key: true };
+      let packet = Packet {
+        bytes,
+        framing: Framing::AnnexB,
+        key: true,
+      };
       let unread = || Some(Brought::<core::iter::Empty<&[u8]>>::Unread);
       let mut unknown = HeldSets::unknown(mp4(codec, true));
       unknown.refused(packet, NONE, false);
@@ -1105,12 +1138,209 @@ fn a_track_of_an_unknown_description_is_judged_once_one_is_read() {
     forgot.refused(
       Packet {
         bytes: &bytes,
+        framing: Framing::AnnexB,
         key: true,
       },
       NONE,
       false,
     );
     assert!(!forgot.held(), "{codec:?}");
+  }
+}
+
+/// **A picture that may read a refused one is said, once, up to the next IDR
+/// picture** — whatever its packets' framing, and whether the track's sets are
+/// known, unknown or forgotten: the next one written after a refusal that is
+/// not by its sets, where it is not an IDR picture; a CRA, BLA or GDR picture
+/// and a key its caller marks among those that may. The refused one offered
+/// again leaves nothing to say, where no other was refused; nor does a refused
+/// packet of no picture, nor a written one, which leaves it to the next.
+///
+/// PLANT: said at an IDR, or not at a CRA; said of each picture after; said of
+/// the refused one again; never ended; a packet of no picture ending it.
+#[test]
+fn a_picture_past_a_refused_one_is_said_once_up_to_an_idr() {
+  for &codec in CODECS {
+    let record = config(codec, 1);
+    let (idr, lost, next, after) = (
+      Offer::of(&[picture(codec, Pic::Idr, 1)]),
+      Offer::of(&[picture(codec, Pic::Trail, 2)]),
+      Offer::of(&[picture(codec, Pic::Trail, 3)]),
+      Offer::of(&[picture(codec, Pic::Trail, 4)]),
+    );
+    // Of sets alone: no picture.
+    let sets = Offer::of(&record);
+    let mut unknown = HeldSets::new(mp4(codec, false), record.iter().map(Vec::as_slice));
+    unknown.forget();
+    for (state, opened) in [
+      Track::new(mp4(codec, false), &record).0,
+      HeldSets::unknown(mp4(codec, false)),
+      unknown,
+    ]
+    .into_iter()
+    .zip(["known", "unknown", "forgotten"])
+    {
+      for given in [false, true] {
+        let what = format!("{codec:?} {opened} {given}");
+        let of = |offer: &Offer| {
+          let offer = offer.clone();
+          if given { offer.given() } else { offer }
+        };
+        // What each written after those refused is said to be.
+        let said = |refused: &[&Offer], written: &[&Offer]| -> Vec<bool> {
+          let mut track = Track(state.clone());
+          assert!(!track.offer(&of(&idr)).expect("written").gap, "{what}");
+          for offer in refused {
+            track.refuse(&of(offer));
+          }
+          assert!(!track.0.held(), "{what}");
+          written
+            .iter()
+            .map(|offer| track.offer(&of(offer)).expect("written").gap)
+            .collect()
+        };
+        assert_eq!(said(&[], &[&next]), [false], "{what}");
+        assert_eq!(said(&[&lost], &[&next, &after]), [true, false], "{what}");
+        assert_eq!(said(&[&lost], &[&lost, &after]), [false, false], "{what}");
+        // Offered twice and refused twice, it is the one.
+        assert_eq!(said(&[&lost, &lost], &[&lost]), [false], "{what}");
+        assert_eq!(said(&[&lost, &next], &[&lost]), [true], "{what}");
+        assert_eq!(said(&[&lost], &[&idr, &next]), [false, false], "{what}");
+        // An IDR picture refused is missed by the next as any is.
+        assert_eq!(said(&[&idr], &[&next]), [true], "{what}");
+        assert_eq!(said(&[&sets], &[&next]), [false], "{what}");
+        assert_eq!(said(&[&lost], &[&sets, &next]), [false, true], "{what}");
+        assert_eq!(said(&[&lost], &[&next.clone().key()]), [true], "{what}");
+        for pic in [Pic::Cra, Pic::Bla, Pic::Gdr] {
+          if !types(codec, pic).is_empty() {
+            let point = Offer::of(&[picture(codec, pic, 5)]);
+            assert_eq!(said(&[&lost], &[&point]), [true], "{what} {pic:?}");
+          }
+        }
+      }
+    }
+    // A hold between: what ends it is said to miss the picture before it, and
+    // not the one it was refused with.
+    let other = config(codec, 2);
+    let changed = [&other[..], &[picture(codec, Pic::Trail, 5)]].concat();
+    for (before, gap) in [(None, false), (Some(&lost), true)] {
+      let mut track = Track::new(mp4(codec, false), &record);
+      track.offer(&idr).expect("written");
+      if let Some(before) = before {
+        track.refuse(before);
+      }
+      track.refuse(&Offer::of(&changed));
+      assert_eq!(track.offer(&next), Err(Refusal::Unheld), "{codec:?}");
+      let mut track = Track::new(mp4(codec, false), &record);
+      track.offer(&idr).expect("written");
+      if let Some(before) = before {
+        track.refuse(before);
+      }
+      track.refuse(&Offer::of(&changed));
+      let judged = track.offer(&Offer::of(&changed)).expect("mended");
+      assert_eq!(judged.gap, gap, "{codec:?}");
+    }
+  }
+}
+
+/// **A packet written as it is keeps its sets in the file**: under an entry
+/// whose description alone holds them too, it is written whole, no APS before
+/// it, each set it holds the decoder's from there on; and a point that does
+/// not repeat one that changed is said. One that reads a set its source never
+/// gave it is written as it was. One whose set a refused packet held, or a
+/// configuration no description took, is refused.
+///
+/// PLANT: the sets in it passed over; the packet refused for them, as one that
+/// is rewritten; an APS copied before it; a set the source never gave asked
+/// for; the configuration that was dropped taken for the file's.
+#[test]
+fn a_packet_written_as_it_is_is_judged_by_what_its_source_gave() {
+  for &codec in CODECS {
+    let (first, second) = (config(codec, 1), config(codec, 2));
+    let mut record = first.clone();
+    if codec == SetCodec::Vvc {
+      record.push(aps(false, 0, 0, 1));
+    }
+    let idr = |salt| picture(codec, Pic::Idr, salt);
+    let trail = |salt| Offer::of(&[picture(codec, Pic::Trail, salt)]).given();
+    let track = || Track::new(route(codec, false, Readers::Every), &record);
+    // In band, and read from there on; the next point opens by the record.
+    let changed = Offer::of(&[&second[..], &[idr(1)]].concat()).given();
+    let mut read = track();
+    let judged = read.offer(&changed).expect("its own sets");
+    assert_eq!(judged.len, lengths(&changed.units), "{codec:?}");
+    assert_eq!((judged.copies, judged.unheld), (0, false), "{codec:?}");
+    assert!(read.offer(&trail(2)).is_ok(), "{codec:?}");
+    let point = read.offer(&Offer::of(&[idr(3)]).given()).expect("read on");
+    assert!(point.unheld, "{codec:?}");
+    // A PPS no one gave.
+    let absent = slice(codec, types(codec, Pic::Trail)[0], 5, 9);
+    let judged = track().offer(&Offer::of(core::slice::from_ref(&absent)).given());
+    assert!(judged.is_ok(), "{codec:?}");
+    // The sets of a refused packet, and the IDR picture after it.
+    let mut lost = track();
+    lost.refuse(&changed);
+    assert_eq!(lost.offer(&trail(2)), Err(Refusal::Unheld), "{codec:?}");
+    let again = lost.offer(&Offer::of(&[idr(3)]).given());
+    assert_eq!(again, Err(Refusal::Unheld), "{codec:?}");
+    assert!(lost.offer(&changed).is_ok(), "{codec:?}");
+    assert!(lost.offer(&trail(4)).is_ok(), "{codec:?}");
+    // A configuration beside it: none written, one written and read, and one
+    // written that no decoder reads.
+    for (readers, reach, taken) in [
+      (Readers::Every, Reach::New, true),
+      (Readers::Onward, Reach::New, true),
+      (Readers::None, Reach::New, false),
+      (Readers::None, Reach::Dropped, false),
+    ] {
+      let mut track = Track::new(route(codec, false, readers), &record);
+      let judged = track.offer(&Offer::of(&[idr(1)]).given().with(&second, reach));
+      let expected = if taken {
+        Ok(readers == Readers::Onward)
+      } else {
+        Err(Refusal::Unheld)
+      };
+      assert_eq!(judged.map(|judged| judged.unheld), expected, "{codec:?}");
+    }
+  }
+}
+
+/// **Under a record that is not read, nothing is judged** — none before it or
+/// after it, until one that is read is brought: no packet is refused, and no
+/// point said.
+///
+/// PLANT: such a record taken for one that holds no set, or for the one in use
+/// still; the track unjudged after one that is read.
+#[test]
+fn a_record_that_is_not_read_leaves_the_track_unjudged() {
+  for &codec in CODECS {
+    let (first, second) = (config(codec, 1), config(codec, 2));
+    let idr = |salt| Offer::of(&[picture(codec, Pic::Idr, salt)]).given();
+    let unread = || Some(Brought::<core::iter::Empty<&[u8]>>::Unread);
+    let mut track = Track::new(route(codec, false, Readers::Every), &first);
+    let offer = idr(1);
+    let bytes = offer.bytes();
+    let packet = offer.packet(&bytes);
+    // Refused by another rule, it leaves the track so as well.
+    let mut refused = Track(track.0.clone());
+    refused.0.refused(packet, unread(), false);
+    let judged = track.0.unjudged(packet).expect("nothing to judge it by");
+    track.0.written(packet, unread(), &judged);
+    track.0.forget();
+    for mut track in [track, refused] {
+      assert!(!track.0.held(), "{codec:?}");
+      let changed = Offer::of(&[&second[..], &idr(2).units].concat()).given();
+      track.refuse(&changed);
+      for offer in [&idr(3), &changed, &idr(4)] {
+        let judged = track.offer(offer).expect("not judged");
+        assert!(!judged.unheld && !judged.unread, "{codec:?}");
+      }
+      // One that is read.
+      let judged = track.offer(&idr(5).with(&second, Reach::New));
+      assert!(judged.is_ok(), "{codec:?}");
+      track.refuse(&Offer::of(&[&first[..], &idr(6).units].concat()).given());
+      assert_eq!(track.offer(&idr(7)), Err(Refusal::Unheld), "{codec:?}");
+    }
   }
 }
 
@@ -1201,6 +1431,24 @@ struct Written {
   after_loss: bool,
 }
 
+/// The pictures refused since the last one was written: those a decoder of the
+/// file misses.
+#[derive(Default)]
+struct Missing(BTreeSet<Vec<u8>>);
+
+impl Missing {
+  fn refused(&mut self, picture: &[u8]) {
+    self.0.insert(picture.to_vec());
+  }
+
+  /// Takes `picture` as written: whether one that is missing may be read by
+  /// it, or by one after it.
+  fn written(&mut self, picture: &[u8], idr: bool) -> bool {
+    self.0.remove(picture);
+    !core::mem::take(&mut self.0).is_empty() && !idr
+  }
+}
+
 /// A source of `Rng`'s choices.
 struct Rng(u64);
 
@@ -1282,6 +1530,233 @@ fn every_picture_is_decoded_by_the_sets_it_was_coded_with() {
   }
 }
 
+/// **A packet written as it is is refused only where the file lacks what its
+/// source gave**: of random streams copied on every route — sets and APSs in
+/// band, configurations brought, packets refused by another rule, offered again
+/// or not — each picture written is decoded from the file's start by what the
+/// source's own decoder decodes it by, where that one decodes it; each refused
+/// by its sets is one the file's would not, or the one after a refused packet;
+/// each point that a decoder which starts there cannot read is said. And a copy
+/// of which nothing was refused, into a container that writes every
+/// configuration and whose decoder reads it, refuses nothing.
+///
+/// PLANT: the sets of a packet, or of a configuration, passed over; any of the
+/// decisions by another condition.
+#[test]
+fn every_copied_picture_is_decoded_by_what_its_source_gave_it() {
+  let mut outcomes = BTreeMap::<String, [u32; 4]>::new();
+  for &codec in CODECS {
+    for (readers, dropped) in [
+      (Readers::Every, false),
+      (Readers::Onward, false),
+      (Readers::None, false),
+      (Readers::None, true),
+    ] {
+      for seed in 1..=if cfg!(miri) { 1 } else { 200_u64 } {
+        for others in [0, 25] {
+          let route = route(codec, false, readers);
+          let what = format!("{route:?} {dropped} {others}");
+          let counts = outcomes.entry(what.clone()).or_default();
+          let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+          copied(
+            route,
+            dropped,
+            others,
+            &mut rng,
+            &format!("{what} {seed}"),
+            counts,
+          );
+        }
+      }
+    }
+  }
+  if cfg!(miri) {
+    return;
+  }
+  for (route, [written, refused, resumed, said]) in &outcomes {
+    let ordinary = !route.contains("readers: None") && route.ends_with(" 0");
+    assert_eq!(*refused == 0, ordinary, "{route}: {refused} refused");
+    assert!(*written > 1000 && *said > 0, "{route}: {written}, {said}");
+    assert!(ordinary || *resumed > 10, "{route}: {resumed} holds ended");
+  }
+}
+
+/// One copy of the model's, of `rng`'s choosing, one packet in `others`
+/// refused by another rule.
+fn copied(
+  route: Route,
+  dropped: bool,
+  others: u64,
+  rng: &mut Rng,
+  what: &str,
+  counts: &mut [u32; 4],
+) {
+  let codec = route.codec;
+  // An SPS and two PPSs of it, and the sets they name.
+  let build = |salts: &[u8; 4]| -> Vec<Vec<u8>> {
+    let mut units = Vec::new();
+    if codec == SetCodec::Hevc {
+      units.push(vps(codec, 0, salts[0]));
+    }
+    units.push(sps(codec, 0, 0, salts[1]));
+    units.extend([pps(codec, 0, 0, salts[2]), pps(codec, 1, 0, salts[3])]);
+    units
+  };
+  // A decoder of the description `units` alone.
+  let opened = |units: &[Vec<u8>]| {
+    let mut decoder = Decoder::default();
+    for unit in units {
+      decoder.take(codec, unit, false);
+    }
+    decoder
+  };
+  // One that reads on, handed a description: its sets beside those it holds.
+  let described = |decoder: &mut Decoder, units: &[Vec<u8>]| {
+    for unit in units {
+      decoder.take(codec, unit, false);
+    }
+  };
+  let mut salts = [1_u8; 4];
+  let first = build(&salts);
+  let mut in_use = first.clone();
+  let mut track = Track::new(route, &first);
+  // The source's decoder, the file's from its start, and the file's from the
+  // last point; and whether that point, or a picture since, was said.
+  let (mut source, mut file) = (opened(&first), opened(&first));
+  let (mut sought, mut said) = (opened(&first), false);
+  let mut missing = Missing::default();
+  let mut again: Option<(Offer, Vec<u8>)> = None;
+  for at in 0..if cfg!(miri) { 8 } else { 24_u8 } {
+    let (offer, coded) = again.take().filter(|_| rng.chance(2)).unwrap_or_else(|| {
+      let pics = [Pic::Idr, Pic::Cra, Pic::Gdr, Pic::Trail, Pic::Trail];
+      let pic = pics[rng.below(5) as usize];
+      let kinds = types(codec, pic);
+      let kind = kinds.first().unwrap_or(&types(codec, Pic::Trail)[0]);
+      let coded = slice(codec, *kind, rng.below(2), at);
+      if rng.chance(4) {
+        salts[rng.below(4) as usize] = 1 + rng.below(3) as u8;
+      }
+      let (mut units, mut record) = (Vec::new(), None);
+      match rng.below(6) {
+        0 => units = build(&salts),
+        1 => {
+          // Whole, or of one PPS alone, the other held from before.
+          let mut units = build(&salts);
+          if rng.chance(3) {
+            units.remove(units.len() - 1 - rng.below(2) as usize);
+          }
+          record = Some(units);
+        }
+        2 => {
+          // One set alone, or left out.
+          units = build(&salts);
+          let left = rng.below(units.len() as u64) as usize;
+          if rng.chance(2) {
+            units = vec![units.swap_remove(left)];
+          } else {
+            units.remove(left);
+          }
+        }
+        _ => {}
+      }
+      if codec == SetCodec::Vvc && rng.chance(4) {
+        units.push(aps(false, 0, 0, 1 + rng.below(3) as u8));
+      }
+      units.push(coded.clone());
+      let mut offer = Offer::of(&units).given();
+      offer.key = rng.chance(8);
+      offer.record = record.map(|record| (record, Reach::New));
+      (offer, coded)
+    });
+    let mut offer = offer;
+    if let Some((record, reach)) = &mut offer.record {
+      *reach = if dropped { Reach::Dropped } else { Reach::New };
+      described(&mut source, record);
+    }
+    // Its units, as `decoder` reads them, and what its picture is decoded by.
+    let takes = |decoder: &mut Decoder| {
+      let mut read = None;
+      for unit in &offer.units {
+        if *unit == coded {
+          let aps = (codec == SetCodec::Vvc).then_some(0);
+          read = Some(decoder.read(codec, unit, aps));
+        }
+        decoder.take(codec, unit, true);
+      }
+      read.expect("a picture")
+    };
+    let given = takes(&mut source);
+    let was_held = track.0.held();
+    if others > 0 && rng.chance(others) {
+      track.refuse(&offer);
+      missing.refused(&coded);
+      if !was_held {
+        again = Some((offer, coded));
+      }
+      continue;
+    }
+    let idr = codec.role(&coded);
+    let Role::Coded(Coded { idr, .. }) = idr else {
+      panic!("a picture")
+    };
+    let mut next = file.clone();
+    if let Some((record, Reach::New)) = &offer.record
+      && route.readers != Readers::None
+    {
+      described(&mut next, record);
+    }
+    let decoded = takes(&mut next);
+    let whole = given.0.iter().all(Option::is_some);
+    match track.offer(&offer) {
+      Err(refusal) => {
+        counts[1] += 1;
+        match refusal {
+          Refusal::Changed => panic!("{what}: {at}: refused for a set it holds"),
+          Refusal::Unheld => assert!(decoded.0 != given.0, "{what}: {at}: it holds what it reads"),
+          Refusal::Held => assert!(was_held && !idr, "{what}: {at}"),
+        }
+        missing.refused(&coded);
+        if !was_held {
+          again = Some((offer, coded));
+        }
+      }
+      Ok(judgment) => {
+        counts[0] += 1;
+        counts[2] += u32::from(was_held);
+        counts[3] += u32::from(judgment.unheld);
+        assert_eq!(judgment.copies, 0, "{what}: {at}");
+        assert_eq!(judgment.len, lengths(&offer.units), "{what}: {at}");
+        assert!(!judgment.unread, "{what}: {at}");
+        assert_eq!(judgment.gap, missing.written(&coded, idr), "{what}: {at}");
+        if judgment.access {
+          // Opened by the file's first description, and handed the one in use.
+          (sought, said) = (opened(&first), false);
+          if route.readers == Readers::Every {
+            described(&mut sought, &in_use);
+          }
+        }
+        if let Some((record, Reach::New)) = &offer.record {
+          in_use = record.clone();
+          if route.readers != Readers::None {
+            described(&mut sought, record);
+          }
+        }
+        said |= judgment.unheld;
+        let from_point = takes(&mut sought);
+        assert!(
+          !whole || (decoded.0 == given.0 && (decoded.1 == given.1 || said)),
+          "{what}: {at}: decoded by {decoded:x?}, given {given:x?}"
+        );
+        assert!(
+          !whole || from_point.0 == given.0 || said,
+          "{what}: {at}: from its point by {from_point:x?}, given {given:x?}"
+        );
+        file = next;
+      }
+    }
+  }
+}
+
 /// One stream of the model's, of `rng`'s choosing.
 fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u32; 4]) {
   let codec = route.codec;
@@ -1344,6 +1819,7 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
   let mut strict = reader.clone();
   let mut lost = false;
   let mut refused: Option<(Offer, Vec<u8>, Option<u32>, [u8; 8])> = None;
+  let mut missing = Missing::default();
 
   for at in 0..if cfg!(miri) { 8 } else { 24_u8 } {
     // The first refused picture again, whole.
@@ -1363,6 +1839,7 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
         units,
         key: offer.key,
         record: (route.out_of_band || rng.chance(2)).then(|| (record_of(&by, false), Reach::New)),
+        framing: Framing::AnnexB,
       };
       (offer, coded, aps, by)
     } else {
@@ -1466,6 +1943,7 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
         units,
         key: rng.chance(8),
         record: record.map(|record| (record, Reach::New)),
+        framing: Framing::AnnexB,
       };
       (offer, coded, reads_aps, by)
     };
@@ -1504,7 +1982,8 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
         }
       }
       lost |= track.0.held();
-      if !held && track.0.held() {
+      missing.refused(&coded);
+      if !held {
         refused = Some((offer, coded, reads_aps, coded_by));
       }
       continue;
@@ -1570,6 +2049,7 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
             told.insert((Decoder::kind(set), set.id), unit.clone());
           }
         }
+        missing.refused(&coded);
         if !was_held {
           assert!(
             track.0.held(),
@@ -1581,6 +2061,7 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
       }
       Ok(judgment) => {
         counts[0] += 1;
+        assert_eq!(judgment.gap, missing.written(&coded, idr), "{what}: {at}");
         counts[2] += u32::from(was_held);
         counts[3] += u32::from(judgment.unheld);
         if let Some((record, Reach::New)) = &offer.record {

@@ -140,10 +140,11 @@ crate moves only when it changes.
   against the packet's own bounds on the bytes it retains, no longer
   against the buffer libavformat's conversion would have opened.
 - **A picture is written only by the sets it was coded with** (the Codex
-  final review of bebd091; the rules the coordinator's rulings on it). Of
-  an H.264, HEVC or VVC track whose record this muxer makes, one state
-  (`mediaspine::nal::sets`) answers which parameter sets and APSs FFmpeg's
-  decoder holds at each packet, reading the file from its start and
+  final reviews of bebd091 and 8d58d67; the rules the coordinator's rulings
+  on them). Of an H.264, HEVC or VVC track whose description holds a record
+  that is read — one this muxer makes, or the one its source states — one
+  state (`mediaspine::nal::sets`) answers which parameter sets and APSs
+  FFmpeg's decoder holds at each packet, reading the file from its start and
   starting at this random access point, and every decision follows from it:
   - `PayloadRule::ParameterSetUnheld`: a picture that reads a set the file's
     reader does not hold, or holds with other content than the source last
@@ -166,15 +167,41 @@ crate moves only when it changes.
     configuration did. Which APSs a picture reads is not read, so this is
     said once a track: of VVenC's streams it is so at nearly every IRAP
     picture, which reads none of them (L284).
+  - `Uncarried::ReferencesRefused { track, at }`: the first picture written
+    after one that was refused, for whatever reason, and not offered again and
+    written, where it is no IDR picture: it and those up to the next IDR may
+    refer to a picture the file does not hold. Once for each gap, in every
+    container, MPEG-TS and the raw streams among them; nothing is refused for
+    it (L288).
 
   Held to one law over real streams, every way a set may change by every
   container, loss before it and picture that resumes (L277): 4,251 tracks,
   each file read from its start and from every key it advertises against the
-  raw stream — pictures, sizes, times and frame side data.
+  raw stream — pictures, sizes, times and frame side data — and each sample
+  unit by unit, none of a parameter set type its entry holds out of band; and
+  1,071 tracks more whose source states the record.
+- **A track copied with its record is judged by it** (the Codex final review
+  of 8d58d67, 202). Its packets are written byte for byte, as they were, so
+  that a set in one is never a reason to refuse it; a picture is refused only
+  where its source gave a set the file does not hold. So a file of two clips
+  joined, copied into FLV, has its second key named
+  (`Uncarried::RandomAccess`), where a reader that seeks there decoded it by
+  the first clip's sets, unsaid; copied into Matroska, which writes one
+  record, the second clip's pictures are refused
+  (`PayloadRule::ParameterSetUnheld`), where they were decoded wrong: the
+  caller starts a new file at that key, or takes a container that writes the
+  new record (L286). And of a file of two `vvc1` descriptions the second's are
+  refused in every container, FFmpeg's VVC decoder reading the first alone, in
+  the source as in the copy (L287). A record that is not read leaves its track
+  unjudged (L289).
 - `Rewrite::ConfigurationSeiUnread`: an SEI unit of the configuration that
   FFmpeg's decoder hands back from no part of the file — H.264's, which
   `avcC` has no place for, and VVC's, which its decoder reads of packets
   alone — is said at open, or at the packet that brings it (L279).
+- `Rewrite::ConfigurationSeiRepeated`: an SEI unit of the HEVC configuration a
+  track opens with, which `hvcC` holds, this muxer's as FFmpeg's, and which
+  FFmpeg's decoder hands back with every picture, not the first alone: said
+  once, at open (L285).
 - Matroska's block is held to its bound with the APSs copied into it (L280),
   and a track whose record this muxer makes is added to libavformat without
   the configuration the record is made of, which it held a copy of until the

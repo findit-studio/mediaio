@@ -1,12 +1,13 @@
 //! What a configuration says to a file's readers, and what of it is refused
-//! or reported (Codex final review of bebd091, 103, 104 and 106 to 113;
-//! findit-studio/mediaio#94): its counterexamples, each a law.
+//! or reported (Codex final reviews of bebd091, 103, 104 and 106 to 113, and of
+//! 8d58d67, 201, 202 and 208; findit-studio/mediaio#94): their counterexamples,
+//! each a law.
 //!
 //! Where a set changes, and how a track goes on after it, is the product's
 //! ([`super::held_sets`], L277), which the laws here name the refusals of.
 
 use super::{
-  held_sets::{Shown, seen_file, seen_raw},
+  held_sets::{Shown, sampled, samples_of, seen_file, seen_raw},
   *,
 };
 use ffmpeg_next::ffi::{
@@ -14,7 +15,8 @@ use ffmpeg_next::ffi::{
   AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as NEW,
 };
 use mediaencode::mediaspine::nal::{
-  annexb::units,
+  LengthSize,
+  annexb::{prefixed_units, units},
   record::{RecordError, SetRef, UnitKind},
 };
 
@@ -57,6 +59,11 @@ fn is_set(codec: AVCodecID, unit: &[u8]) -> bool {
 /// `stream`'s units but those `out` says.
 fn without(stream: &[u8], out: impl Fn(&[u8]) -> bool) -> Vec<u8> {
   start_coded(&units(stream).filter(|unit| !out(unit)).collect::<Vec<_>>())
+}
+
+/// `stream`'s units, each behind its length.
+fn behind_lengths(stream: &[u8]) -> Vec<u8> {
+  length_prefixed_units(&units(stream).collect::<Vec<_>>())
 }
 
 /// x264's or x265's stream of ten pictures of `width` by 64, an IDR every
@@ -890,6 +897,772 @@ fn l283_ffmpegs_vvc_stream_copy_filter_refuses_a_record_of_an_aps() {
       made.is_ok(),
       opens,
       "{held} units: {made:?}; where it opens now, the documentation's limit is gone"
+    );
+  }
+}
+
+/// The lines of `report` on what of a track's sets, its configuration's SEI and
+/// its pictures' references a file's readers lack.
+fn of_sets(report: &mediaencode_ffmpeg::MuxReport) -> Vec<Uncarried> {
+  let told = |line: &&Uncarried| {
+    matches!(
+      line,
+      Uncarried::RandomAccess { .. }
+        | Uncarried::AdaptationSetsUnread { .. }
+        | Uncarried::ReferencesRefused { .. }
+        | Uncarried::Rewritten {
+          rewrite: Rewrite::ConfigurationSeiUnread | Rewrite::ConfigurationSeiRepeated,
+          ..
+        }
+    )
+  };
+  report.uncarried().iter().filter(told).cloned().collect()
+}
+
+/// **L285 — an HEVC configuration's SEI is said to come back with every
+/// picture** (Codex final review of 8d58d67, 201). x265 puts the SEI that names
+/// its options among its headers (`x265_encoder_headers`), so that FFmpeg's
+/// encoder, and any caller of x265's, states it in the configuration; `hvcC`
+/// holds it, this muxer's as FFmpeg's, and FFmpeg's decoder puts what a
+/// record's SEI says beside each frame it makes (`hevc/hevcdec.c` 4112–4159,
+/// 4184; `decode.c` 1607–1612). Of ten pictures of x265's, in every container
+/// that holds a record of them, stated Annex B and as the record:
+///
+/// - the SEI in the configuration at open: beside each of the ten frames, where
+///   the stream's was beside the first alone, and said once, at open
+///   ([`Rewrite::ConfigurationSeiRepeated`]); not of the record, which reads
+///   as its source did;
+/// - in the first picture's packet, as it was coded: beside that frame alone,
+///   and nothing said;
+/// - in a configuration the second key brings: beside that key's frame alone
+///   (`hevc/hevcdec.c` 3864–3866), and nothing said.
+///
+/// PLANT: the line left out, or said of a configuration of no SEI, or of a
+/// packet's.
+#[test]
+fn l285_an_hevc_configurations_sei_is_said_to_come_back_with_every_picture() {
+  let Some(corpus) = Corpus::new() else { return };
+  let (stream, config) = ten(&corpus, HEVC, ("hevc-named", 64, ":info=1"));
+  let sets = without(&config, |unit| !is_set(HEVC, unit));
+  let is_sei = |unit: &[u8]| kind_of(HEVC, unit) == Some(UnitKind::PrefixSei);
+  let first = stream.packets[0].packet();
+  let sei = without(first.data().as_ref(), |unit| !is_sei(unit));
+  assert!(!sei.is_empty(), "the premise: x265's SEI");
+  let stating = [&sets[..], &sei].concat();
+  // Its pictures without it: each as the packet holds it, its sets with it.
+  let bare: Vec<Vec<u8>> = stream
+    .packets
+    .iter()
+    .map(|packet| without(packet.packet().data().as_ref(), is_sei))
+    .collect();
+  for (road, container, tag, complete) in roads(HEVC) {
+    for given in [false, true] {
+      for (how, held) in [
+        ("at open", &(0..10).collect::<Vec<_>>()[..]),
+        ("in band", &[0]),
+        ("at a key", &[5]),
+        ("nowhere", &[]),
+      ] {
+        // Matroska takes no new record.
+        if how == "at a key" && road == "mkv" {
+          continue;
+        }
+        let what = format!("{road}, a record {given}, its SEI {how}");
+        let target = output(
+          &corpus,
+          &format!("l285-{given}-{}.{road}", how.replace(' ', "-")),
+        );
+        let written = |stated: &[u8]| {
+          if given {
+            pure_record(HEVC, stated, complete)
+          } else {
+            stated.to_vec()
+          }
+        };
+        let stated = written(if how == "at open" { &stating } else { &sets });
+        let (mut muxer, report) = FfmpegOwnedMuxer::open(
+          File::create(&target).expect("create"),
+          container.clone(),
+          vec![restated(&(stream.row)(tag), HEVC, &stated, tag, None)],
+          &[],
+          PacketLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        let said: &[Uncarried] = if how == "at open" && !given {
+          &[Uncarried::Rewritten {
+            track: TrackIndex::new(0),
+            rewrite: Rewrite::ConfigurationSeiRepeated,
+          }]
+        } else {
+          &[]
+        };
+        assert_eq!(of_sets(&report), said, "{what}: at open");
+        for (index, packet) in stream.packets.iter().enumerate() {
+          let bytes = if index == 0 && how == "in band" {
+            packet.packet().data().as_ref()
+          } else {
+            &bare[index][..]
+          };
+          let bytes = if given {
+            behind_lengths(bytes)
+          } else {
+            bytes.to_vec()
+          };
+          let beside = (index == 5 && how == "at a key").then(|| written(&stating));
+          wrote(
+            muxer.write_video(offered(packet.packet(), (&bytes, index), beside.as_deref())),
+            &what,
+          );
+        }
+        assert_eq!(of_sets(muxer.report()), said, "{what}");
+        muxer.finish().expect("finished");
+        let (seen, _) = seen_file(&target, None);
+        assert_eq!(seen.pictures.len(), 10, "{what}: ten pictures");
+        let beside: Vec<usize> = (0..10)
+          .filter(|&at| !seen.pictures[at].beside.is_empty())
+          .collect();
+        assert_eq!(beside, held, "{what}: the frames it is beside");
+      }
+    }
+  }
+}
+
+/// A file of two clips joined, and of each picture what the file's reader gives
+/// of it: from its start, and from its second key.
+struct Joined {
+  path: PathBuf,
+  whole: Vec<Shown>,
+  later: Vec<Shown>,
+}
+
+/// Ten pictures of 40 ms at `path`, as FFmpeg reads them from the file's start
+/// and from 200 ms, its second key.
+fn joined(path: PathBuf) -> Joined {
+  let (seen, keys) = seen_file(&path, None);
+  assert_eq!(keys, [0, 200_000], "{}: its two keys", path.display());
+  let (later, _) = seen_file(&path, Some(200_000));
+  Joined {
+    path,
+    whole: seen.pictures,
+    later: later.pictures,
+  }
+}
+
+/// `record`, an `avcC` or `hvcC`, and the packet `bytes` it describes, their
+/// units behind lengths of two bytes and not four.
+fn of_short_lengths(codec: AVCodecID, record: &[u8], bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+  let mut record = record.to_vec();
+  let size = if codec == H264 { 4 } else { 21 };
+  record[size] = record[size] & !3 | 1;
+  let units = prefixed_units(bytes, LengthSize::Four);
+  let bytes = units.flat_map(|unit| {
+    let length = u16::try_from(unit.len()).expect("the premise: a small unit");
+    [&length.to_be_bytes()[..], unit].concat()
+  });
+  (record, bytes.collect())
+}
+
+/// `path`'s track, of no tag, each container's own, and of BT.709 where it
+/// states no matrix, which FLV is refused for (L143).
+fn untagged(path: &Path) -> (Described, Vec<Video>) {
+  use ffmpeg_next::ffi::AVColorSpace as Space;
+  let (mut table, packets) = whole_track(path, TrackKind::Video);
+  let row = reticketed(table.remove(0), |par| {
+    par.codec_tag = 0;
+    if par.color_space == Space::AVCOL_SPC_UNSPECIFIED {
+      par.color_space = Space::AVCOL_SPC_BT709;
+    }
+  });
+  (row, packets.iter().map(video_of).collect())
+}
+
+/// **L286 — a file of two clips joined is copied with both their sets, or not**
+/// (Codex final review of 8d58d67, 202 and 203). Five pictures of x264's of
+/// 64x64 and five of 96x64, of x265's too, joined in MP4, the second's
+/// configuration beside its first key: each sample holds none of the sets its
+/// entry, `avc1` or `hvc1`, holds out of band. Then that file, as its demuxer
+/// hands it, its records made, its units behind lengths of four bytes or of two,
+/// copied:
+///
+/// - into MP4: the same samples and pictures, from its start and from its
+///   second key, and nothing said;
+/// - into FLV, whose reader is handed the first record alone where it starts:
+///   the same from its start; and from its second key pictures of 64x64, which
+///   is said once, of that key ([`Uncarried::RandomAccess`]). 8d58d67 wrote that
+///   file and said nothing;
+/// - into Matroska, which takes one record: the second clip's pictures refused
+///   by name ([`PayloadRule::ParameterSetUnheld`]), and the file the first's.
+///   8d58d67 wrote them, five pictures decoded by the other's sets. In a file of
+///   their own, of the record the first of them brought, they are theirs.
+///
+/// PLANT: the prebuilt record not read, or read of other bytes; the sets of a
+/// packet's new record left in its sample.
+#[test]
+fn l286_a_file_of_two_clips_is_copied_with_both_their_sets_or_refused() {
+  let Some(corpus) = Corpus::new() else { return };
+  for (codec, tag, clips) in [
+    (H264, b"avc1", [("h264-64", 64, ""), ("h264-96", 96, "")]),
+    (HEVC, b"hvc1", [("hevc-64", 64, ""), ("hevc-96", 96, "")]),
+  ] {
+    let [(a, _), (b, config)] = clips.map(|clip| ten(&corpus, codec, clip));
+    let name = a.name;
+    let path = output(&corpus, &format!("l286-{name}.mp4"));
+    let mut muxer = muxer_into(&path, ContainerName::MP4, vec![(a.row)(Some(tag))]);
+    let of_two: Vec<&Video> = [&a, &b]
+      .iter()
+      .flat_map(|clip| &clip.packets[..5])
+      .map(VideoTrackPacket::packet)
+      .collect();
+    for (index, packet) in of_two.iter().enumerate() {
+      let beside = (index == 5).then_some(&config[..]);
+      let packet = offered(packet, (packet.data().as_ref(), index), beside);
+      wrote(muxer.write_video(packet), name);
+    }
+    let (_, report) = muxer.finish_into_sink().expect("finished");
+    assert_eq!(of_sets(&report), [], "{name}: the join");
+    let samples = samples_of(&path);
+    for (index, (sample, packet)) in samples.iter().zip(&of_two).enumerate() {
+      assert_eq!(sample.entry.as_ref(), Some(tag), "{name}: the premise");
+      let units: Vec<Vec<u8>> = units(packet.data().as_ref()).map(<[u8]>::to_vec).collect();
+      let wrong = sampled(codec, sample, &units, &[]);
+      assert_eq!(wrong, None, "{name}: the sample of packet {index}");
+    }
+    let source = joined(path);
+    let widths = |shown: &[Shown]| shown.iter().map(|shown| shown.size.0).collect::<Vec<_>>();
+    assert_eq!(
+      widths(&source.whole),
+      [[64; 5], [96; 5]].concat(),
+      "{name}: the premise: two sizes"
+    );
+    assert_eq!(source.later, source.whole[5..], "{name}: the premise");
+
+    for (road, container, short) in [false, true].into_iter().flat_map(|short| {
+      [
+        ("mp4", ContainerName::MP4, short),
+        ("flv", ContainerName::new("flv"), short),
+        ("mkv", ContainerName::MATROSKA, short),
+      ]
+    }) {
+      let what = format!("{name}, copied into {road}, short lengths {short}");
+      let (mut row, mut packets) = untagged(&source.path);
+      let new = |packet: &Video| {
+        let mut entries = packet.extra().side_data().iter();
+        entries
+          .find(|entry| entry.kind() == NEW as i32)
+          .map(|entry| entry.data().to_vec())
+      };
+      let mut record = new(&packets[5]).expect("the premise: the second's record");
+      if short {
+        let first = stream_extradata_of(&row);
+        for packet in &mut packets {
+          let (_, bytes) = of_short_lengths(codec, &first, packet.data().as_ref());
+          *packet = video_holding(packet, &bytes);
+        }
+        let (first, _) = of_short_lengths(codec, &first, &[]);
+        row = restated(&row, codec, &first, None, None);
+        (record, _) = of_short_lengths(codec, &record, &[]);
+        packets[5]
+          .extra_mut()
+          .set_side_data(vec![side(NEW, &record)]);
+      }
+      let target = output(&corpus, &format!("l286-{name}-copied.{road}"));
+      let mut muxer = muxer_into(&target, container.clone(), vec![row]);
+      for (index, packet) in packets.iter().enumerate() {
+        let packet = VideoTrackPacket::new(TrackIndex::new(0), packet.clone());
+        if road == "mkv" && index >= 5 {
+          refused(&mut muxer, &packet, PayloadRule::ParameterSetUnheld, &what);
+        } else {
+          wrote(muxer.write_video(packet), &what);
+        }
+      }
+      let lines = of_sets(muxer.report());
+      muxer.finish().expect("finished");
+      let of_packets = |from: usize, to: usize| -> Vec<Vec<u8>> {
+        let packets = packets[from..to].iter();
+        packets
+          .map(|packet| packet.data().as_ref().to_vec())
+          .collect()
+      };
+      let written = |path: &Path| -> Vec<Vec<u8>> {
+        samples_of(path)
+          .into_iter()
+          .map(|sample| sample.bytes)
+          .collect()
+      };
+      if road == "mkv" {
+        assert_eq!(lines, [], "{what}");
+        assert_eq!(written(&target), of_packets(0, 5), "{what}");
+        let (seen, _) = seen_file(&target, None);
+        assert_eq!(seen.pictures, source.whole[..5], "{what}: the first's");
+        // What the refusal says to do: a file of its own from that key on.
+        let target = output(&corpus, &format!("l286-{name}-second.{road}"));
+        let row = restated(&untagged(&source.path).0, codec, &record, None, None);
+        let mut muxer = muxer_into(&target, container, vec![row]);
+        for packet in &packets[5..] {
+          let packet = VideoTrackPacket::new(TrackIndex::new(0), packet.clone());
+          wrote(muxer.write_video(packet), &what);
+        }
+        muxer.finish().expect("finished");
+        assert_eq!(written(&target), of_packets(5, 10), "{what}");
+        let (seen, _) = seen_file(&target, None);
+        let shown = |shown: &[Shown]| -> Vec<_> {
+          shown
+            .iter()
+            .map(|shown| (shown.size, shown.picture))
+            .collect()
+        };
+        assert_eq!(shown(&seen.pictures), shown(&source.later), "{what}");
+        continue;
+      }
+      assert_eq!(written(&target), of_packets(0, 10), "{what}");
+      let copy = joined(target);
+      assert_eq!(copy.whole, source.whole, "{what}: from its start");
+      if road == "mp4" {
+        assert_eq!(lines, [], "{what}");
+        assert_eq!(copy.later, source.later, "{what}: from its second key");
+      } else {
+        let [Uncarried::RandomAccess { track, at }] = &lines[..] else {
+          panic!("{what}: its second key, once: {lines:?}");
+        };
+        let micro = at.pts() * 1_000_000 * i64::from(at.timebase().num())
+          / i64::from(at.timebase().den().get());
+        assert_eq!((track.get(), micro), (0, 200_000), "{what}");
+        assert_eq!(widths(&copy.later), [64; 5], "{what}: by the first's sets");
+      }
+    }
+  }
+}
+
+/// **L287 — of a file of two `vvc1` descriptions, the second's pictures are
+/// refused** (the coordinator's ruling on Codex's final review of 8d58d67, 202).
+/// VVenC's pictures of 176x144, then of 128x96 ([`vvc_splice`]), each clip's
+/// sets in a description of its own: a file libavformat writes, its own
+/// conversion left to it. FFmpeg's decoder reads a record once, at open
+/// (`vvc/dec.c` 1280–1284), and passes over the second: not one of the second
+/// clip's pictures does it make of that file. Copied, in every container VVC
+/// has, each is refused by name ([`PayloadRule::ParameterSetUnheld`]) and the
+/// file is the first's four; 8d58d67 wrote them all, and said nothing.
+///
+/// PLANT: a new record taken for one VVC's decoder reads, or the first not read.
+#[test]
+fn l287_the_second_of_two_vvc1_descriptions_is_refused() {
+  let Some(corpus) = Corpus::new() else { return };
+  let (row, frames, ..) = h264_fixture(&corpus);
+  let pictures: Vec<Vec<u8>> = access_units(&vvc_splice())
+    .iter()
+    .map(|units| start_coded(units))
+    .collect();
+  let sets = |at: usize| without(&pictures[at], |unit| !is_set(VVC, unit));
+  let source = output(&corpus, "l287.mp4");
+  let table = vec![restated(&row, VVC, &sets(0), Some(b"vvc1"), None)];
+  let mut muxer = muxer_converting(&source, ContainerName::MP4, table);
+  for (index, picture) in pictures.iter().enumerate() {
+    let key = index % 4 == 0;
+    let flags = if key {
+      PacketFlags::KEY
+    } else {
+      PacketFlags::empty()
+    };
+    let frame = frames[0].clone().with_flags(flags);
+    let bytes = without(picture, |unit| is_set(VVC, unit));
+    let beside = (index == 4).then(|| sets(4));
+    let packet = offered(&frame, (&bytes, index), beside.as_deref());
+    wrote(muxer.write_video(packet), "the source");
+  }
+  muxer.finish().expect("finished");
+  let entries: Vec<_> = samples_of(&source)
+    .iter()
+    .map(|sample| sample.entry)
+    .collect();
+  assert_eq!(entries, [Some(*b"vvc1"); 8], "the premise");
+  let descriptions: usize = written_entries(&source, 78).iter().map(Vec::len).sum();
+  assert_eq!(descriptions, 2, "the premise: two descriptions");
+  // The stream itself, its sets in band: eight pictures.
+  let raw: Vec<_> = pictures
+    .iter()
+    .zip([0, 40, 80, 120, 160, 200, 240, 280])
+    .map(|(picture, at)| (picture.clone(), (at, at)))
+    .collect();
+  let (first, second): (Vec<Shown>, Vec<Shown>) = seen_raw(VVC, &raw)
+    .pictures
+    .into_iter()
+    .partition(|shown| shown.at < Some(160_000));
+  assert_eq!(
+    (first.len(), second.len()),
+    (4, 4),
+    "the premise: the stream decodes"
+  );
+  let (seen, _) = seen_file(&source, None);
+  assert!(
+    second.iter().all(|shown| !seen.pictures.contains(shown)),
+    "the premise: none of the second's of two descriptions"
+  );
+  for (road, container, tag, _) in roads(VVC) {
+    let (row, packets) = untagged(&source);
+    let row = reticketed(row, |par| {
+      par.codec_tag = tag.map_or(0, |tag| u32::from_le_bytes(*tag));
+    });
+    let target = output(&corpus, &format!("l287-copied.{road}"));
+    let mut muxer = muxer_into(&target, container, vec![row]);
+    for (index, packet) in packets.iter().enumerate() {
+      let packet = VideoTrackPacket::new(TrackIndex::new(0), packet.clone());
+      if index < 4 {
+        wrote(muxer.write_video(packet), road);
+      } else {
+        refused(&mut muxer, &packet, PayloadRule::ParameterSetUnheld, road);
+      }
+    }
+    assert_eq!(of_sets(muxer.report()), [], "{road}");
+    muxer.finish().expect("finished");
+    let (copy, _) = seen_file(&target, None);
+    assert_eq!(copy.pictures, first, "{road}: the first clip's four");
+  }
+}
+
+/// **L288 — the pictures after a refused one are said to may refer to it, once,
+/// up to the next IDR picture** (Codex final review of 8d58d67, 208). A caller
+/// that goes on after a refusal that is not of the track's sets — here a decode
+/// time gone by — leaves the file a picture short, and which pictures read that
+/// one no packet says. Ten pictures of one encoder's, an IDR or, of x265's open
+/// groups, a CRA every five, offered Annex B and, where the container takes it,
+/// of a record; a letter each: written (`w`), refused (`r`), refused and then
+/// offered again and written (`a`). The decode times at which
+/// [`Uncarried::ReferencesRefused`] is said, once for each gap, whatever the
+/// container, MPEG-TS and the raw streams too:
+///
+/// - none of a picture offered again, nor of a gap the next IDR ends;
+/// - the first picture written after the gap, where it is no IDR: a CRA too,
+///   whose leading pictures read what came before it;
+/// - nothing is held back: each picture offered at its own time is written;
+/// - the CRA picture that opens a second clip, refused with its sets and
+///   offered again, where the picture before it was refused and was not: the
+///   track is held from that CRA on and let go by it, and the one before it is
+///   missing all the same; where that one was written, none.
+///
+/// And the pictures it speaks of: of x264's two clips, the first's first three
+/// pictures and then the second's from the first whose time is not gone by, those
+/// up to the second's next IDR are not the second's in the file, and those from
+/// it on are. 8d58d67 said nothing of them.
+///
+/// PLANT: the line never said, said of every picture, or of each of one gap; the
+/// gap not ended by an IDR, or ended by a CRA, or by the refused picture no
+/// more; a picture refused before the one whose sets hold the track forgotten
+/// when that one is written.
+#[test]
+fn l288_the_pictures_after_a_refused_one_are_said_to_may_refer_to_it() {
+  let Some(corpus) = Corpus::new() else { return };
+  let open = ":open-gop=1";
+  let (h264, _) = ten(&corpus, H264, ("h264-64", 64, ""));
+  let (hevc, _) = ten(&corpus, HEVC, ("hevc-64", 64, ""));
+  let (cra, _) = ten(&corpus, HEVC, ("hevc-open", 64, open));
+  let is_cra = |stream: &Encoded| {
+    units(stream.packets[5].packet().data().as_ref()).any(|unit| unit[0] >> 1 & 0x3F == 21)
+  };
+  assert!(
+    is_cra(&cra) && !is_cra(&hevc),
+    "the premise: a CRA, and an IDR"
+  );
+  for (stream, plans) in [
+    (
+      &h264,
+      &[
+        ("wwwwwwwwww", &[][..]),
+        ("wwawwwawww", &[]),
+        ("wwwwrwwwww", &[]),
+        ("wrrrrwwwww", &[]),
+        ("wwwwwrwwww", &[6]),
+        ("wrrwwwwrww", &[3, 8]),
+        ("wrwrwwwwww", &[2, 4]),
+        ("wrawwwwwww", &[2]),
+      ][..],
+    ),
+    (&hevc, &[("wwwwrwwwww", &[]), ("wrwwwwrwww", &[2, 7])]),
+    (
+      &cra,
+      &[
+        ("wwwwawwwww", &[]),
+        ("wwwwrwwwww", &[5]),
+        ("wrwwwwwwww", &[2]),
+      ],
+    ),
+  ] {
+    let raw = if stream.codec == H264 { "h264" } else { "hevc" };
+    let streams = ["mpegts", raw].map(|name| (name, ContainerName::new(name), None, false));
+    for (road, container, tag, _) in roads(stream.codec).into_iter().chain(streams) {
+      for &(plan, said) in plans {
+        let what = format!("{}, {road}, {plan}", stream.name);
+        let target = output(&corpus, &format!("l288-{}.{road}", stream.name));
+        let mut muxer = muxer_into(&target, container.clone(), vec![(stream.row)(tag)]);
+        let mut written = Vec::new();
+        for (index, (packet, fate)) in stream.packets.iter().zip(plan.chars()).enumerate() {
+          let packet = packet.packet();
+          if fate != 'w' {
+            // Before the first picture's time, which every container refuses.
+            let late = video_at(packet, Some(40 * index as i64), -40);
+            let error = muxer.write_video(late).expect_err("a time gone by");
+            assert!(
+              !matches!(
+                error,
+                MuxError::Backend {
+                  refusal: FfmpegMuxRefusal::Payload { .. },
+                  ..
+                }
+              ),
+              "{what}: the premise: refused for its time"
+            );
+          }
+          if fate != 'r' {
+            let packet = offered(packet, (packet.data().as_ref(), index), None);
+            wrote(muxer.write_video(packet), &what);
+            written.push(index);
+          }
+        }
+        let expected: Vec<Uncarried> = said
+          .iter()
+          .map(|&index: &i64| Uncarried::ReferencesRefused {
+            track: TrackIndex::new(0),
+            at: ms(40 * index),
+          })
+          .collect();
+        assert_eq!(of_sets(muxer.report()), expected, "{what}");
+        muxer.finish().expect("finished");
+        assert_eq!(samples_of(&target).len(), written.len(), "{what}");
+      }
+    }
+  }
+
+  // A picture gone by, and then the CRA that opens a second clip, of other
+  // sets, refused with them and offered again.
+  let (wide, config) = ten(&corpus, HEVC, ("hevc-open-96", 96, open));
+  assert!(is_cra(&wide), "the premise: a CRA");
+  for (road, container, tag, _) in roads(HEVC) {
+    for lost in [false, true] {
+      let what = format!("{road}, two refused, the second again, the first lost: {lost}");
+      let target = output(&corpus, &format!("l288-again-{lost}.{road}"));
+      let mut muxer = muxer_into(&target, container.clone(), vec![(cra.row)(tag)]);
+      let clips = cra.packets[..5].iter().chain(&wide.packets[5..]);
+      for (index, packet) in clips.enumerate() {
+        let packet = packet.packet();
+        let beside = (index == 5).then_some(&config[..]);
+        let packet = offered(packet, (packet.data().as_ref(), index), beside);
+        if index == 5 || (lost && index == 4) {
+          let late = video_at(packet.packet(), Some(40 * index as i64), -40);
+          let written = muxer.write_video(late);
+          assert!(written.is_err(), "{what}: the premise: a time gone by");
+        }
+        if !(lost && index == 4) {
+          wrote(muxer.write_video(packet), &what);
+        }
+      }
+      let mut said = of_sets(muxer.report());
+      said.retain(|line| matches!(line, Uncarried::ReferencesRefused { .. }));
+      let first = [Uncarried::ReferencesRefused {
+        track: TrackIndex::new(0),
+        at: ms(200),
+      }];
+      assert_eq!(said, first[usize::from(!lost)..], "{what}");
+      muxer.finish().expect("finished");
+      let (seen, _) = seen_file(&target, None);
+      let widths: Vec<_> = seen.pictures.iter().map(|shown| shown.size.0).collect();
+      let before = 5 - usize::from(lost);
+      assert_eq!(widths, [vec![64; before], vec![96; 5]].concat(), "{what}");
+    }
+  }
+
+  // Two clips of one configuration, the second a mirror of the first, whose
+  // times overlap.
+  let mirror = generated(
+    &corpus,
+    "l288-mirror.ts",
+    &[
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=64x64:rate=25:duration=0.4,hflip",
+      "-c:v",
+      "libx264",
+      "-x264-params",
+      "keyint=5:min-keyint=5:bframes=0:scenecut=0",
+    ],
+  );
+  let mirror = Encoded::of("h264-mirror", H264, mirror);
+  let sets = |stream: &Encoded| stream_extradata_of(&(stream.row)(None));
+  assert_eq!(sets(&h264), sets(&mirror), "the premise: one configuration");
+  let raw = |stream: &Encoded| -> Vec<Shown> {
+    let packets = stream.packets.iter().enumerate().map(|(index, packet)| {
+      let at = 40 * index as i64;
+      (packet.packet().data().as_ref().to_vec(), (at, at))
+    });
+    seen_raw(H264, &packets.collect::<Vec<_>>()).pictures
+  };
+  let (ours, theirs) = (raw(&h264), raw(&mirror));
+  assert_eq!((ours.len(), theirs.len()), (10, 10), "the premise");
+  for (road, container, tag, _) in roads(H264) {
+    for given in [false, true] {
+      let what = format!("{road}, a record {given}");
+      let row = if given {
+        let record = pure_record(H264, &sets(&h264), false);
+        restated(&(h264.row)(tag), H264, &record, tag, None)
+      } else {
+        (h264.row)(tag)
+      };
+      let held = |packet: &Video| {
+        let bytes = packet.data().as_ref();
+        if given {
+          behind_lengths(bytes)
+        } else {
+          bytes.to_vec()
+        }
+      };
+      let target = output(&corpus, &format!("l288-overlap-{given}.{road}"));
+      let mut muxer = muxer_into(&target, container.clone(), vec![row]);
+      for (index, packet) in h264.packets[..3].iter().enumerate() {
+        let packet = packet.packet();
+        let packet = video_holding(packet, &held(packet));
+        // Past the second's three first, of which Matroska takes a time again.
+        let at = 40 * index as i64 + 10;
+        wrote(muxer.write_video(video_at(&packet, Some(at), at)), &what);
+      }
+      for (index, packet) in mirror.packets.iter().enumerate() {
+        let packet = packet.packet();
+        let written = muxer.write_video(offered(packet, (&held(packet), index), None));
+        assert_eq!(
+          written.is_ok(),
+          index > 2,
+          "{what}: of the second's {index}"
+        );
+      }
+      let said = [Uncarried::ReferencesRefused {
+        track: TrackIndex::new(0),
+        at: ms(120),
+      }];
+      assert_eq!(of_sets(muxer.report()), said, "{what}");
+      muxer.finish().expect("finished");
+      let (seen, _) = seen_file(&target, None);
+      assert_eq!(seen.pictures.len(), 10, "{what}");
+      for at in 0..3 {
+        assert_eq!(seen.pictures[at].picture, ours[at].picture, "{what}: {at}");
+      }
+      for at in 3..10 {
+        assert_eq!(
+          seen.pictures[at] == theirs[at],
+          at > 4,
+          "{what}: picture {at}, and the line speaks of the IDR's before"
+        );
+      }
+    }
+  }
+}
+
+/// **L289 — a track whose record is not read is copied as it is** (the
+/// coordinator's ruling on Codex's final review of 8d58d67, 202). Ten pictures
+/// of x264's, two keys, and their record cut a byte short of its PPS's end.
+/// What the sets of such a track are is not known, so nothing is judged: in
+/// each container every sample is the packet offered, no picture is refused and
+/// no line is said of its sets,
+///
+/// - the cut record stated at open, the sets in band with each key, or with the
+///   first alone, where a record of no set would have the second said: FFmpeg's
+///   decoder learns no size of the packets' lengths from it (`h264_parse.c`
+///   487–519), and makes no picture of the source or of its copy;
+/// - the record stated at open, the cut one brought by the second packet, and
+///   by the second key another, which is read, and holds the PPS under another
+///   identifier alone: FFmpeg's decoder holds the first record's PPS all the
+///   while, which the pictures read, and they are the stream's.
+///
+/// Of x265's, whose record libavformat's writers parse, a cut one is refused by
+/// name at open ([`MuxOpenError::ConfigurationInvalid`]), and of VVC's FFmpeg's
+/// decoder opens on none.
+///
+/// PLANT: a record that is not read taken for one of no set, at open or beside a
+/// packet.
+#[test]
+fn l289_a_track_whose_record_is_not_read_is_copied_as_it_is() {
+  let Some(corpus) = Corpus::new() else { return };
+  // `record` of `config`, up to the last byte of its PPS, and not that one.
+  let cut = |codec, config: &[u8], record: &[u8]| -> Vec<u8> {
+    let is_pps = |unit: &&[u8]| kind_of(codec, unit) == Some(UnitKind::Pps);
+    let pps = units(config).find(is_pps).expect("a PPS");
+    let at = record.windows(pps.len()).position(|held| held == pps);
+    record[..at.expect("held") + pps.len() - 1].to_vec()
+  };
+  let (stream, config) = ten(&corpus, H264, ("h264-64", 64, ""));
+  let record = pure_record(H264, &config, false);
+  let unread = cut(H264, &config, &record);
+  let renumbered: Vec<Vec<u8>> = units(&config)
+    .map(|unit| match kind_of(H264, unit) {
+      Some(UnitKind::Pps) => naming_pps(unit, 1, |_| 0, 1),
+      _ => unit.to_vec(),
+    })
+    .collect();
+  let renumbered = renumbered.iter().map(Vec::as_slice).collect::<Vec<_>>();
+  let another = pure_record(H264, &start_coded(&renumbered), false);
+  let raw: Vec<_> = stream
+    .packets
+    .iter()
+    .enumerate()
+    .map(|(index, packet)| {
+      let at = 40 * index as i64;
+      (packet.packet().data().as_ref().to_vec(), (at, at))
+    })
+    .collect();
+  let expected = seen_raw(H264, &raw).pictures;
+  assert_eq!(expected.len(), 10, "the premise");
+  for (road, container, tag, _) in roads(H264) {
+    for (how, stated, in_band, brought) in [
+      ("at each key", unread.clone(), &[0, 5][..], [None, None]),
+      ("at the first", unread.clone(), &[0], [None, None]),
+      (
+        "beside",
+        record.clone(),
+        &[],
+        [Some(unread.clone()), Some(another.clone())],
+      ),
+    ] {
+      let what = format!("{road}, {how}");
+      let target = output(&corpus, &format!("l289-{}.{road}", how.replace(' ', "-")));
+      let row = restated(&(stream.row)(tag), H264, &stated, tag, None);
+      let mut muxer = muxer_into(&target, container.clone(), vec![row]);
+      let mut offers = Vec::new();
+      for (index, (bytes, _)) in raw.iter().enumerate() {
+        let bytes = if in_band.contains(&index) {
+          behind_lengths(bytes)
+        } else {
+          behind_lengths(&without(bytes, |unit| is_set(H264, unit)))
+        };
+        let beside = match index {
+          1 => brought[0].as_deref(),
+          5 => brought[1].as_deref(),
+          _ => None,
+        };
+        let packet = offered(stream.packets[index].packet(), (&bytes, index), beside);
+        wrote(muxer.write_video(packet), &what);
+        offers.push(bytes);
+      }
+      assert_eq!(of_sets(muxer.report()), [], "{what}");
+      muxer.finish().expect("finished");
+      let samples = samples_of(&target).into_iter();
+      let samples: Vec<Vec<u8>> = samples.map(|sample| sample.bytes).collect();
+      assert_eq!(samples, offers, "{what}");
+      let (seen, _) = seen_file(&target, None);
+      let read = if how == "beside" { &expected[..] } else { &[] };
+      assert_eq!(seen.pictures, read, "{what}");
+    }
+  }
+
+  let (stream, config) = ten(&corpus, HEVC, ("hevc-64", 64, ""));
+  for (road, container, tag, complete) in roads(HEVC) {
+    let record = cut(HEVC, &config, &pure_record(HEVC, &config, complete));
+    let opened = FfmpegOwnedMuxer::open(
+      File::create(output(&corpus, &format!("l289-hevc.{road}"))).expect("create"),
+      container,
+      vec![restated(&(stream.row)(tag), HEVC, &record, tag, None)],
+      &[],
+      PacketLimits::default(),
+    );
+    assert!(
+      matches!(opened, Err(MuxOpenError::ConfigurationInvalid { .. })),
+      "{road}: refused at open"
     );
   }
 }

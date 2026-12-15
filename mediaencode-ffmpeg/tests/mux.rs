@@ -10055,6 +10055,17 @@ fn stated(codec: CodecId, config: &[u8], complete: bool) -> bool {
   }
 }
 
+/// Whether `config` and `base` are `hvcC`s, and the first holds a parameter
+/// set the second does not.
+fn other_sets(config: &[u8], base: &[u8]) -> bool {
+  use mediaencode::mediaspine::nal::{record::read, sets::SetCodec};
+  let of = |record| read(SetCodec::Hevc, record).map(|(_, units)| units);
+  let (Some(mut of_config), Some(of_base)) = (of(config), of(base)) else {
+    return false;
+  };
+  of_config.any(|unit| SetCodec::Hevc.is_set(unit) && of_base.clone().all(|held| held != unit))
+}
+
 /// A configuration law in each of `containers`, of `cases` — each a
 /// configuration, and whether the container refuses it. At open, a track
 /// `track` makes stating it: refused by name, nothing written; or taken,
@@ -10069,7 +10080,10 @@ fn stated(codec: CodecId, config: &[u8], complete: bool) -> bool {
 /// Matroska's of any — the frame that brings a configuration that is taken
 /// holds its sets in band too; and after one that is refused, what the
 /// frames read is not known, so that the first is refused again until it
-/// states the configuration of `base`.
+/// states the configuration of `base`. So is it after one that holds other sets
+/// than `base`, refused, of a track whose record its source states, its frames
+/// behind lengths (Codex final review of 8d58d67, 202); one that is not read
+/// leaves what they read unknown, and they are written.
 fn configuration_law(
   corpus: &Corpus,
   law: &str,
@@ -10165,6 +10179,17 @@ fn configuration_law(
           );
           untouched!(offered, back);
           wrote(muxer.write_video(bringing(base, unread)), &what);
+          write(&mut muxer, &frames[1..], &what);
+        } else if !own && codec == CodecId::HEVC && other_sets(config, base) {
+          let offered = VideoTrackPacket::new(TrackIndex::new(0), frames[0].clone());
+          let (refusal, back) = by_container(refusing!(muxer.write_video(offered.clone())));
+          assert_eq!(
+            refusal,
+            payload(PayloadRule::ParameterSetUnheld),
+            "{what}, new: what the frame reads is not in the file"
+          );
+          untouched!(offered, back);
+          wrote(muxer.write_video(bringing(base, false)), &what);
           write(&mut muxer, &frames[1..], &what);
         } else {
           write(&mut muxer, frames, &what);
@@ -13292,7 +13317,13 @@ fn hevc_layer_law(
   (base, packets): (&[u8], bool),
   cases: &[(&str, Vec<u8>, bool)],
 ) {
-  let slice = start_coded(&[&escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42])]);
+  let slice = escaped(&hevc_header(19, 0), &[0xAF, 0x88, 0x42]);
+  // Under a record, behind its length.
+  let slice = if base.starts_with(&[1]) {
+    [&(slice.len() as u32).to_be_bytes()[..], &slice].concat()
+  } else {
+    start_coded(&[&slice])
+  };
   let (row, frames) = recoded_fixture(corpus, &slice);
   let track = |config: &[u8]| {
     let row = restated(

@@ -127,7 +127,11 @@ Its versions are its own: they do not move with the rest of the family's.
   does not hold (`RecordError::Unresolved`); a unit repeated whole is
   taken, and nothing deeper is checked. `Avcc::sei_dropped` and
   `Vvcc::holds_sei` say of an SEI unit that a decoder is handed from no
-  part of the record.
+  part of the record, and `Hvcc::holds_sei` of one that FFmpeg's hands back
+  with every picture (the Codex final review of 8d58d67). `record::read`
+  reads a record that is there already, of any of the three codecs: the
+  size of its packets' lengths and its units, in order, where they lie;
+  `None` of one a unit of which does not lie in it.
 - **`nal::sets`: which parameter sets a decoder holds at each packet** (the
   Codex final review of bebd091, findit-studio/mediaio#94). `HeldSets` is
   the state a writer of H.264, HEVC or VVC keeps of a track: by the rules
@@ -136,16 +140,24 @@ Its versions are its own: they do not move with the rest of the family's.
   description that every reader is handed, that only one reading on is, or
   that none is (`Route`, `Readers`). `judge` answers a packet with what it
   may be written as — its length, the record's APSs to copy before it,
-  whether a decoder that starts there lacks a set or an APS, or may
+  whether a decoder that starts there lacks a set or an APS, or may, and
+  whether its picture may read one that was refused before it
   (`Judgment`) — or why it may not be
   (`Refusal`: `Changed`, `Unheld`, `Held`); `written` and `refused` take
   what became of it. It performs no I/O, holds no set's bytes but 128 bits
   of each (SipHash-2-4), is of one size, some 27 KB, and allocates nothing.
+  A `Packet` says how it holds its units (`Framing`): behind start codes, to
+  be rewritten, or behind lengths, to be written as it is, whose sets stay
+  in the file and are judged by what its source's own decoder has read (the
+  Codex final review of 8d58d67, 202). `HeldSets::unknown` is the state of a
+  track whose record is not known, of which nothing is judged
+  (`HeldSets::unjudged`, `HeldSets::forget`) but that gap.
 - **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
   as libavformat's splitter does (`nal_parse_units`), and
   `length_prefixed_len` and `write_length_prefixed` rewrite them behind
   four-byte lengths in two passes — the size, then the bytes into room of
-  that size — allocating nothing.
+  that size — allocating nothing. `prefixed_units` splits a packet whose
+  units lie behind lengths of one to four bytes.
 - **`nal::scan`**: `start_codes`, the search for every `00 00 01` of a
   run of bytes, and `find_start_code`, the first of them. Beside the
   scalar kernel, the reference, a vector kernel in plain, safe Rust — the

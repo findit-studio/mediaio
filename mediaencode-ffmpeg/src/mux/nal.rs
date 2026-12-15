@@ -25,6 +25,9 @@
 //! - **at a packet's new extradata**, its record in the entry's place, so
 //!   that no Annex B configuration reaches a writer of libavformat's.
 //!
+//! A configuration that is a record already is written as it is, and so are
+//! its packets: it is read for the sets it holds alone ([`Given`]).
+//!
 //! What is written is what FFmpeg's own conversion writes, byte for byte —
 //! held by the laws against FFmpeg's writers over real encoders' output —
 //! so that every rule of the muxer's reads the configuration as its caller
@@ -34,8 +37,8 @@
 //! record as long either way.
 
 use mediaencode::mediaspine::nal::{
-  annexb,
-  record::{Avcc, Hvcc, RecordError, Vvcc},
+  Framing, LengthSize, annexb,
+  record::{self, Avcc, Hvcc, RecordError, Vvcc},
   sets::{SetCodec, aps_key},
 };
 
@@ -99,9 +102,11 @@ pub(super) const fn in_band_entry(codec: SetCodec) -> &'static str {
 /// it, for the caller to say: VVC's units of no decoding process, which no
 /// array of `vvcC` holds ([`Vvcc::dropped_units`]); H.264's SEI, which `avcC`
 /// has no place for ([`Avcc::sei_dropped`]), and VVC's, which FFmpeg's decoder
-/// hands back of a packet's alone ([`Vvcc::holds_sei`]); HEVC's
-/// `min_spatial_segmentation_idc` past the 4095 H.265 allows, written as none
-/// ([`Hvcc::segmentation_dropped`]). VVC's prefix APSs, written in band too
+/// hands back of a packet's alone ([`Vvcc::holds_sei`]); HEVC's SEI, which it
+/// hands back with every picture ([`Hvcc::holds_sei`]), but only of the record
+/// it opens with: the one a packet brings it reads with that packet alone, as
+/// it stood in the source; HEVC's `min_spatial_segmentation_idc` past the 4095
+/// H.265 allows, written as none ([`Hvcc::segmentation_dropped`]). VVC's prefix APSs, written in band too
 /// ([`Record::in_band`]), are said at the first packet a copy of them is
 /// written in, not here: a record's may never be (Claude's review of 9672356,
 /// 28).
@@ -109,6 +114,7 @@ pub(super) const fn in_band_entry(codec: SetCodec) -> &'static str {
 pub(super) struct Losses {
   pub(super) units: bool,
   pub(super) sei: bool,
+  pub(super) sei_repeated: bool,
   pub(super) segmentation: bool,
 }
 
@@ -120,6 +126,9 @@ impl Losses {
         .units
         .then_some(super::Rewrite::ConfigurationUnitsDropped),
       self.sei.then_some(super::Rewrite::ConfigurationSeiUnread),
+      self
+        .sei_repeated
+        .then_some(super::Rewrite::ConfigurationSeiRepeated),
       self
         .segmentation
         .then_some(super::Rewrite::SegmentationDropped),
@@ -170,14 +179,16 @@ impl<'a> Record<'a> {
     }
   }
 
-  /// What the record leaves out of its configuration, to be said.
-  pub(super) fn losses(&self) -> Losses {
+  /// What the record leaves out of its configuration, to be said; and, of the
+  /// one a file `opens` with, what a decoder reads of it with every picture.
+  pub(super) fn losses(&self, opens: bool) -> Losses {
     match self {
       Self::Avcc(record) => Losses {
         sei: record.sei_dropped(),
         ..Losses::default()
       },
       Self::Hvcc(record) => Losses {
+        sei_repeated: opens && record.holds_sei(),
         segmentation: record.segmentation_dropped(),
         ..Losses::default()
       },
@@ -239,6 +250,56 @@ impl<'a> Record<'a> {
       _ => false,
     }
   }
+}
+
+/// A configuration record that is written as it is, read for what decides
+/// whether a picture is decoded by its sets ([`record::read`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Given<'a> {
+  codec: SetCodec,
+  record: &'a [u8],
+  size: LengthSize,
+}
+
+impl<'a> Given<'a> {
+  /// `config` as a record of `codec`; `None` of one that is not read.
+  pub(super) fn read(codec: SetCodec, config: &'a [u8]) -> Option<Self> {
+    let (size, _) = record::read(codec, config)?;
+    Some(Self {
+      codec,
+      record: config,
+      size,
+    })
+  }
+
+  /// How the packets it describes hold their units.
+  pub(super) const fn framing(&self) -> Framing {
+    Framing::Length(self.size)
+  }
+
+  /// The parameter sets it holds, in its order: the one thing FFmpeg's
+  /// decoders take of it that a picture reads — a VVC APS of a record reaches
+  /// none ([`Record::in_band`]).
+  pub(super) fn sets(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+    let codec = self.codec;
+    record::read(codec, self.record)
+      .into_iter()
+      .flat_map(|(_, units)| units)
+      .filter(move |unit| codec.is_set(unit))
+  }
+}
+
+/// What a configuration says of its track's parameter sets: one at a time, on
+/// the stack for as long as its packet is asked of, so that no box is allocated
+/// for the record.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Stated<'a> {
+  /// The record this muxer makes of an Annex B one.
+  Made(Record<'a>),
+  /// A record that is written as it is.
+  Given(Given<'a>),
+  /// Nothing that is read: one neither reads.
+  Unread,
 }
 
 /// Which of a packet's units are written behind their lengths.
@@ -335,14 +396,7 @@ where
 /// The in-band units `stated`, each behind its 4-byte length
 /// ([`Record::write_in_band`]).
 fn stated_units(stated: &[u8]) -> impl Iterator<Item = &[u8]> {
-  let mut rest = stated;
-  core::iter::from_fn(move || {
-    let (len, tail) = rest.split_first_chunk::<{ annexb::LENGTH_BYTES }>()?;
-    let len = usize::try_from(u32::from_be_bytes(*len)).ok()?;
-    let unit = tail.get(..len)?;
-    rest = &tail[len..];
-    Some(unit)
-  })
+  annexb::prefixed_units(stated, LengthSize::Four)
 }
 
 /// [`Record::in_band_len`] of the in-band units `stated`.

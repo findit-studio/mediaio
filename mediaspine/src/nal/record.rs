@@ -9,6 +9,9 @@
 //! encoder hands the same parameter sets as an Annex B stream — each behind
 //! a start code — and [`Avcc`], [`Hvcc`] and [`Vvcc`] make the record of it.
 //!
+//! A record another writer made is read back by [`read`]: its units, and the
+//! size of the lengths its packets hold theirs behind.
+//!
 //! # Pure functions over bytes
 //!
 //! Nothing here performs I/O, allocates, or knows of any library. A record
@@ -106,6 +109,7 @@ use core::fmt;
 
 mod avcc;
 mod bits;
+mod given;
 mod hvcc;
 mod identified;
 mod refs;
@@ -116,6 +120,7 @@ mod vvcc;
 mod tests;
 
 pub use avcc::Avcc;
+pub use given::read;
 pub use hvcc::Hvcc;
 pub use refs::{SetRef, Unreadable};
 pub use vvcc::Vvcc;

@@ -4,8 +4,9 @@
 //! start code, `00 00 01`, before each unit (Rec. ITU-T H.264 Annex B;
 //! H.265 Annex B; H.266 Annex B). ISO/IEC 14496-15 sets the unit's length
 //! before it instead (4.3.2, 5.3.2, 8.3.2), which is what an MP4 sample, a
-//! Matroska block and an FLV tag hold. [`units`] reads the first, and
-//! [`write_length_prefixed`] writes the second.
+//! Matroska block and an FLV tag hold. [`units`] reads the first;
+//! [`write_length_prefixed`] writes the second, and [`prefixed_units`] reads
+//! it.
 //!
 //! # The split
 //!
@@ -39,7 +40,10 @@
 
 use core::iter::FusedIterator;
 
-use super::scan::{StartCodes, start_codes};
+use super::{
+  LengthSize,
+  scan::{StartCodes, start_codes},
+};
 
 // The laws build their streams in a `Vec`, so they need an allocator.
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
@@ -92,6 +96,24 @@ pub struct Units<'a> {
   codes: StartCodes<'a>,
   /// Where the next unit begins, past its start code; `None` past the last.
   start: Option<usize>,
+}
+
+/// The NAL units of `bytes`, each behind its big-endian length of `size`
+/// bytes, in order, each read in place: as far as each length fits, a unit of
+/// no byte among them. FFmpeg's splitter refuses a packet whole at a length
+/// that does not (`get_nalsize`, `h2645_parse.h` 130–148 in FFmpeg 9.0.2).
+#[cfg_attr(not(tarpaulin), inline)]
+pub fn prefixed_units(bytes: &[u8], size: LengthSize) -> impl Iterator<Item = &[u8]> + Clone {
+  let mut rest = bytes;
+  core::iter::from_fn(move || {
+    let (prefix, after) = rest.split_at_checked(size.bytes())?;
+    let len = prefix
+      .iter()
+      .fold(0_usize, |len, &byte| len << 8 | usize::from(byte));
+    let (unit, after) = after.split_at_checked(len)?;
+    rest = after;
+    Some(unit)
+  })
 }
 
 /// The next of `codes` that a unit follows: where the code begins in

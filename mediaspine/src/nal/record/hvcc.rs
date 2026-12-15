@@ -17,6 +17,10 @@ const ARRAYS: [(u8, UnitKind); 5] = [
   (40, UnitKind::SuffixSei),
 ];
 
+/// The SEI units' arrays.
+const PREFIX_SEI: usize = 3;
+const SUFFIX_SEI: usize = 4;
+
 /// The arrays `array_completeness` is declared of: the parameter sets'.
 const PARAMETER_SETS: usize = 3;
 
@@ -222,6 +226,14 @@ impl<'a> Hvcc<'a> {
       annexb::units(config).filter_map(|unit| Some((ARRAYS[array(unit)?].1, unit))),
     )?;
     Ok(record)
+  }
+
+  /// Whether the record holds an SEI unit (types 39 and 40), prefix or suffix:
+  /// for the caller to say so, FFmpeg's decoder handing what the record it
+  /// opens with says there with every picture, and not with the first alone
+  /// (`hevc_sei_to_context`, `hevc/hevcdec.c` 4112–4159, 4184).
+  pub const fn holds_sei(&self) -> bool {
+    self.groups[PREFIX_SEI].count + self.groups[SUFFIX_SEI].count > 0
   }
 
   /// A VPS, to its profile, tier and level (H.265, 7.3.2.1).

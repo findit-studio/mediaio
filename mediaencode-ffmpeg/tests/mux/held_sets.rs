@@ -30,7 +30,12 @@
 //! Every packet is offered; one that is refused is dropped, and the caller
 //! goes on. Then:
 //!
-//! - the file holds a packet of each taken, at its times;
+//! - the file holds a packet of each taken, at its times, and each is a sample
+//!   its entry may hold ([`sampled`]): read of the file, unit by unit, none of a
+//!   type the entry it is of forbids there, written out here by hand from
+//!   ISO/IEC 14496-15 ([`forbidden`]), and every other unit of the packet
+//!   offered, its sets among them where the entry holds them in band (Codex
+//!   final review of 8d58d67, 203);
 //! - read from its start, it gives each picture taken as the raw stream gives
 //!   it, and no other;
 //! - sought to each key it advertises, it gives from there what the raw stream
@@ -39,7 +44,28 @@
 //!   a name for nothing is a failure too;
 //! - which packets are taken, and which keys are named, is what the rulings
 //!   say of the cell's axes ([`foretold`]), so that a writer that refuses
-//!   everything fails too.
+//!   everything fails too;
+//! - and no picture is said to may read a refused one
+//!   (`Uncarried::ReferencesRefused`): each that is refused here takes its sets
+//!   with it, so that the track is held until none can (L288 has the others).
+//!
+//! # Tracks whose records their source states
+//!
+//! The same cells, offered as a demuxer hands a file that is copied
+//! ([`Road::given`]): the record, and each picture's units behind their lengths
+//! (Codex final review of 8d58d67, 202). Two things are otherwise. A sample is
+//! the packet offered, byte for byte, whatever its entry says of its sets: that
+//! is the law of such a track, and [`forbidden`] is not asked of it. And what a
+//! picture was coded with is what the source's own decoder has it read
+//! ([`given`]): a configuration beside a packet is read there, after all before
+//! it, so that one of A's restated beside B's pictures has them read A's PPS, in
+//! the source as in the file. Two ways no file that is copied is of: a
+//! configuration no record is made of ([`Way::Partial`]), and one that lacks
+//! the PPS its pictures read ([`Way::Elsewhere`]), which a description and its
+//! samples hold between them (ISO/IEC 14496-15). Nor
+//! is VVC's of an APS in the record alone, or replaced, here: FFmpeg's decoder
+//! reads the source's record at its start alone, as it does the file's, and
+//! what a point lacks of those the source lacks too.
 //!
 //! # Cells that cannot be
 //!
@@ -60,7 +86,12 @@
 //! Where nothing offered says that B's PPS is another — a configuration of
 //! A's restated, or nothing at all, with no picture refused before — the raw
 //! stream as offered is the only truth there is: its B pictures read A's PPS,
-//! there and in the file.
+//! there and in the file. Those cells — [`Before::Whole`] of [`Way::Stale`] and
+//! of [`Way::Never`] — are constructed: no encoder puts out B's pictures
+//! without B's sets. The pictures they expect come of the opening
+//! configuration, A's, and not of B's encoder; what they prove is the writer's
+//! decision, which refuses nothing it cannot tell, and not the encoder's
+//! pictures (Codex final review of 8d58d67, 204).
 //!
 //! # GDR
 //!
@@ -75,7 +106,8 @@
 //! PLANT: any of the five decisions made otherwise — a set left out of a
 //! sample its description does not hold, a hold that a CRA, BLA or GDR picture
 //! ends, a hold never ended, a record's APS copied over a replacement, a key
-//! not named: a cell of it.
+//! not named, a set written into a sample that holds none, where the packet
+//! brings a new configuration too: a cell of it.
 
 use super::*;
 use ffmpeg_next::ffi::AVCodecID;
@@ -139,6 +171,9 @@ struct Road {
   /// Whether its samples may hold parameter sets.
   in_band: bool,
   takes: Takes,
+  /// Whether the source states the record, its packets behind lengths, which
+  /// the muxer writes as they are.
+  given: bool,
 }
 
 const MP4: fn() -> ContainerName = || ContainerName::MP4;
@@ -154,6 +189,7 @@ fn roads_of(codec: AVCodecID) -> Vec<Road> {
     tag,
     in_band,
     takes,
+    given: false,
   };
   match codec {
     AVCodecID::AV_CODEC_ID_H264 => vec![
@@ -182,6 +218,162 @@ fn roads_of(codec: AVCodecID) -> Vec<Road> {
   }
 }
 
+/// The roads of `codec`, of a source that states its record: every sample holds
+/// what its packet does.
+fn given_roads_of(codec: AVCodecID) -> Vec<Road> {
+  let roads = roads_of(codec).into_iter();
+  roads
+    .filter(|road| road.name != "mp4")
+    .map(|road| Road {
+      in_band: true,
+      given: true,
+      ..road
+    })
+    .collect()
+}
+
+/// The NAL unit types a sample of `entry` may not hold: those the entry says
+/// its description alone holds. ISO/IEC 14496-15: H.264's SPS (7), PPS (8) and
+/// SPS extension (13) under `avc1`, and HEVC's VPS (32), SPS (33) and PPS (34)
+/// under `hvc1`, whose arrays are complete; VVC's DCI (13), VPS (14), SPS (15)
+/// and PPS (16) under `vvc1`. Its APSs (17, 18) may stand in either's samples.
+/// Written out here, and read of nothing the crate says.
+fn forbidden(entry: &[u8; 4]) -> &'static [u8] {
+  match entry {
+    b"avc1" => &[7, 8, 13],
+    b"hvc1" => &[32, 33, 34],
+    b"vvc1" => &[13, 14, 15, 16],
+    b"avc3" | b"hev1" | b"vvi1" => &[],
+    other => panic!("an entry of no road: {}", other.escape_ascii()),
+  }
+}
+
+/// The NAL unit type of `unit`, of `codec`.
+fn type_of(codec: AVCodecID, unit: &[u8]) -> u8 {
+  match codec {
+    AVCodecID::AV_CODEC_ID_H264 => unit[0] & 0x1F,
+    AVCodecID::AV_CODEC_ID_HEVC => unit[0] >> 1 & 0x3F,
+    _ => unit[1] >> 3,
+  }
+}
+
+/// A sample of a file: its bytes, and the type of the entry it is of, where its
+/// container has entries.
+pub(super) struct Sample {
+  pub(super) entry: Option<[u8; 4]>,
+  pub(super) bytes: Vec<u8>,
+}
+
+impl Sample {
+  /// Its units, each behind its length of four bytes, which fill it.
+  fn units(&self) -> Option<Vec<&[u8]>> {
+    let (mut units, mut rest) = (Vec::new(), &self.bytes[..]);
+    while !rest.is_empty() {
+      let (length, after) = rest.split_first_chunk::<4>()?;
+      let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+      let (unit, after) = after.split_at_checked(length)?;
+      units.push(unit);
+      rest = after;
+    }
+    Some(units)
+  }
+}
+
+/// The samples of the video track of `path`, each of its entry: MP4's, by its
+/// `stsd`, `stsc` and `stco` (ISO/IEC 14496-12, 8.5.2, 8.7.4 and 8.7.5), which
+/// FFmpeg's demuxer says of the track's first alone.
+pub(super) fn samples_of(path: &Path) -> Vec<Sample> {
+  let mut input = ffmpeg_next::format::input(path).expect("open");
+  let bytes: Vec<Vec<u8>> = input
+    .packets()
+    .map(|(_, packet)| packet.data().unwrap_or_default().to_vec())
+    .collect();
+  let file = std::fs::read(path).expect("the file");
+  let entries = entries_of(&file, bytes.len());
+  bytes
+    .into_iter()
+    .enumerate()
+    .map(|(at, bytes)| Sample {
+      entry: entries.as_ref().map(|entries| entries[at]),
+      bytes,
+    })
+    .collect()
+}
+
+/// The entry of each of the `count` samples of `file`'s one track, an MP4 file
+/// of one `stbl`; `None` of any other.
+fn entries_of(file: &[u8], count: usize) -> Option<Vec<[u8; 4]>> {
+  let mut place = (0, file.len());
+  for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl"] {
+    let (at, end, _) = box_in(file, place, kind)?;
+    place = (at, end);
+  }
+  let body = |kind: &[u8; 4]| box_in(file, place, kind).map(|(at, end, _)| (at, end));
+  let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().expect("four bytes"));
+  let (at, end) = body(b"stsd").expect("an stsd");
+  let entries: Vec<[u8; 4]> = boxes_of(file, at + 8, end)
+    .into_iter()
+    .map(|(kind, ..)| kind)
+    .collect();
+  let (chunks, _) = body(b"stco").or_else(|| body(b"co64")).expect("chunks");
+  let chunks = word(chunks + 4);
+  let (runs, _) = body(b"stsc").expect("an stsc");
+  let run = |index: u32| {
+    let at = runs + 8 + 12 * index as usize;
+    (word(at), word(at + 4), word(at + 8))
+  };
+  let mut samples = Vec::new();
+  let many = word(runs + 4);
+  for index in 0..many {
+    let (first, each, entry) = run(index);
+    let next = if index + 1 < many {
+      run(index + 1).0
+    } else {
+      chunks + 1
+    };
+    let held = ((next - first) * each) as usize;
+    samples.extend(std::iter::repeat_n(entries[entry as usize - 1], held));
+  }
+  assert_eq!(samples.len(), count, "a sample of each packet");
+  Some(samples)
+}
+
+/// What is wrong with `sample`, written of a packet that held `offered`, in
+/// order, which the muxer rewrites from Annex B: a unit its entry forbids, or
+/// one of the packet's that is missing or of another place. A copy of an APS
+/// of `apss` before them is right (L277's fates say where).
+pub(super) fn sampled(
+  codec: AVCodecID,
+  sample: &Sample,
+  offered: &[Vec<u8>],
+  apss: &[Vec<u8>],
+) -> Option<String> {
+  let forbidden = sample.entry.as_ref().map_or(&[][..], forbidden);
+  let Some(units) = sample.units() else {
+    return Some("its lengths do not fill it".to_owned());
+  };
+  let types =
+    |units: &[&[u8]]| -> Vec<u8> { units.iter().map(|unit| type_of(codec, unit)).collect() };
+  let said = |why: &str| Some(format!("{why}: it holds types {:?}", types(&units)));
+  if types(&units).iter().any(|kind| forbidden.contains(kind)) {
+    return said("a set its entry holds out of band");
+  }
+  let kept: Vec<&[u8]> = offered
+    .iter()
+    .map(Vec::as_slice)
+    .filter(|unit| !forbidden.contains(&type_of(codec, unit)))
+    .collect();
+  let own: Vec<&[u8]> = units
+    .iter()
+    .filter(|unit| kept.contains(unit) || apss.iter().all(|aps| aps != *unit))
+    .copied()
+    .collect();
+  if own != kept {
+    return said(&format!("not the packet's units {:?}", types(&kept)));
+  }
+  None
+}
+
 /// How B's parameter sets arrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -191,7 +383,9 @@ enum Way {
   Once,
   /// As its first packet's new extradata alone.
   Beside,
-  /// Both: in band at each, and beside the first.
+  /// Both: in band at each, and beside the first, as A's are with its first
+  /// too: so that under `vvc1`, which takes none that changes, a packet is
+  /// written that holds its sets and brings a configuration.
   Both,
   /// Incomplete: beside the first, its PPS without the SPS that one names.
   Partial,
@@ -678,15 +872,31 @@ impl Source {
     )
   }
 
-  /// The bytes `offer`'s packet holds.
-  fn packet(&self, offer: &Offer) -> Vec<u8> {
+  /// The units `offer`'s packet holds, in order.
+  fn held(&self, offer: &Offer) -> Vec<Vec<u8>> {
     let sets = offer.in_band.map_or(&[][..], |which| &self.sets[which]);
-    self.unit(sets, offer.aps, &offer.units)
+    self.in_order(sets, offer.aps, &offer.units)
   }
 
-  /// A packet of `sets`, the APS of `aps` and `units`: a prefix APS before
-  /// them, a suffix one after.
+  /// `config`'s record, as the source of a track of records states it.
+  fn record(&self, config: Config, complete: bool) -> Vec<u8> {
+    pure_record(self.codec, &self.configuration(config), complete)
+  }
+
+  /// A packet of `sets`, the APS of `aps` and `units`, Annex B.
   fn unit(&self, sets: &[Vec<u8>], aps: Option<(usize, bool)>, units: &[Vec<u8>]) -> Vec<u8> {
+    let units = self.in_order(sets, aps, units);
+    start_coded(&units.iter().map(Vec::as_slice).collect::<Vec<_>>())
+  }
+
+  /// `sets`, the APS of `aps` and `units` in order: a prefix APS before them, a
+  /// suffix one after.
+  fn in_order(
+    &self,
+    sets: &[Vec<u8>],
+    aps: Option<(usize, bool)>,
+    units: &[Vec<u8>],
+  ) -> Vec<Vec<u8>> {
     let aps = self.aps.as_ref().zip(aps).map(|(apss, (which, suffix))| {
       let mut aps = apss[which].clone();
       if suffix {
@@ -698,17 +908,15 @@ impl Source {
       aps
         .iter()
         .filter(move |(_, suffix)| *suffix == wanted)
-        .map(|(aps, _)| &aps[..])
+        .map(|(aps, _)| aps)
     };
-    start_coded(
-      &sets
-        .iter()
-        .map(Vec::as_slice)
-        .chain(at(false))
-        .chain(units.iter().map(Vec::as_slice))
-        .chain(at(true))
-        .collect::<Vec<_>>(),
-    )
+    sets
+      .iter()
+      .chain(at(false))
+      .chain(units)
+      .chain(at(true))
+      .cloned()
+      .collect()
   }
 
   /// The packets of `cell`, in order; `None` of a cell that cannot be.
@@ -818,7 +1026,8 @@ impl Source {
             Way::StaleBoth | Way::Stale => Some(Config::Of(0, reads)),
             Way::InBand | Way::Once | Way::Never => None,
           })
-          .flatten();
+          .flatten()
+          .or_else(|| (way == Way::Both && index == 0).then_some(Config::Of(0, reads)));
         let shown = (base as i64 + picture.shown) * APART;
         offers.push(Offer {
           lost,
@@ -839,6 +1048,26 @@ impl Source {
     }
     Some(offers)
   }
+}
+
+/// `offers` of a source that states its record, each picture's `coded` what the
+/// source's own decoder has it read: the sets of the last packet that held any,
+/// or of the last configuration beside one, which is read before the packet's
+/// units. `None` of a cell no such source is of ([the law](self)).
+fn given(cell: Cell, vvc: bool, mut offers: Vec<Offer>) -> Option<Vec<Offer>> {
+  let unmade = matches!(cell.way, Way::Partial | Way::Elsewhere);
+  if unmade || (vvc && cell.filter != Filter::Repeated) {
+    return None;
+  }
+  let mut now = 0;
+  for offer in &mut offers {
+    if let Some(Config::Of(which, _)) = offer.beside {
+      now = which;
+    }
+    now = offer.in_band.unwrap_or(now);
+    offer.coded = now;
+  }
+  Some(offers)
 }
 
 /// A picture a decoder shows: its time, in microseconds; its width and its
@@ -1154,9 +1383,8 @@ struct Outcome {
 /// law. The failures are told together, and the cells counted by what became
 /// of them. Each road on a thread of its own: FFmpeg's VVC decoder waits more
 /// than it works.
-fn product(corpus: &Corpus, name: &str, source: &Source, cells: &[Cell]) {
+fn product(corpus: &Corpus, name: &str, source: &Source, roads: Vec<Road>, cells: &[Cell]) {
   let known = &Known::default();
-  let roads = roads_of(source.codec);
   let outcomes: Vec<Outcome> = std::thread::scope(|scope| {
     let each: Vec<_> = roads
       .iter()
@@ -1165,7 +1393,14 @@ fn product(corpus: &Corpus, name: &str, source: &Source, cells: &[Cell]) {
         scope.spawn(move || {
           let mut outcome = Outcome::default();
           for &cell in cells {
-            if let Some(offers) = source.offers(cell) {
+            let offers = source.offers(cell).and_then(|offers| {
+              if road.given {
+                given(cell, source.aps.is_some(), offers)
+              } else {
+                Some(offers)
+              }
+            });
+            if let Some(offers) = offers {
               judged(
                 source,
                 road,
@@ -1258,7 +1493,24 @@ fn judged(
   let what = format!("{} {cell:?}", road.name);
   let mut failures = Vec::new();
   let mut fail = |why: String| failures.push(format!("{what}: {why}"));
-  let row = (source.row)(road.tag, &source.configuration(Config::Of(0, 0)));
+  let complete = matches!(road.name, "avc1" | "hvc1" | "vvc1");
+  let configuration = |config: Config| {
+    if road.given {
+      source.record(config, complete)
+    } else {
+      source.configuration(config)
+    }
+  };
+  let held = |offer: &Offer| {
+    let units = source.held(offer);
+    let units: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+    if road.given {
+      length_prefixed_units(&units)
+    } else {
+      start_coded(&units)
+    }
+  };
+  let row = (source.row)(road.tag, &configuration(Config::Of(0, 0)));
   let mut muxer = muxer_into(target, (road.container)(), vec![row]);
 
   // What becomes of each packet, as the muxer has it.
@@ -1268,12 +1520,11 @@ fn judged(
     // Before the first, which every container refuses: a repeat of a first
     // decode time of 0 libavformat takes (`mux.c` 557–566).
     let at = if offer.lost { (0, -APART) } else { offer.at };
-    let mut packet = video_packet(&source.packet(offer), offer.key);
+    let mut packet = video_packet(&held(offer), offer.key);
     if let Some(config) = offer.beside {
-      let configuration = source.configuration(config);
       packet
         .extra_mut()
-        .set_side_data(vec![side(NEW, &configuration)]);
+        .set_side_data(vec![side(NEW, &configuration(config))]);
     }
     let result = muxer.write_video(video_at(&packet, Some(at.0), at.1));
     reasons.push(result.as_ref().err().map(|error| error.to_string()));
@@ -1303,6 +1554,10 @@ fn judged(
     // Every cell's record holds its APSs' key (L284).
     if matches!(uncarried, Uncarried::AdaptationSetsUnread { .. }) {
       fail(format!("{uncarried:?}, of no such APS"));
+    }
+    // Each refused picture's sets hold the track until none can read it.
+    if matches!(uncarried, Uncarried::ReferencesRefused { .. }) {
+      fail(format!("{uncarried:?}, of no such picture"));
     }
     if let Uncarried::RandomAccess { at, .. } = uncarried {
       let named = offers
@@ -1386,6 +1641,29 @@ fn judged(
       "its packets' times {:?}, not {times:?}",
       seen.packets
     ));
+  }
+  // Its samples, each of the packet offered: as it was, of a source that
+  // states its record; else as its entry holds it.
+  for (&at, sample) in taken.iter().zip(samples_of(target)) {
+    let wrong = if road.given {
+      (sample.bytes != held(&offers[at])).then(|| "not the packet offered".to_owned())
+    } else {
+      let holds_none = |entry: &[u8; 4]| !forbidden(entry).is_empty();
+      assert!(
+        sample
+          .entry
+          .as_ref()
+          .is_none_or(|entry| holds_none(entry) != road.in_band),
+        "{what}: the premise: the entry its road names"
+      );
+      let apss = source.aps.as_ref().map_or(&[][..], |apss| &apss[..]);
+      sampled(source.codec, &sample, &source.held(&offers[at]), apss)
+    };
+    if let Some(why) = wrong {
+      let entry = sample.entry.as_ref().map(|entry| entry.escape_ascii());
+      let entry = entry.map_or_else(String::new, |entry| format!(" of `{entry}`"));
+      fail(format!("the sample{entry} of packet {at}: {why}"));
+    }
   }
   let advertised: Vec<i64> = taken
     .iter()
@@ -1519,6 +1797,7 @@ fn l277_h264_every_way_a_set_changes() {
     &corpus,
     "h264",
     &source,
+    roads_of(source.codec),
     &cells(&[Resume::Idr, Resume::Inter], &[Filter::Kept]),
   );
 }
@@ -1532,6 +1811,7 @@ fn l277_hevc_every_way_a_set_changes() {
     &corpus,
     "hevc",
     &source,
+    roads_of(source.codec),
     &cells(
       &[
         Resume::Idr,
@@ -1563,7 +1843,39 @@ fn l277_vvc_every_way_a_set_changes() {
     ],
   );
   all.extend(cells(&[Resume::Recovering], &[Filter::Kept]));
-  product(&corpus, "vvc", &source, &all);
+  product(&corpus, "vvc", &source, roads_of(source.codec), &all);
+}
+
+/// **L277**, of the three codecs' streams copied, their records stated by their
+/// source and their packets written as they are ([the law](self)).
+///
+/// PLANT: a record that is there not read; a set in a packet passed over, or
+/// taken for a reason to refuse it; the packet rewritten.
+#[test]
+fn l277_copied_every_way_a_set_changes() {
+  let Some(corpus) = Corpus::new() else { return };
+  let h264 = Source::encoded(&corpus, AVCodecID::AV_CODEC_ID_H264);
+  let hevc = Source::encoded(&corpus, AVCodecID::AV_CODEC_ID_HEVC);
+  let vvc = Source::vvenc(&corpus);
+  let (idr, inter) = (Resume::Idr, Resume::Inter);
+  for (name, source, resumes, filter) in [
+    ("h264-copied", h264, &[idr, inter][..], Filter::Kept),
+    (
+      "hevc-copied",
+      hevc,
+      &[idr, Resume::Cra, Resume::Bla(16), Resume::Bla(17), inter],
+      Filter::Kept,
+    ),
+    (
+      "vvc-copied",
+      vvc,
+      &[idr, Resume::Cra, Resume::Gdr, inter],
+      Filter::Repeated,
+    ),
+  ] {
+    let roads = given_roads_of(source.codec);
+    product(&corpus, name, &source, roads, &cells(resumes, &[filter]));
+  }
 }
 
 /// **L284 — an APS that only packets held is not known to be read at a later
