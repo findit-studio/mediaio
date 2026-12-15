@@ -2924,7 +2924,8 @@ fn two_different_units_of_one_identifier_make_no_record() {
     let alone = record_under(codec, &sets).expect("a record");
     for (at, set) in sets.iter().enumerate() {
       let named = codec.set_of(set).expect("a set");
-      for place in 0..=sets.len() {
+      // Under Miri, at one place.
+      for place in (0..=sets.len()).take(if cfg!(miri) { 1 } else { usize::MAX }) {
         let mut two = sets.clone();
         two.insert(place, others[at].clone());
         assert_eq!(
@@ -2961,8 +2962,10 @@ fn two_different_units_of_one_identifier_make_no_record() {
   let vvc = SetCodec::Vvc;
   let aps = |params, id, salt| named_set(vvc, UnitKind::PrefixAps, id, params, salt);
   let with = |units: &[Vec<u8>]| record_under(vvc, &[&sets_of(vvc, 1)[..], units].concat());
-  for params in 0..8 {
-    for id in [0, 7, 31] {
+  // Under Miri, one key of a type decoders read and one of a reserved type.
+  let few = cfg!(miri);
+  for params in (0..8).filter(|params| !few || matches!(params, 2 | 7)) {
+    for id in [0, 7, 31].into_iter().take(if few { 1 } else { 3 }) {
       let conflict = if params <= 2 {
         Err(RecordError::Conflicting {
           kind: UnitKind::PrefixAps,

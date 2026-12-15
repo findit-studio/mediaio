@@ -51,7 +51,14 @@ enum Pic {
 
 const PICS: [Pic; 5] = [Pic::Idr, Pic::Cra, Pic::Bla, Pic::Gdr, Pic::Trail];
 
-const CODECS: [SetCodec; 3] = [SetCodec::Avc, SetCodec::Hevc, SetCodec::Vvc];
+/// Under Miri, VVC alone, which has the sets of the others and APSs: each
+/// copy of the state, some 27 KB, takes addresses that Miri seldom gives
+/// again, and a target of 32 bits has 4 GiB of them for every law there is.
+const CODECS: &[SetCodec] = if cfg!(miri) {
+  &[SetCodec::Vvc]
+} else {
+  &[SetCodec::Avc, SetCodec::Hevc, SetCodec::Vvc]
+};
 
 /// The NAL unit types `codec` codes `pic` by: H.264 has no CRA, BLA or GDR
 /// picture, HEVC no GDR, VVC no BLA. Under Miri, the first alone: the state's
@@ -287,7 +294,7 @@ fn picture(codec: SetCodec, pic: Pic, salt: u8) -> Vec<u8> {
 /// PLANT: the set left out where one of its identifier is held.
 #[test]
 fn a_set_is_left_out_only_where_it_is_held_byte_for_byte() {
-  for codec in CODECS {
+  for &codec in CODECS {
     let (held, other) = (config(codec, 1), config(codec, 2));
     let idr = picture(codec, Pic::Idr, 9);
     let restated = [&held[..], core::slice::from_ref(&idr)].concat();
@@ -327,7 +334,7 @@ fn a_set_is_left_out_only_where_it_is_held_byte_for_byte() {
 /// one before it; the PPS alone asked for.
 #[test]
 fn a_picture_is_written_only_by_the_sets_it_reads() {
-  for codec in CODECS {
+  for &codec in CODECS {
     let held = config(codec, 1);
     let idr = picture(codec, Pic::Idr, 9);
     let offer = |units: &[Vec<u8>]| {
@@ -413,7 +420,7 @@ fn a_picture_is_written_only_by_the_sets_it_reads() {
 /// PLANT: VVC's description taken for read; FLV's for every decoder's.
 #[test]
 fn a_new_description_is_held_by_the_decoders_that_read_it() {
-  for codec in CODECS {
+  for &codec in CODECS {
     let (first, second) = (config(codec, 1), config(codec, 2));
     let idr = || picture(codec, Pic::Idr, 9);
     for (readers, reach, alone, later) in [
@@ -491,7 +498,7 @@ fn a_set_is_left_to_the_description_of_its_own_sample() {
 /// 16 to 18, left out.
 #[test]
 fn a_point_to_start_at_is_judged_by_the_description() {
-  for codec in CODECS {
+  for &codec in CODECS {
     let (first, second) = (config(codec, 1), config(codec, 2));
     let opened = || {
       let mut track = Track::new(mp4(codec, false), &first);
@@ -564,7 +571,7 @@ fn a_point_to_start_at_is_judged_by_the_description() {
 /// ends it.
 #[test]
 fn a_hold_ends_at_the_first_refused_picture_or_at_an_idr() {
-  for codec in CODECS {
+  for &codec in CODECS {
     for out_of_band in [true, false] {
       let (first, second) = (config(codec, 1), config(codec, 2));
       let route = route(codec, out_of_band, Readers::Every);
@@ -779,7 +786,7 @@ fn an_idr_picture_ends_a_hold_by_every_set_it_reads() {
 /// PLANT: the sets alone refused; the sets alone end the hold.
 #[test]
 fn a_held_track_takes_its_sets_in_band() {
-  for codec in CODECS {
+  for &codec in CODECS {
     let (first, second) = (config(codec, 1), config(codec, 2));
     let refused = Offer::of(&[sps(codec, 0, 0, 2), picture(codec, Pic::Trail, 1)]);
     let mut track = Track::new(mp4(codec, false), &first);
@@ -812,7 +819,7 @@ fn a_held_track_takes_its_sets_in_band() {
 /// refusal.
 #[test]
 fn a_refusal_holds_the_track_where_the_file_lacks_what_it_states() {
-  for codec in CODECS {
+  for &codec in CODECS {
     let (first, second) = (config(codec, 1), config(codec, 2));
     let trail = picture(codec, Pic::Trail, 1);
     let after = |offer: &Offer| {
@@ -860,8 +867,11 @@ fn a_refusal_holds_the_track_where_the_file_lacks_what_it_states() {
 #[test]
 fn the_records_aps_is_copied_only_where_it_is_what_is_stated() {
   let vvc = SetCodec::Vvc;
-  for params in 0..8 {
-    for id in [0, 7, 31] {
+  // Under Miri, one key of a type decoders read and one of a reserved type,
+  // on one route.
+  let few = cfg!(miri);
+  for params in (0..8).filter(|params| !few || matches!(params, 2 | 7)) {
+    for id in [0, 7, 31].into_iter().take(if few { 1 } else { 3 }) {
       let key = params * 32 + id;
       let bit = if params <= 2 { 1_u128 << key } else { 0 };
       let mut record = config(vvc, 1);
@@ -872,7 +882,10 @@ fn the_records_aps_is_copied_only_where_it_is_what_is_stated() {
         mp4(vvc, true),
         mp4(vvc, false),
         route(vvc, false, Readers::None),
-      ] {
+      ]
+      .into_iter()
+      .take(if few { 1 } else { 3 })
+      {
         let mut track = Track::new(route, &record);
         let mut offer = |units: &[Vec<u8>]| {
           let judgment = track.offer(&Offer::of(units)).expect("written");
@@ -995,7 +1008,7 @@ fn an_aps_of_a_refused_packet_is_lost_until_it_comes_again() {
 /// configuration of no set taken to leave out every one.
 #[test]
 fn a_configuration_states_the_sets_it_leaves_out_to_be_read_no_more() {
-  for codec in CODECS {
+  for &codec in CODECS {
     for out_of_band in [false, true] {
       let first = config(codec, 1);
       let mut other = first.clone();
@@ -1029,7 +1042,7 @@ fn a_configuration_states_the_sets_it_leaves_out_to_be_read_no_more() {
 /// PLANT: an unread configuration taken for none.
 #[test]
 fn an_unread_configuration_leaves_no_set_known() {
-  for codec in CODECS {
+  for &codec in CODECS {
     let first = config(codec, 1);
     let bytes = annex_b(&[picture(codec, Pic::Idr, 1)]);
     let packet = Packet {
@@ -1060,7 +1073,7 @@ fn an_unread_configuration_leaves_no_set_known() {
 /// description is not known; one of no unit that is read holding none.
 #[test]
 fn a_track_of_an_unknown_description_is_judged_once_one_is_read() {
-  for codec in CODECS {
+  for &codec in CODECS {
     let (first, second) = (config(codec, 1), config(codec, 2));
     let bytes = annex_b(&[picture(codec, Pic::Idr, 4)]);
     // Behind their lengths, as a configuration that is a record has them.
@@ -1222,7 +1235,7 @@ impl Rng {
 #[test]
 fn every_picture_is_decoded_by_the_sets_it_was_coded_with() {
   let mut outcomes = BTreeMap::<String, [u32; 4]>::new();
-  for codec in CODECS {
+  for &codec in CODECS {
     for (out_of_band, readers, dropped) in [
       (true, mp4(codec, true).readers, false),
       (false, mp4(codec, false).readers, false),
