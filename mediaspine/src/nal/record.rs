@@ -122,6 +122,7 @@ mod tests;
 pub use avcc::Avcc;
 pub use given::read;
 pub use hvcc::Hvcc;
+pub(crate) use hvcc::{SeiKinds, sei_kinds};
 pub use refs::{SetRef, Unreadable};
 pub use vvcc::Vvcc;
 

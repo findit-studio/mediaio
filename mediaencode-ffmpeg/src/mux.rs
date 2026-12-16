@@ -1766,7 +1766,8 @@ use mediaencode::mediaspine::nal::{
   Framing, LengthSize,
   record::RecordError,
   sets::{
-    self, Brought, HeldSets, Judgment, Packet, Reach, Readers, RefusedPictures, Route, SetCodec,
+    self, Brought, HeldSets, Judgment, Packet, Reach, Readers, RecordSei, RefusedPictures, Route,
+    SetCodec,
   },
 };
 use records::{Units, Writer, Wrote};
@@ -3815,14 +3816,18 @@ pub enum Uncarried {
   ///   one that starts here does not, splitting the packets by the first
   ///   (Codex final review of 8fbd3e0, 301). Where no reader takes the new
   ///   one, such a packet is refused ([`PayloadRule::LengthSizeChanged`]);
-  /// - or, in FLV, that header holds other SEI than the HEVC configuration in
-  ///   use, which holds some: FFmpeg's decoder hands a record's SEI beside the
-  ///   pictures, a reader from the start that configuration's, with the frame
-  ///   of the packet that brought it, and one that starts here the header's
-  ///   alone, where one of MP4, which keeps a description of each, is handed
-  ///   the one in use (`hevc/hevcdec.c` 3864–3866, 4112–4159; L285). Its
-  ///   pictures are decoded alike. Which messages the packet repeats in band
-  ///   is not read, so this says that the point may read otherwise;
+  /// - or, in FLV, that header holds other SEI than the HEVC configuration a
+  ///   packet brought, which holds some, and this point is the first picture
+  ///   after it: FFmpeg's decoder hands a record's SEI beside the pictures, a
+  ///   reader from the start that configuration's beside this frame, and one
+  ///   that starts here the header's alone, where one of MP4, which keeps a
+  ///   description of each, is handed the one in use (`hevc/hevcdec.c`
+  ///   3864–3866, 4112–4159; L285). Its pictures are decoded alike. Not where
+  ///   the packet holds the same SEI units in band, which both read, as x265
+  ///   states its headers again at each key; nor at a later point, where the
+  ///   reader from the start is handed that configuration's user data no more
+  ///   (`h2645_sei.c` 383–394) and the one that starts there lacks nothing
+  ///   (Codex final review of 5477665, 402);
   /// - or they may read a VVC APS that a packet, by a prefix or a suffix APS,
   ///   has replaced since the record gave it, and that this point does not
   ///   repeat: the replacement is not kept to be copied, and the record's would
@@ -4211,17 +4216,26 @@ pub enum Rewrite {
   /// Of the messages FFmpeg 9.0.2's decoder reads
   /// ([`Hvcc::sei_repeated`](mediaencode::mediaspine::nal::record::Hvcc::sei_repeated),
   /// which cites it): user data unregistered (payload type 5) and the 3D
-  /// reference displays information (176) are said, which in a stream it hands
-  /// with one picture, or none. A mastering display colour volume (137) and a
-  /// content light level (144), which it keeps for the coded video sequence
-  /// and so for every picture of a stream that states them at each IRAP
-  /// picture, as HDR10 encoders do, and an ambient viewing environment (148),
-  /// which it keeps until it is flushed, are not: a configuration of those
-  /// alone reads as its stream does (Codex final review of 8fbd3e0, 302; L285).
-  /// Nor is any other, which it hands of a record as of the first packet.
+  /// reference displays information (176) are said at open, which in a stream
+  /// it hands with one picture, or none. A mastering display colour volume
+  /// (137) and a content light level (144) it keeps for the coded video
+  /// sequence, and so for every picture of a stream that states them at each
+  /// IRAP picture, as HDR10 encoders do: a configuration of those reads as its
+  /// stream does (Codex final review of 8fbd3e0, 302; L285) until a coded
+  /// video sequence that does not state one the record does — a clip without
+  /// HDR10 joined after one with it — whose pictures it hands the record's
+  /// where the stream gives none. That is said at the packet of the first
+  /// picture so handed
+  /// ([`RecordSei`](mediaencode::mediaspine::nal::sets::RecordSei), which
+  /// cites the decoder; Codex final review of 5477665, 405; L292). FFmpeg's own
+  /// writer makes the same records, and its reader reads them so; `ffmpeg -c
+  /// copy` writes none of these, its `hvcC` made of the parameter sets alone
+  /// (`extract_extradata`). An ambient viewing environment (148), which the
+  /// decoder keeps until it is flushed, is not said, nor is any other, which
+  /// it hands of a record as of the first packet.
   ///
-  /// Said at open alone: of a configuration a packet brings, the decoder hands
-  /// the SEI with that packet's picture and no other (`hevcdec.c` 3864–3866).
+  /// Of a configuration a packet brings, the decoder hands the SEI with that
+  /// packet's picture and no other (`hevcdec.c` 3864–3866): that is not said.
   /// Nor is it said of a record that is written as it is, which reads as its
   /// source did. H.264's and VVC's is the other case, handed back with no
   /// picture ([`Self::ConfigurationSeiUnread`]).
@@ -6042,6 +6056,7 @@ impl Sets {
       framing,
       in_band: Vec::new(),
       point: None,
+      sei: None,
     }))
   }
 
@@ -6090,6 +6105,12 @@ struct TrackSets {
   /// The decode time of the last random access point written, the track's
   /// first packet counted as one.
   point: Option<Timestamp>,
+  /// Of an HEVC record this muxer makes, which the file opens with and which
+  /// states a mastering display or a content light level, what the stream
+  /// gives each picture of those, until a picture is handed the record's where
+  /// it gives none, which is said once ([`Rewrite::ConfigurationSeiRepeated`];
+  /// Codex final review of 5477665, 405): `None` of any other, or once said.
+  sei: Option<RecordSei>,
 }
 
 /// What a track whose description holds no record keeps of its sets
@@ -6255,6 +6276,10 @@ struct SetsStep {
   /// one libavformat makes the record of ([`TrackState::unconverted`]), or a
   /// record that is not read.
   foreign: bool,
+  /// What the stream gives of the record's lasting SEI after it
+  /// ([`TrackSets::sei`]), and whether its picture is handed the record's
+  /// where it gives none: `None` where nothing is kept.
+  sei: Option<(RecordSei, bool)>,
 }
 
 /// What the muxer keeps of a track while it writes.
@@ -13019,6 +13044,9 @@ where
                     framing: Some(Framing::AnnexB),
                     in_band,
                     point: None,
+                    // Said at open already, the same line, where the record
+                    // holds user data: then nothing is kept.
+                    sei: record.lasting_sei().filter(|_| !record_losses.sei_repeated),
                   })));
                 }
                 Err(RecordError::UpperLayer(_)) => {
@@ -14529,6 +14557,7 @@ where
       reach,
       judgment,
       foreign,
+      sei,
     } = step;
     sets
       .held
@@ -14540,6 +14569,8 @@ where
     if judgment.access || sets.point.is_none() {
       sets.point = state.last;
     }
+    // Once said, nothing more to judge.
+    sets.sei = sei.and_then(|(sei, outlived)| (!outlived).then_some(sei));
     state.sets = Some(Sets::Read(sets));
   }
 
@@ -15020,7 +15051,15 @@ where
       .record
       .map(|(.., losses)| losses)
       .unwrap_or_default();
-    for rewrite in losses.rewrites().chain(copied) {
+    // The record's mastering display or content light level handed beside a
+    // picture the stream gives none of, once a track (Codex final review of
+    // 5477665, 405).
+    let outlived = choices
+      .sets
+      .and_then(|step| step.sei)
+      .is_some_and(|(_, outlived)| outlived)
+      .then_some(Rewrite::ConfigurationSeiRepeated);
+    for rewrite in losses.rewrites().chain(copied).chain(outlived) {
       let line = Uncarried::Rewritten { track, rewrite };
       if !self.report.uncarried.contains(&line) {
         try_push(&mut uncarried, line)?;
@@ -16774,6 +16813,7 @@ fn check_packet_rules<'p>(
       reach: Reach::Dropped,
       judgment: stream.pictures.judge(SetsPacket::held(payload, framing)),
       foreign: false,
+      sei: None,
     });
   }
   if let Some(Sets::Read(sets)) = &state.sets {
@@ -16843,10 +16883,17 @@ fn check_packet_rules<'p>(
         prefix,
       });
     }
+    // The record's mastering display and content light level, which the file's
+    // reader hands beside every picture, against the coded video sequences
+    // the stream states them in.
+    let sei = sets
+      .sei
+      .map(|sei| sei.after(offered.packet, offered.brought(reach)));
     sets_step = Some(SetsStep {
       reach,
       judgment,
       foreign,
+      sei,
     });
   }
   // The sizes the container's arithmetic holds the packet to, as written: a

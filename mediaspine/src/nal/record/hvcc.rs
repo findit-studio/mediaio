@@ -75,20 +75,64 @@ fn header(first: u8, second: u8, index: usize) -> Result<u8, Field> {
   }
 }
 
-/// The SEI payload types FFmpeg's decoder hands with every picture where the
-/// record it opens with holds them, and not where a stream does
-/// ([`Hvcc::sei_repeated`]): user data unregistered and 3D reference displays
-/// information (H.265, Table D.1; `sei.h` 35, 127).
-const SEI_REPEATED: [u64; 2] = [5, 176];
+/// Kinds of SEI message, a bit each (H.265, Table D.1): those an HEVC record's
+/// SEI is judged by, as FFmpeg's decoder reads them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SeiKinds(u8);
 
-/// Whether the prefix SEI unit whose payload, past its header, is `payload`
-/// holds a message of [`SEI_REPEATED`]'s types, its messages read as FFmpeg
-/// reads them (`decode_nal_sei_message`, `hevc/sei.c` 264–319): each its
-/// type's bytes and its size's, `0xFF` and one more, and its payload, until
-/// the bytes before the last end; the last byte, the RBSP's trailing bits,
-/// none's. A message that does not fit ends the reading, and so does one the
-/// decoder refuses ([`message`]): what it read before it, it keeps.
-fn sei_repeated(payload: &[u8]) -> bool {
+impl SeiKinds {
+  /// None.
+  pub(crate) const NONE: Self = Self(0);
+  /// User data unregistered (payload type 5) and the 3D reference displays
+  /// information (176): handed with every picture where the record the decoder
+  /// opens with holds them, and with one picture or none where a stream does
+  /// ([`Hvcc::sei_repeated`]; `sei.h` 35, 127).
+  pub(crate) const ONCE: Self = Self(1);
+  /// A mastering display colour volume (137), which a stream's decoder keeps
+  /// for the coded video sequence ([`RecordSei`](crate::nal::sets::RecordSei)).
+  pub(crate) const MASTERING: Self = Self(2);
+  /// A content light level (144), kept as [`Self::MASTERING`] is.
+  pub(crate) const LIGHT: Self = Self(4);
+
+  /// The kind of a message of payload type `kind`.
+  const fn of(kind: u64) -> Self {
+    match kind {
+      5 | 176 => Self::ONCE,
+      137 => Self::MASTERING,
+      144 => Self::LIGHT,
+      _ => Self::NONE,
+    }
+  }
+
+  /// Both.
+  pub(crate) const fn and(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+
+  /// Those of `self` that are not of `other`.
+  pub(crate) const fn but(self, other: Self) -> Self {
+    Self(self.0 & !other.0)
+  }
+
+  /// Whether it holds every kind of `other`.
+  pub(crate) const fn holds(self, other: Self) -> bool {
+    self.0 & other.0 == other.0
+  }
+
+  /// Whether it holds none.
+  pub(crate) const fn is_none(self) -> bool {
+    self.0 == 0
+  }
+}
+
+/// The kinds of the messages the prefix SEI unit whose payload, past its
+/// header, is `payload` holds ([`SeiKinds`]), its messages read as FFmpeg reads
+/// them (`decode_nal_sei_message`, `hevc/sei.c` 264–319): each its type's
+/// bytes and its size's, `0xFF` and one more, and its payload, until the bytes
+/// before the last end; the last byte, the RBSP's trailing bits, none's. A
+/// message that does not fit ends the reading, and so does one the decoder
+/// refuses ([`message`]): what it read before it, it keeps.
+pub(crate) fn sei_kinds(payload: &[u8]) -> SeiKinds {
   /// A value of bytes of `0xFF` and one more, each read where `need` bytes
   /// are left of `left`.
   fn value(bits: &mut Bits<'_>, left: &mut u64, need: u64) -> Option<u64> {
@@ -113,30 +157,30 @@ fn sei_repeated(payload: &[u8]) -> bool {
   }
   let mut left = count.saturating_sub(1);
   let mut bits = Bits::new(payload);
+  let mut kinds = SeiKinds::NONE;
   while left > 0 {
     // A type read while two bytes are left, a size while one is.
     let Some(kind) = value(&mut bits, &mut left, 2) else {
-      return false;
+      break;
     };
     let Some(size) = value(&mut bits, &mut left, 1) else {
-      return false;
+      break;
     };
     if size > left {
-      return false;
+      break;
     }
     left -= size;
-    match message(kind, size, &mut bits) {
-      Some(true) => return true,
-      Some(false) => {}
-      None => return false,
-    }
+    let Some(read) = message(kind, size, &mut bits) else {
+      break;
+    };
+    kinds = kinds.and(read);
   }
-  false
+  kinds
 }
 
 /// What FFmpeg's decoder makes of a prefix SEI message of the type `kind`,
-/// whose `size` bytes of payload `bits` reads next, and reads: whether it is
-/// of [`SEI_REPEATED`]'s types; or `None`, where the decoder refuses it for
+/// whose `size` bytes of payload `bits` reads next, and reads: its kind
+/// ([`SeiKinds`]); or `None`, where the decoder refuses it for
 /// its bytes, which ends its reading of the unit — user data of fewer than its
 /// 16 bytes of UUID (`h2645_sei.c` 67–76), a mastering display colour volume
 /// of fewer than 24 (240–246), a content light level of fewer than 4
@@ -148,7 +192,7 @@ fn sei_repeated(payload: &[u8]) -> bool {
 /// picture timing (`hevc/sei.c` 52–80), the 3D reference displays
 /// information (168–221) and a film grain among them — is taken as read: of
 /// those the caller may say more than the decoder hands, never less.
-fn message(kind: u64, size: u64, bits: &mut Bits<'_>) -> Option<bool> {
+fn message(kind: u64, size: u64, bits: &mut Bits<'_>) -> Option<SeiKinds> {
   let least = match kind {
     5 => 16,
     137 => 24,
@@ -170,7 +214,7 @@ fn message(kind: u64, size: u64, bits: &mut Bits<'_>) -> Option<bool> {
     read = 64;
   }
   bits.skip(size * 8 - read).ok()?;
-  Some(SEI_REPEATED.contains(&kind))
+  Some(SeiKinds::of(kind))
 }
 
 /// HEVC's `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15, 8.3.3.1), of
@@ -228,10 +272,9 @@ pub struct Hvcc<'a> {
   chroma_depth: u8,
   temporal_layers: u8,
   nested: bool,
-  /// Whether a prefix SEI unit holds a message FFmpeg's decoder hands with
-  /// every picture where the record is the one it opens with
+  /// The kinds of the messages its prefix SEI units hold
   /// ([`sei_repeated`](Self::sei_repeated)).
-  sei_repeated: bool,
+  sei: SeiKinds,
   groups: [Group; ARRAYS.len()],
 }
 
@@ -279,7 +322,7 @@ impl<'a> Hvcc<'a> {
       chroma_depth: 0,
       temporal_layers: 0,
       nested: false,
-      sei_repeated: false,
+      sei: SeiKinds::NONE,
       groups: [Group::default(); ARRAYS.len()],
     };
     for unit in annexb::units(config) {
@@ -303,7 +346,7 @@ impl<'a> Hvcc<'a> {
         UnitKind::Sps => record.sps(&mut bits),
         UnitKind::Pps => record.pps(&mut bits),
         UnitKind::PrefixSei => {
-          record.sei_repeated |= sei_repeated(payload);
+          record.sei = record.sei.and(sei_kinds(payload));
           Ok(())
         }
         _ => Ok(()),
@@ -368,12 +411,21 @@ impl<'a> Hvcc<'a> {
   ///   its state as a first packet's is, for its first picture
   ///   (`ff_h2645_sei_to_frame`, `h2645_sei.c` 518–695; `hevcdec.c` 3085–3150).
   ///
-  /// So of 5 and 176 alone it is said: a record of no other SEI reads as its
-  /// stream would. A message the decoder cannot read, or refuses for its
+  /// So of 5 and 176 alone it is said here: a record of no other SEI reads as
+  /// its stream would — but where a later coded video sequence states neither
+  /// its mastering display nor its content light level, which the record's
+  /// outlives in the decoder's context: that is judged packet by packet
+  /// ([`RecordSei`](crate::nal::sets::RecordSei); Codex final review of
+  /// 5477665, 405). A message the decoder cannot read, or refuses for its
   /// bytes, ends what it reads of the unit (`hevc/sei.c` 264–319, 225–250), and
   /// so does this.
   pub const fn sei_repeated(&self) -> bool {
-    self.sei_repeated
+    self.sei.holds(SeiKinds::ONCE)
+  }
+
+  /// The kinds of the messages its prefix SEI units hold.
+  pub(crate) const fn sei_kinds(&self) -> SeiKinds {
+    self.sei
   }
 
   /// A VPS, to its profile, tier and level (H.265, 7.3.2.1).

@@ -161,7 +161,8 @@ crate moves only when it changes.
     written, and that a reader starting there cannot decode: a set sent in
     band before it and not again, FLV's new sequence header, which a reader
     that seeks past it is not handed — its sets, the size of its lengths, or
-    an HEVC record's SEI, which that reader is not handed beside the pictures
+    an HEVC record's SEI, which that reader is not handed beside the first
+    picture after it, where its packet does not state the same in band
     (L285, L291) — or an APS replaced since the record and neither in its
     packet nor copied.
   - `PayloadRule::LengthSizeChanged`: a packet behind lengths of another size
@@ -213,9 +214,13 @@ crate moves only when it changes.
   track opens with, which `hvcC` holds, this muxer's as FFmpeg's, and which
   FFmpeg's decoder hands back with every picture, not the first alone: said
   once, at open, of user data unregistered and the 3D reference displays
-  information, and not of a mastering display, a content light level or an
-  ambient viewing environment, which it keeps for the stream's pictures
-  anyway (L285, of a real HDR10 encode).
+  information; of a mastering display or a content light level, which it
+  keeps for the stream's pictures anyway (L285, of a real HDR10 encode), at
+  the packet of the first picture of a coded video sequence that does not
+  state one the record does, which the decoder hands the record's (the Codex
+  final review of 5477665, 405; L292, of an HDR10 clip joined to one
+  without); and not of an ambient viewing environment. FFmpeg's own writer
+  makes the same records, and its reader reads them so.
 - Matroska's block is held to its bound with the APSs copied into it (L280),
   and a track whose record this muxer makes is added to libavformat without
   the configuration the record is made of, which it held a copy of until the

@@ -926,7 +926,10 @@ fn of_sets(report: &mediaencode_ffmpeg::MuxReport) -> Vec<Uncarried> {
 /// holds it, this muxer's as FFmpeg's, and FFmpeg's decoder puts what a
 /// record's SEI says beside each frame it makes (`hevc/hevcdec.c` 4112–4159,
 /// 4184; `decode.c` 1607–1612). Of ten pictures of x265's, in every container
-/// that holds a record of them, stated Annex B and as the record:
+/// that holds a record of them, stated Annex B and as the record — and what is
+/// handed beside a frame, its user data's UUID and payload byte for byte, the
+/// encoder's own as FFmpeg reads them of its stream (Codex final review of
+/// 5477665, 403: a writer that changed the UUID passed):
 ///
 /// - the SEI in the configuration at open: beside each of the ten frames, where
 ///   the stream's was beside the first alone, and said once, at open
@@ -934,13 +937,19 @@ fn of_sets(report: &mediaencode_ffmpeg::MuxReport) -> Vec<Uncarried> {
 ///   as its source did;
 /// - in the first picture's packet, as it was coded: beside that frame alone,
 ///   and nothing said;
-/// - in a configuration the second key brings: beside that key's frame alone
-///   (`hevc/hevcdec.c` 3864–3866), and nothing said; but in FLV, whose reader
-///   that starts at that key opens with the header, of none, and is handed it
-///   with no frame, where MP4's and MOV's is handed it with that key's, that
-///   key is said ([`Uncarried::RandomAccess`]; Codex final review of 8fbd3e0,
-///   301: what else of the record a reader takes from the opening one). 8fbd3e0
-///   said nothing.
+/// - in a configuration the second key brings, of twenty pictures, a key every
+///   five: beside that key's frame alone (`hevc/hevcdec.c` 3864–3866), and
+///   nothing said; but in FLV, whose reader that starts at that key opens with
+///   the header, of none, and is handed it with no frame, where MP4's and
+///   MOV's is handed it with that key's, that key is said
+///   ([`Uncarried::RandomAccess`]; Codex final review of 8fbd3e0, 301: what
+///   else of the record a reader takes from the opening one). 8fbd3e0 said
+///   nothing. Not the keys after it, whose frames the reader that read on is
+///   handed it with no more, and one that starts there neither: from each,
+///   FLV's reader makes what it makes reading on (Codex final review of
+///   5477665, 402: 5477665 said both). MP4's reader that starts there is handed
+///   it again, as stock FFmpeg's copy is: an issue of its own, older than #94
+///   (401), not judged here.
 ///
 /// And of the messages the decoder keeps in a stream too, nothing is said (Codex
 /// final review of 8fbd3e0, 302): x265's HDR10 encode states a mastering display
@@ -952,11 +961,30 @@ fn of_sets(report: &mediaencode_ffmpeg::MuxReport) -> Vec<Uncarried> {
 ///
 /// PLANT: the line left out, or said of a configuration of no SEI, or of a
 /// packet's, or of HDR10's alone; a copied record's SEI not handed to the
-/// state.
+/// state; the record's user data's UUID changed; a key after the one the SEI
+/// came with said.
 #[test]
 fn l285_an_hevc_configurations_sei_is_said_to_come_back_with_every_picture() {
   let Some(corpus) = Corpus::new() else { return };
   let (stream, config) = ten(&corpus, HEVC, ("hevc-named", 64, ":info=1"));
+  // What FFmpeg reads beside the encoder's frames: its user data, each
+  // entry's kind and bytes, folded — beside the first, and the key it states
+  // its headers again at.
+  let (source, _) = seen_file(&stream.source, None);
+  let named = source.pictures[0].beside.clone();
+  assert!(
+    !named.is_empty()
+      && source
+        .pictures
+        .iter()
+        .all(|shown| shown.beside.is_empty() || shown.beside == named),
+    "the premise: x265's user data: {:?}",
+    source
+      .pictures
+      .iter()
+      .map(|shown| &shown.beside)
+      .collect::<Vec<_>>()
+  );
   let sets = without(&config, |unit| !is_set(HEVC, unit));
   let is_sei = |unit: &[u8]| kind_of(HEVC, unit) == Some(UnitKind::PrefixSei);
   let first = stream.packets[0].packet();
@@ -972,7 +1000,7 @@ fn l285_an_hevc_configurations_sei_is_said_to_come_back_with_every_picture() {
   for (road, container, tag, complete) in roads(HEVC) {
     for given in [false, true] {
       for (how, held) in [
-        ("at open", &(0..10).collect::<Vec<_>>()[..]),
+        ("at open", &(0..20).collect::<Vec<_>>()[..]),
         ("in band", &[0]),
         ("at a key", &[5]),
         ("nowhere", &[]),
@@ -1002,6 +1030,8 @@ fn l285_an_hevc_configurations_sei_is_said_to_come_back_with_every_picture() {
           PacketLimits::default(),
         )
         .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        // Of the SEI a key brings, two clips' worth: keys after it.
+        let count = if how == "at a key" { 20 } else { 10 };
         let said: &[Uncarried] = if how == "at open" && !given {
           &[Uncarried::Rewritten {
             track: TrackIndex::new(0),
@@ -1011,11 +1041,11 @@ fn l285_an_hevc_configurations_sei_is_said_to_come_back_with_every_picture() {
           &[]
         };
         assert_eq!(of_sets(&report), said, "{what}: at open");
-        for (index, packet) in stream.packets.iter().enumerate() {
+        for (index, packet) in stream.packets.iter().cycle().take(count).enumerate() {
           let bytes = if index == 0 && how == "in band" {
             packet.packet().data().as_ref()
           } else {
-            &bare[index][..]
+            &bare[index % 10][..]
           };
           let bytes = if given {
             behind_lengths(bytes)
@@ -1042,6 +1072,7 @@ fn l285_an_hevc_configurations_sei_is_said_to_come_back_with_every_picture() {
             _ => None,
           })
           .collect();
+        // The key the SEI came with alone, not the two after it.
         let second_key: &[i64] = if how == "at a key" && road == "flv" {
           &[200_000]
         } else {
@@ -1053,19 +1084,34 @@ fn l285_an_hevc_configurations_sei_is_said_to_come_back_with_every_picture() {
         assert_eq!(lines, said, "{what}");
         muxer.finish().expect("finished");
         let (seen, _) = seen_file(&target, None);
-        assert_eq!(seen.pictures.len(), 10, "{what}: ten pictures");
-        let beside: Vec<usize> = (0..10)
-          .filter(|&at| !seen.pictures[at].beside.is_empty())
-          .collect();
-        assert_eq!(beside, held, "{what}: the frames it is beside");
+        assert_eq!(seen.pictures.len(), count, "{what}: the pictures");
+        // The encoder's user data, byte for byte, beside the frames it is
+        // handed with, and nothing beside the others.
+        for (at, shown) in seen.pictures.iter().enumerate() {
+          let beside = if held.contains(&at) { &named[..] } else { &[] };
+          assert_eq!(shown.beside, beside, "{what}: beside frame {at}");
+        }
         if how == "at a key" {
           let (later, _) = seen_file(&target, Some(200_000));
-          assert_eq!(later.pictures.len(), 5, "{what}: from the second key");
+          assert_eq!(later.pictures.len(), 15, "{what}: from the second key");
+          let first = if road == "flv" { &[][..] } else { &named[..] };
           assert_eq!(
-            !later.pictures[0].beside.is_empty(),
-            road != "flv",
+            later.pictures[0].beside, first,
             "{what}: from the second key, beside its first frame"
           );
+          // FLV's reader that starts at a later key makes what one that read
+          // on does.
+          if road == "flv" {
+            for from in [400_000, 600_000] {
+              let (later, _) = seen_file(&target, Some(from));
+              let skipped = usize::try_from(from / 40_000).expect("an index");
+              assert_eq!(
+                later.pictures,
+                seen.pictures[skipped..],
+                "{what}: from {from} µs, as read on"
+              );
+            }
+          }
         }
       }
     }
@@ -1169,6 +1215,171 @@ fn sei_types(stream: &[u8]) -> Vec<u32> {
   }
   types.sort_unstable();
   types
+}
+
+/// **L292 — a record's mastering display and content light level are said where
+/// they outlive the coded video sequences that state them** (Codex final review
+/// of 5477665, 405). FFmpeg's decoder hands those of the record a file opens
+/// with beside every frame of the file that has none of its own
+/// (`hevc/hevcdec.c` 4112–4159, 4184; `decode.c` 1604–1612), and a stream's
+/// beside the frames of the coded video sequence each is stated in (3074–3082).
+/// FFmpeg's own writer makes, of the same packets and configurations, the same
+/// records, which its reader reads so; stock `ffmpeg -c copy` of the joined
+/// stream keeps them to the first clip only because its record holds no SEI
+/// (`extract_extradata.c` 172–174). Of five pictures of x265's HDR10 encode
+/// and five of its encode of neither, each with its configuration, Annex B, and
+/// the other way round, and two HDR10 clips — the second clip's configuration
+/// beside its key, or in band alone, as x265 codes it — in every container:
+/// the pictures as the stream's, and what is handed beside each frame as the
+/// stream's but where the line is said, which it is where they differ alone
+/// ([`Rewrite::ConfigurationSeiRepeated`]):
+///
+/// - the HDR10 clip first: in MP4, MOV, Matroska and FLV, which hold its
+///   record, the plain clip's frames handed its two, and said. 5477665 said
+///   nothing. In MPEG-TS and the raw stream, which hold none, as the stream;
+/// - the plain clip first, or two HDR10 clips: as the stream, nothing said.
+///
+/// PLANT: the line left out; said where each key restates them; an IDR picture
+/// not taken to start a sequence; a configuration a packet brings not read.
+#[test]
+fn l292_a_records_lasting_sei_is_said_where_it_outlives_the_sequences_that_state_it() {
+  let Some(corpus) = Corpus::new() else { return };
+  let hdr = ":hdr10=1:max-cll=1000,400:master-display=\
+    G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)";
+  let is_sei = |unit: &[u8]| kind_of(HEVC, unit) == Some(UnitKind::PrefixSei);
+  // Each clip's configuration as x265 states it: its sets and its SEI.
+  let clip = |name, more| {
+    let (stream, config) = ten(&corpus, HEVC, (name, 64, more));
+    let sets = without(&config, |unit| !is_set(HEVC, unit));
+    let sei = without(stream.packets[0].packet().data().as_ref(), |unit| {
+      !is_sei(unit)
+    });
+    let stated = [&sets[..], &sei].concat();
+    (stream, stated)
+  };
+  let lit = clip("hevc-hdr10", hdr);
+  let plain = clip("hevc-64", "");
+  let sei_of = |stated: &[u8]| sei_types(&without(stated, |unit| !is_sei(unit)));
+  assert_eq!(sei_of(&lit.1), [137, 144], "the premise: HDR10's");
+  assert_eq!(sei_of(&plain.1), [], "the premise: none");
+  let mut containers = roads(HEVC);
+  containers.push(("ts", ContainerName::new("mpegts"), None, false));
+  containers.push(("hevc", ContainerName::new("hevc"), None, false));
+  for (pair, first, second, outlives) in [
+    ("HDR10, then none", &lit, &plain, true),
+    ("none, then HDR10", &plain, &lit, false),
+    ("HDR10, then HDR10", &lit, &lit, false),
+  ] {
+    for beside in [true, false] {
+      // The two clips' packets, as offered, and the stream they make.
+      let offers: Vec<(&Video, Option<&[u8]>)> = [first, second]
+        .iter()
+        .enumerate()
+        .flat_map(|(at, (stream, stated))| {
+          stream.packets[..5]
+            .iter()
+            .enumerate()
+            .map(move |(index, packet)| {
+              let brought = (at == 1 && index == 0 && beside).then_some(&stated[..]);
+              (packet.packet(), brought)
+            })
+        })
+        .collect();
+      let stream: Vec<(Vec<u8>, (i64, i64))> = offers
+        .iter()
+        .enumerate()
+        .map(|(index, (packet, brought))| {
+          let stated = if index == 0 {
+            Some(&first.1[..])
+          } else {
+            *brought
+          };
+          let bytes = [stated.unwrap_or_default(), packet.data().as_ref()].concat();
+          let at = index as i64 * 40;
+          (bytes, (at, at))
+        })
+        .collect();
+      let source = seen_raw(HEVC, &stream);
+      assert_eq!(
+        source.pictures.len(),
+        10,
+        "{pair}: the premise: ten pictures"
+      );
+      for (road, container, tag, _) in &containers {
+        let what = format!("{pair}, the second's configuration beside its key {beside}, {road}");
+        let target = output(
+          &corpus,
+          &format!("l292-{}-{beside}.{road}", pair.replace([',', ' '], "")),
+        );
+        let (mut muxer, report) = FfmpegOwnedMuxer::open(
+          File::create(&target).expect("create"),
+          container.clone(),
+          vec![restated(&(first.0.row)(*tag), HEVC, &first.1, *tag, None)],
+          &[],
+          PacketLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        assert_eq!(of_sets(&report), [], "{what}: at open");
+        for (index, (packet, brought)) in offers.iter().enumerate() {
+          wrote(
+            muxer.write_video(offered(packet, (packet.data().as_ref(), index), *brought)),
+            &what,
+          );
+        }
+        let holds = !matches!(*road, "ts" | "hevc");
+        let said: &[Uncarried] = if outlives && holds {
+          &[Uncarried::Rewritten {
+            track: TrackIndex::new(0),
+            rewrite: Rewrite::ConfigurationSeiRepeated,
+          }]
+        } else {
+          &[]
+        };
+        assert_eq!(of_sets(muxer.report()), said, "{what}");
+        muxer.finish().expect("finished");
+        // A raw stream's, of no times, as its packets come.
+        let seen = if *road == "hevc" {
+          let packets: Vec<_> = samples_of(&target)
+            .into_iter()
+            .enumerate()
+            .map(|(index, sample)| (sample.bytes, (40 * index as i64, 40 * index as i64)))
+            .collect();
+          seen_raw(HEVC, &packets)
+        } else {
+          seen_file(&target, None).0
+        };
+        let pictures =
+          |shown: &[Shown]| shown.iter().map(|shown| shown.picture).collect::<Vec<_>>();
+        assert_eq!(
+          pictures(&seen.pictures),
+          pictures(&source.pictures),
+          "{what}: the pictures"
+        );
+        let beside = |shown: &[Shown]| {
+          shown
+            .iter()
+            .map(|shown| {
+              let mut beside = shown.beside.clone();
+              beside.sort_unstable();
+              beside
+            })
+            .collect::<Vec<_>>()
+        };
+        let (read, stated) = (beside(&seen.pictures), beside(&source.pictures));
+        if said.is_empty() {
+          assert_eq!(read, stated, "{what}: beside each frame");
+        } else {
+          // Its frames handed the first's two, which the stream's are not.
+          assert_eq!(read[..5], stated[..5], "{what}: the first clip's");
+          assert!(
+            read[5..].iter().all(|beside| *beside == read[0])
+              && stated[5..].iter().all(Vec::is_empty),
+            "{what}: the second's handed the first's: {read:?} {stated:?}"
+          );
+        }
+      }
+    }
+  }
 }
 
 /// A file of two clips joined, and of each picture what the file's reader gives

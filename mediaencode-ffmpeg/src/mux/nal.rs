@@ -39,7 +39,7 @@
 use mediaencode::mediaspine::nal::{
   Framing, LengthSize, annexb,
   record::{self, Avcc, Hvcc, RecordError, Vvcc},
-  sets::{SetCodec, aps_key},
+  sets::{RecordSei, SetCodec, aps_key},
 };
 
 /// The record a track's configuration is made into, with what its writer
@@ -198,6 +198,16 @@ impl<'a> Record<'a> {
         sei: record.holds_sei(),
         ..Losses::default()
       },
+    }
+  }
+
+  /// Of an HEVC record that states a mastering display or a content light
+  /// level, what a file that opens with it hands of them where the stream
+  /// gives none ([`RecordSei`]); `None` of any other.
+  pub(super) fn lasting_sei(&self) -> Option<RecordSei> {
+    match self {
+      Self::Hvcc(record) => RecordSei::of(record),
+      Self::Avcc(_) | Self::Vvcc(_) => None,
     }
   }
 

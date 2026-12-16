@@ -162,12 +162,25 @@ Its versions are its own: they do not move with the rest of the family's.
   the record, and an HEVC record's SEI, which FFmpeg's decoder hands beside
   the pictures (`SetCodec::is_handed`): a packet behind other lengths than
   the decoder from the start reads is refused (`Refusal::LengthSize`), and a
-  point whose decoder opened with other lengths, or other SEI, is said (the
-  Codex final review of 8fbd3e0, 301). The gap is not said where the refused
+  point whose decoder opened with other lengths is said (the Codex final
+  review of 8fbd3e0, 301), and the first picture after a record a packet
+  brought, where the decoder that starts there opened with other SEI and the
+  packet holds not the same in band: the one from the start is handed that
+  record's user data beside that picture alone (the Codex final review of
+  5477665, 402). The gap is not said where the refused
   pictures' unit headers show no picture after them reads one: H.264's of
   `nal_ref_idc` 0, and leading pictures before a trailing or an IRAP one
   (303). `RefusedPictures`, 48 bytes, keeps that gap alone for a track whose
-  file holds no record of it (309).
+  file holds no record of it (309); a packet of such a track is looked at
+  only while a refused picture is outstanding (406).
+  `RecordSei`, 4 bytes, follows what FFmpeg 9.0.2's decoder gives each
+  picture of the mastering display and the content light level an HEVC
+  record opens the stream with: it keeps each stated in band for the coded
+  video sequence, and hands the record's beside every picture that has none,
+  so that a sequence that does not state one the record does — a clip
+  without HDR10 joined after one with it — reads as though it did. `after`
+  says of each packet whether its picture is the first so handed (the Codex
+  final review of 5477665, 405).
 - **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
   as libavformat's splitter does (`nal_parse_units`), and
   `length_prefixed_len` and `write_length_prefixed` rewrite them behind

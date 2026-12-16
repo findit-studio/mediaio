@@ -29,12 +29,24 @@
 //! record holds, which FFmpeg's decoder reads with the sets (`hevc/parse.c`
 //! 59–64) and hands beside the pictures: of the record it opens with, beside
 //! every frame where the frame has no message of the kind (`hevc/hevcdec.c`
-//! 4112–4159, 4184; `decode.c` 1604–1612); of one a packet brings, with the
-//! frames that packet starts (3864–3866). No picture is decoded by it, but a
-//! decoder that starts at a later point and opens with another record's hands
-//! that one's ([`SetCodec::is_handed`]). Nothing else of a record reaches a
-//! frame: its profile, level, chroma format and bit depths are read again of
-//! the SPS.
+//! 4112–4159, 4184; `decode.c` 1604–1612); of one a packet brings, beside the
+//! first frame after it (3864–3866), and its user data no more (`h2645_sei.c`
+//! 383–394). No picture is decoded by it, but a decoder that starts at the
+//! point a record comes with, and opens with another record's, is not handed
+//! what the one that read on is there ([`SetCodec::is_handed`]) — but where
+//! the packet holds the same SEI units in band, as x265 states its headers
+//! again at each key, which both read; at a later
+//! point the one that read on is handed it no more, and the one that starts
+//! there lacks nothing of it (Codex final review of 5477665, 402). Of the kinds
+//! FFmpeg's decoder keeps longer, the one that read on keeps a later record's
+//! where the one that starts later does not: an ambient viewing environment,
+//! until it is flushed, and a mastering display or a content light level over
+//! a CRA picture, to the next IDR or BLA one (3074–3082). That is not said:
+//! x265, which writes those two, states them again in every key's packet,
+//! where both read them. What the record a file opens with states of those
+//! two, outlasting the sequences of the stream that state them, is
+//! [`RecordSei`]'s. Nothing else of a record reaches a frame: its profile,
+//! level, chroma format and bit depths are read again of the SPS.
 //!
 //! A set states its content, wherever it stands: in a packet, or in the
 //! configuration a packet brings, read before its units; in a packet that
@@ -56,7 +68,7 @@
 //! | say that the pictures up to the next IDR picture may read one the file does not hold ([`Judgment::gap`]) | a picture was refused, whatever refused it, the next one written is neither it nor an IDR picture, and its headers leave it to may read one ([pictures that were refused](self#pictures-that-were-refused)) |
 //! | hold a track, after a packet of sets the decoder does not hold was refused | every picture after it, until the first refused picture comes again, no other refused between, or an IDR picture comes, each reading sets that are held ([`Refusal::Held`]) |
 //! | copy an APS of the record before a picture ([`Judgment::copies`]) | the record's is what the source states, the packet holds none of its own, and the decoder — from the start, or at this random access point — holds none |
-//! | say that a random access point cannot be decoded ([`Judgment::unheld`]) | a decoder that starts there lacks a set, or an APS a record or a refused packet held, that the source states; or reads the packet's units behind lengths of another size than they are written behind; or opened with another SEI than that of the description in use, which holds some |
+//! | say that a random access point cannot be decoded ([`Judgment::unheld`]) | a decoder that starts there lacks a set, or an APS a record or a refused packet held, that the source states; or reads the packet's units behind lengths of another size than they are written behind; or, at the first picture after the description in use, which holds SEI, opened with another, and the packet holds not the same |
 //! | say that one is not known to be ([`Judgment::unread`]) | a decoder that starts there lacks an APS only packets before it held |
 //!
 //! # Packets written as they are
@@ -164,6 +176,7 @@
 //! it is, no decoder reading it either; it never ends a hold.
 
 mod digest;
+mod sei;
 
 // The laws build their streams in a `Vec`, so they need an allocator.
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
@@ -175,6 +188,7 @@ use super::{
   record::{Avcc, Hvcc, SetRef, UnitKind, Unreadable, Vvcc},
 };
 use digest::{Digest, Digester};
+pub use sei::RecordSei;
 
 /// The codecs whose sets are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -337,9 +351,10 @@ pub struct Judgment {
   pub access: bool,
   /// Whether a decoder that starts at this random access point, or at the
   /// last one before it, lacks a set this packet's pictures read, or an APS
-  /// they may; reads its units behind lengths of another size; or hands
-  /// beside them the SEI of another record than the one in use, which holds
-  /// some ([the state](self#the-state)) — the first time since that point.
+  /// they may; reads its units behind lengths of another size; or, of the
+  /// first picture after the description in use, which holds SEI, hands
+  /// beside it another record's, the packet holding not the same in band
+  /// ([the state](self#the-state)) — the first time since that point.
   pub unheld: bool,
   /// Whether it is a random access point, and a decoder that starts there
   /// lacks an APS that only packets before it held, in band: whether its
@@ -351,7 +366,8 @@ pub struct Judgment {
   /// refused one the file does not hold
   /// ([pictures that were refused](self#pictures-that-were-refused)).
   pub gap: bool,
-  /// Whether it holds a picture.
+  /// Whether it holds a picture: of a packet whose sets are not judged, looked
+  /// at only where a refused picture is outstanding, which it may end.
   picture: bool,
   /// Whether writing it leaves another state than it finds.
   changes: bool,
@@ -630,7 +646,9 @@ struct Table {
   /// `None` where no description it read is known.
   length: Option<LengthSize>,
   /// The SEI units of the last description it read, in their order, folded
-  /// into one digest; [`Digest::NONE`] of none.
+  /// into one digest; [`Digest::NONE`] of none. Of the decoder from the start,
+  /// until the first picture after that description, which it is handed beside
+  /// ([the state](self#the-state)): [`Digest::NONE`] after it.
   sei: Digest,
 }
 
@@ -1098,22 +1116,29 @@ fn pictures_of(codec: SetCodec, packet: Packet<'_>) -> Pictures {
 /// nothing of its sets, [`Judgment::len`] 0; and whether it is the first
 /// picture written after refused ones that may be read by it.
 fn unjudged(codec: SetCodec, hold: Option<Hold>, packet: Packet<'_>) -> Judgment {
-  let pictures = pictures_of(codec, packet);
-  let gap = hold.is_some_and(|hold| {
-    pictures.any
-      && !pictures.is_idr()
-      && !hold.is(picture_of(codec, packet))
-      && hold.may_be_read(&pictures)
-  });
-  Judgment {
+  let judgment = Judgment {
     len: 0,
     copies: 0,
     access: packet.key,
     unheld: false,
     unread: false,
-    gap,
-    picture: pictures.any,
+    gap: false,
+    picture: false,
     changes: false,
+  };
+  // Of no refused picture, nothing to say or to end: its units are not looked
+  // at (Codex final review of 5477665, 406).
+  let Some(hold) = hold else {
+    return judgment;
+  };
+  let pictures = pictures_of(codec, packet);
+  Judgment {
+    gap: pictures.any
+      && !pictures.is_idr()
+      && !hold.is(picture_of(codec, packet))
+      && hold.may_be_read(&pictures),
+    picture: pictures.any,
+    ..judgment
   }
 }
 
@@ -1531,15 +1556,22 @@ impl HeldSets {
     // the one from the start, by its description, or the packet is refused;
     // the one from the last random access point, by the one it opened with
     // there, or its pictures are said ([`Judgment::unheld`]), as they are of
-    // a set it lacks — and so where it is not known. And the SEI the
-    // description in use holds, which that one hands beside its pictures where
-    // it opened with it, and else the one's it opened with.
+    // a set it lacks — and so where it is not known. And the SEI of the
+    // description in use, which the decoder that read on is handed beside the
+    // first picture after it, and that one too where it opened with it, but
+    // else the SEI of the one it opened with, and of the packet: once that
+    // picture is written, the one that read on is handed it no more (Codex
+    // final review of 5477665, 402).
     let length = packet.length();
     if !packet.bytes.is_empty() && tables.whole.length.is_some_and(|read| read != length) {
       return Err(Refusal::LengthSize);
     }
-    let fresh_reads = tables.fresh.length == Some(length)
-      && (!tables.whole.sei.is_some() || tables.fresh.sei == tables.whole.sei);
+    let handed = tables.whole.sei.is_some();
+    let sei_other = handed && tables.fresh.sei != tables.whole.sei;
+    let sei = tables.whole.sei;
+    // The packet's own SEI, folded as a record's is, where it may be the one
+    // the description holds: as x265 states its headers again at a key.
+    let mut own = None::<Digester>;
 
     let mut len = 0;
     // Whether it holds a set or an APS of an identifier.
@@ -1550,8 +1582,14 @@ impl HeldSets {
     // whether one breaks before it; and whether the decoder that started at
     // the last access point holds all they read.
     let mut reading = None;
-    let (mut read, mut broken, mut fresh) = (false, false, fresh_reads);
+    let (mut read, mut broken) = (false, false);
+    let mut fresh = tables.fresh.length == Some(length);
     for unit in packet.units() {
+      if sei_other && codec.is_handed(unit) {
+        let own = own.get_or_insert_with(Digester::new);
+        own.write(&(unit.len() as u64).to_le_bytes());
+        own.write(unit);
+      }
       let role = codec.role(unit);
       if let Role::Set = role {
         let set = codec.entry(unit);
@@ -1629,6 +1667,10 @@ impl HeldSets {
       for key in keys(copies & !suffix) {
         next.aps_whole[key] = next.aps_record[key];
       }
+    }
+    fresh &= !sei_other || own.map_or(Digest::NONE, Digester::finish) == sei;
+    if pictures.any && handed {
+      next.get_or_insert_with(|| self.now.clone()).whole.sei = Digest::NONE;
     }
     if let Some(next) = next {
       next.settle();

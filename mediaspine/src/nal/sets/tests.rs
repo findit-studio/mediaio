@@ -1442,16 +1442,20 @@ fn sei(codec: SetCodec, salt: u8) -> Vec<u8> {
 /// - where every decoder reads the new description (MP4), or none does, or
 ///   none is written (Matroska): nothing said;
 /// - where one that reads on reads it, and one that starts at a later point the
-///   first (FLV): the point said, and every later one under it, though every
-///   picture is decoded alike; once the description in use holds no SEI, or
-///   the first's, none: a decoder hands the first's beside every frame anyway.
+///   first (FLV): the point said, though every picture is decoded alike — but
+///   where the packet holds the same SEI in band, which both read; not a later
+///   one under it, where the one that read on is handed it no more (Codex
+///   final review of 5477665, 402); nor, once the description in use holds no
+///   SEI, or the first's, any: a decoder hands the first's beside every frame
+///   anyway.
 ///
 /// Of H.264's records, which hold none, and VVC's, whose SEI FFmpeg's decoder
 /// reads not, nothing ([`SetCodec::is_handed`]). Packets Annex B and written as
 /// they are alike; under Miri, Annex B alone.
 ///
 /// PLANT: the SEI left out of the description, or not read with it; a point
-/// said of a description of no SEI.
+/// said of a description of no SEI; the SEI not spent with the first picture
+/// after it; the packet's own not read, or read of another.
 #[test]
 fn a_decoder_that_starts_at_a_point_hands_the_sei_of_the_record_it_opened_with() {
   for &codec in CODECS {
@@ -1487,7 +1491,7 @@ fn a_decoder_that_starts_at_a_point_hands_the_sei_of_the_record_it_opened_with()
           "{what}: the join"
         );
         assert!(!unheld(trail(3)), "{what}: said once");
-        assert_eq!(unheld(idr(4).key()), said, "{what}: a later point");
+        assert!(!unheld(idr(4).key()), "{what}: a later point");
         assert!(
           !unheld(idr(5).key().with(&sets, reach)),
           "{what}: of no SEI"
@@ -1498,6 +1502,26 @@ fn a_decoder_that_starts_at_a_point_hands_the_sei_of_the_record_it_opened_with()
           "{what}: the first's"
         );
         assert!(!unheld(idr(8).key()), "{what}: the first's, a later point");
+        // One brought between points: handed beside the picture it comes with,
+        // and spent there.
+        assert!(
+          !unheld(trail(9).with(&with(3), reach)),
+          "{what}: between points"
+        );
+        assert!(!unheld(idr(10).key()), "{what}: between points, the next");
+        // One whose key holds the same SEI in band, which a decoder that
+        // starts there reads in the packet.
+        let restated = Offer::of(&[sei(codec, 4), picture(codec, Pic::Idr, 11)]);
+        assert!(
+          !unheld(restated.key().with(&with(4), reach)),
+          "{what}: the key's own"
+        );
+        let other = Offer::of(&[sei(codec, 6), picture(codec, Pic::Idr, 12)]);
+        assert_eq!(
+          unheld(other.key().with(&with(5), reach)),
+          said,
+          "{what}: the key's own of another"
+        );
       }
     }
   }
@@ -2624,4 +2648,216 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
       }
     }
   }
+}
+
+/// An HEVC prefix SEI unit of `messages`, each its payload type and its bytes,
+/// of fewer than 255 and none that needs emulation prevention.
+fn sei_of(messages: &[(u8, &[u8])]) -> Vec<u8> {
+  let mut unit = vec![39 << 1, 1];
+  for &(kind, payload) in messages {
+    unit.extend([kind, payload.len() as u8]);
+    unit.extend_from_slice(payload);
+  }
+  unit.push(0x80);
+  unit
+}
+
+/// **The mastering display and the content light level of the record a file
+/// opens with are said where the stream gives a picture neither** (Codex final
+/// review of 5477665, 405). FFmpeg's decoder hands the record's beside every
+/// frame; the stream's own, for the coded video sequence each is stated in. Of
+/// records of each, of both, and of neither, packet by packet, as FFmpeg's
+/// decoder counts them:
+///
+/// - each IDR picture stating them again, as x265 does: nothing;
+/// - an IDR or a BLA picture that states one not, nor a configuration its
+///   packet brings: it said, and each picture after it; the first coded video
+///   sequence alone is the record's, or the one the packet before it states;
+/// - a CRA picture: nothing, but after an end of sequence or of bitstream — in
+///   the packet before, or before every unit of its own, but not after one;
+/// - a message stated after the picture's slice: of the picture after it;
+/// - a configuration brought that states it: of the picture; one not read:
+///   taken to state none.
+///
+/// Of a record of neither, of user data alone, or of a light level too short
+/// for the decoder: nothing kept, and nothing said.
+///
+/// PLANT: the count not taken down at an IDR picture, or taken down at a CRA
+/// one not after an end; an end after a unit taken for the packet's own; a
+/// brought configuration not read; a kind the record states not judged.
+#[test]
+fn the_records_lasting_sei_is_said_where_the_stream_gives_a_picture_none() {
+  let codec = SetCodec::Hevc;
+  let light: &[u8] = &[0x03, 0xE8, 0x01, 0x90];
+  let display: &[u8] = &[0x33; 24];
+  let user: &[u8] = &[0x2C; 20];
+  let both = sei_of(&[(137, display), (144, light)]);
+  let lit = sei_of(&[(144, light)]);
+  let shown = sei_of(&[(137, display)]);
+  let named = sei_of(&[(5, user)]);
+  let end = vec![36 << 1, 1];
+  let coded = |kind| slice(codec, kind, 0, kind);
+  let sets = config(codec, 1);
+  // Of none of them.
+  for (what, record) in [
+    ("none", &[][..]),
+    ("user data", &[(5, user)]),
+    ("a short light", &[(144, &light[..3])]),
+  ] {
+    let config = annex_b(&[sei_of(record)]);
+    let record = Hvcc::of(&config, false).expect("a record");
+    assert_eq!(RecordSei::of(&record), None, "{what}");
+  }
+  // A packet: its units, and what it brings: none, a record of its units, or
+  // one not read.
+  #[derive(Clone)]
+  enum With {
+    None,
+    Record(Vec<Vec<u8>>),
+    Unread,
+  }
+  let p = |units: &[&Vec<u8>]| {
+    (
+      units.iter().map(|unit| (*unit).clone()).collect(),
+      With::None,
+    )
+  };
+  let idr = coded(19);
+  let (cra, bla, trail) = (coded(21), coded(16), coded(1));
+  for (what, record, packets, said) in [
+    (
+      "restated at each IDR",
+      &lit,
+      vec![
+        p(&[&lit, &idr]),
+        p(&[&trail]),
+        p(&[&lit, &idr]),
+        p(&[&trail]),
+      ],
+      vec![false; 4],
+    ),
+    (
+      "an IDR of none",
+      &lit,
+      vec![p(&[&lit, &idr]), p(&[&trail]), p(&[&idr]), p(&[&trail])],
+      vec![false, false, true, true],
+    ),
+    (
+      "the first sequence the record's",
+      &both,
+      vec![p(&[&idr]), p(&[&trail]), p(&[&idr])],
+      vec![false, false, true],
+    ),
+    (
+      "a BLA of none",
+      &lit,
+      vec![p(&[&idr]), p(&[&bla])],
+      vec![false, true],
+    ),
+    (
+      "a CRA",
+      &lit,
+      vec![p(&[&idr]), p(&[&cra]), p(&[&trail]), p(&[&cra])],
+      vec![false; 4],
+    ),
+    (
+      "a CRA after an end",
+      &lit,
+      vec![p(&[&idr]), p(&[&trail, &end]), p(&[&cra])],
+      vec![false, false, true],
+    ),
+    (
+      "an end before a CRA's every unit",
+      &lit,
+      vec![p(&[&idr]), p(&[&end, &end, &cra])],
+      vec![false, true],
+    ),
+    (
+      "an end after a unit of the CRA's",
+      &lit,
+      vec![p(&[&idr]), p(&[&named, &end, &cra]), p(&[&cra])],
+      vec![false, false, true],
+    ),
+    (
+      "stated after the slice",
+      &lit,
+      vec![p(&[&idr]), p(&[&idr, &lit]), p(&[&trail])],
+      vec![false, true, false],
+    ),
+    (
+      "the display stated, the light not",
+      &both,
+      vec![p(&[&shown, &idr]), p(&[&shown, &idr])],
+      vec![false, true],
+    ),
+    (
+      "a configuration that states it",
+      &lit,
+      vec![
+        p(&[&idr]),
+        (
+          vec![idr.clone()],
+          With::Record([&sets[..], &[lit.clone()]].concat()),
+        ),
+      ],
+      vec![false, false],
+    ),
+    (
+      "a configuration of none",
+      &lit,
+      vec![p(&[&idr]), (vec![idr.clone()], With::Record(sets.clone()))],
+      vec![false, true],
+    ),
+    (
+      "a configuration not read",
+      &lit,
+      vec![
+        p(&[&lit, &idr]),
+        (vec![lit.clone(), idr.clone()], With::Unread),
+      ],
+      vec![false, false],
+    ),
+    (
+      "a configuration not read, and none in band",
+      &lit,
+      vec![p(&[&idr]), (vec![idr.clone()], With::Unread)],
+      vec![false, true],
+    ),
+  ] {
+    // Its SEI alone, which the state is made of.
+    let config = annex_b(&[record.clone()]);
+    let record = Hvcc::of(&config, false).expect("a record");
+    let state = RecordSei::of(&record).expect("a record of a lasting kind");
+    let mut answers = Vec::new();
+    for given in [false, true] {
+      answers.clear();
+      let mut now = state;
+      for (units, with) in &packets {
+        let offer = Offer::of(units);
+        let offer = if given { offer.given() } else { offer };
+        let bytes = offer.bytes();
+        let packet = offer.packet(&bytes);
+        let (next, outlived) = match with {
+          With::None => now.after(packet, NONE),
+          With::Record(units) => now.after(
+            packet,
+            Some(Brought::Record {
+              units: units.iter().map(Vec::as_slice),
+              length: LengthSize::Four,
+              reach: Reach::New,
+            }),
+          ),
+          With::Unread => now.after(packet, Some(Brought::<core::iter::Empty<&[u8]>>::Unread)),
+        };
+        answers.push(outlived);
+        now = next;
+      }
+      assert_eq!(answers, said, "{what}, given {given}");
+    }
+  }
+  assert!(
+    core::mem::size_of::<RecordSei>() <= 4,
+    "a few bytes: {}",
+    core::mem::size_of::<RecordSei>()
+  );
 }
