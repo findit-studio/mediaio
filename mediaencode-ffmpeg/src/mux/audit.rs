@@ -1099,6 +1099,12 @@ pub(super) enum Carried {
   /// The record box the writer makes of each description's configuration
   /// (`movenc.c` 1573–1738, 1102–1201; [`Writer`]).
   Record(Writer),
+  /// The record box the writer makes of the record this muxer makes, of
+  /// the form, of each description's Annex B configuration, which the
+  /// writer is handed in its place and writes as it is (findit-studio/mediaio#94;
+  /// [`super::OwnRecords`]); of a description's configuration no record is
+  /// made of, as [`Self::Record`].
+  Made(super::nal::Form, Writer),
   /// APV's `apvC`, of the track's frame informations, in each description
   /// alike (1725–1738; `apv.c` 145–203).
   Apv,
@@ -1218,7 +1224,9 @@ pub(super) enum RecordExpected {
 /// bytes and the configuration (1186–1201), of a configuration at all;
 /// `vvcC` and `evcC` longer than their header; `apvC` of its header's four
 /// bytes and the frame informations' record; E-AC-3's `dec3`; DVD
-/// subtitles' palette — and nothing of a record whose writer's mirror
+/// subtitles' palette; of the record this muxer made of an Annex B
+/// configuration, that record exactly ([`Carried::Made`]), its `vvcC`
+/// among them — and nothing of a record whose writer's mirror
 /// stopped at the trust model's limit ([`records::rests_on_trust`]; R8). The walk calls it of each entry as the entry's last
 /// byte is read, the laws' seam of each description the muxer holds: one
 /// function, so that no mirror is copied (R6).
@@ -1230,7 +1238,27 @@ pub(super) fn entry_expected(
   let exact = |fourcc: &[u8; 4], len: u64| Some(RecordExpected::Exact(*fourcc, len));
   let mut expected = EntryExpected::default();
   match (carried, config) {
-    (Carried::Count, _) | (Carried::Record(_), None) => {}
+    (Carried::Count, _) | (Carried::Record(_) | Carried::Made(..), None) => {}
+    // The record this muxer made of it, as the writer writes it: `avcC`
+    // and `hvcC` as it is, and `vvcC` behind the four bytes of its
+    // version and flags (`movenc.c` 1584–1593, 1639–1651, 1706–1722;
+    // `avc.c` 40–47, `hevc.c` 1303–1360, `vvc.c` 886–892) — and no `lhvC`,
+    // a multilayer track's records being libavformat's.
+    (Carried::Made(form, writer), Some(config)) => match form.record(config) {
+      Ok(record) => {
+        let len = record.len() as u64;
+        expected.record = match writer {
+          Writer::Avcc => exact(b"avcC", len),
+          Writer::Hvcc { .. } => {
+            expected.layers = Some(None);
+            exact(b"hvcC", len)
+          }
+          Writer::Vvcc => exact(b"vvcC", 4 + len),
+          _ => None,
+        };
+      }
+      Err(_) => return entry_expected(Carried::Record(writer), Some(config), apv),
+    },
     // A record that rests on the trust model: judged not at all (R8).
     (Carried::Record(writer), Some(config)) if records::rests_on_trust(writer, config) => {}
     (Carried::Apv, _) => expected.record = exact(b"apvC", 4 + records::apvc_written_len(apv)),

@@ -470,6 +470,88 @@ fn try_packet_copy_framed(
   }
 }
 
+/// Bytes their caller writes in place: how many, and what writes them into
+/// the room allocated for them, exactly that many and once — a packet's
+/// payload ([`build_video_packet_written`]), an entry of side data, a
+/// stream's extradata (`Output::write_stream_extradata`). For bytes a
+/// caller makes of others' — a configuration record of parameter sets, a
+/// packet's units behind their lengths — that it would else make in an
+/// allocation of its own, and have copied.
+///
+/// The writer answers whether it filled the room, every byte: one that
+/// answers no is a caller's fault, the size it counted not the size it
+/// wrote, and what was being built is not built
+/// (`ffmpeg_next::Error::Bug`).
+#[derive(Clone, Copy)]
+pub struct InPlace<'a> {
+  len: usize,
+  write: &'a dyn Fn(&mut [u8]) -> bool,
+}
+
+impl<'a> InPlace<'a> {
+  /// `len` bytes, which `write` fills.
+  pub const fn new(len: usize, write: &'a dyn Fn(&mut [u8]) -> bool) -> Self {
+    Self { len, write }
+  }
+
+  /// The bytes written.
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  pub const fn len(&self) -> usize {
+    self.len
+  }
+
+  /// Whether none is.
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  pub const fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  /// Fills `room`, the bytes allocated for these, and answers whether the
+  /// writer filled it.
+  pub(crate) fn fill(&self, room: &mut [u8]) -> bool {
+    room.len() == self.len && (self.write)(room)
+  }
+}
+
+impl core::fmt::Debug for InPlace<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("InPlace")
+      .field("len", &self.len)
+      .finish_non_exhaustive()
+  }
+}
+
+/// The packet `av_new_packet` allocates of `payload`'s bytes, its padding
+/// zeroed, written in place: nothing allocated but the packet, and nothing
+/// copied into it.
+///
+/// `av_new_packet` zeroes the padding and leaves the payload as the
+/// allocator handed it. The writer is safe code that is handed the room as
+/// a `&mut [u8]`, so the room is zeroed before it is: one pass over bytes
+/// the writer then writes, where the copy road has its copy.
+fn try_packet_written(payload: InPlace<'_>) -> std::result::Result<Packet, ffmpeg_next::Error> {
+  let len = payload.len();
+  if len > c_int::MAX as usize {
+    return Err(ffmpeg_next::Error::Other {
+      errno: libc::EINVAL,
+    });
+  }
+  let mut pkt = Packet::new(len);
+  match pkt.data_mut() {
+    Some(slot) if slot.len() == len => {
+      slot.fill(0);
+      if payload.fill(slot) {
+        Ok(pkt)
+      } else {
+        Err(ffmpeg_next::Error::Bug)
+      }
+    }
+    _ => Err(ffmpeg_next::Error::Other {
+      errno: libc::ENOMEM,
+    }),
+  }
+}
+
 /// Writes every flag the portable packet carries onto the `AVPacket`
 /// being rebuilt.
 ///
@@ -680,12 +762,27 @@ pub fn check_packet_build(
   side_data: &[SideDataEntry],
   limits: PacketLimits,
 ) -> std::result::Result<(), PacketRefusal> {
+  check_packet_build_written(flags, len, side_data, None, limits)
+}
+
+/// [`check_packet_build`] of a packet built with its entry of new extradata
+/// written anew ([`build_video_packet_written`]): `new_extradata` the bytes
+/// written in that entry's place, counted for its own in the side data's
+/// budget; `None` where every entry goes as it is. `len` is the payload's
+/// as built.
+pub fn check_packet_build_written(
+  flags: MdPacketFlags,
+  len: usize,
+  side_data: &[SideDataEntry],
+  new_extradata: Option<usize>,
+  limits: PacketLimits,
+) -> std::result::Result<(), PacketRefusal> {
   // Before the budget and before the allocation: an uncarriable payload is
   // not made carriable by fitting.
   refuse_trusted(flags, len)?;
   // And the annotations, judged whole before the body is allocated — a
   // list that cannot be carried should not cost a packet first.
-  check_side_data_budget(side_data)?;
+  check_side_data_budget(side_data, new_extradata)?;
   // **The into-FFmpeg budget, before the allocation.** `try_packet_copy`
   // duplicates the bytes into a fresh `AVPacket` and checks only that they
   // fit `c_int`. Without this the configured ceiling was dead on the road
@@ -727,7 +824,14 @@ pub fn check_packet_build(
 /// So the caps are the read side's, applied here, before anything is
 /// allocated — including the body, because a list that cannot be
 /// carried should not cost a packet allocation first.
-fn check_side_data_budget(entries: &[SideDataEntry]) -> Result<(), PacketRefusal> {
+///
+/// `new_extradata` is the size an entry of new extradata is built at, where
+/// its bytes are written anew ([`build_video_packet_written`]): the list is
+/// judged as it is built.
+fn check_side_data_budget(
+  entries: &[SideDataEntry],
+  new_extradata: Option<usize>,
+) -> Result<(), PacketRefusal> {
   use crate::convert::{SIDE_DATA_MAX_ENTRIES, SIDE_DATA_MAX_TOTAL_BYTES};
 
   if entries.len() > SIDE_DATA_MAX_ENTRIES {
@@ -737,7 +841,11 @@ fn check_side_data_budget(entries: &[SideDataEntry]) -> Result<(), PacketRefusal
   }
   let mut total: usize = 0;
   for entry in entries {
-    total = total.saturating_add(entry.data().len());
+    let len = match new_extradata {
+      Some(len) if entry.kind() == NEW_EXTRADATA => len,
+      _ => entry.data().len(),
+    };
+    total = total.saturating_add(len);
     if total > SIDE_DATA_MAX_TOTAL_BYTES {
       return Err(PacketRefusal::SendSideDataTooLarge(
         SendSideDataTooLarge::new_bytes(total, SIDE_DATA_MAX_TOTAL_BYTES),
@@ -824,10 +932,26 @@ fn refuse_trusted(flags: MdPacketFlags, len: usize) -> std::result::Result<(), P
 /// trim without which a gapless stream is not gapless. Rebuilding a
 /// packet without them hands the decoder a body and a lie.
 fn attach_side_data(out: &mut Packet, entries: &[SideDataEntry]) -> Result<(), PacketBuildError> {
+  attach_side_data_written(out, entries, None)
+}
+
+/// `AV_PKT_DATA_NEW_EXTRADATA`, as the integer a side-data entry names its
+/// kind by.
+const NEW_EXTRADATA: i32 = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA as i32;
+
+/// [`attach_side_data`], an entry of new extradata written anew where
+/// `new_extradata` says: its room allocated at that size, once, and
+/// written in place, the entry's own bytes not copied.
+fn attach_side_data_written(
+  out: &mut Packet,
+  entries: &[SideDataEntry],
+  new_extradata: Option<InPlace<'_>>,
+) -> Result<(), PacketBuildError> {
   use ffmpeg_next::packet::Mut;
   for entry in entries {
     let kind = entry.kind();
-    let size = entry.data().len();
+    let written = new_extradata.filter(|_| kind == NEW_EXTRADATA);
+    let size = written.map_or(entry.data().len(), |written| written.len());
     // Admitted by the linked library's own word, asked as the integer.
     if !crate::ffi::runtime_names_side_data(kind) {
       return Err(PacketBuildError::UnknownSideData(UnknownSideData::new(
@@ -843,11 +967,27 @@ fn attach_side_data(out: &mut Packet, entries: &[SideDataEntry]) -> Result<(), P
         kind, size,
       )));
     };
-    if size > 0 {
-      // SAFETY: FFmpeg just allocated `size` bytes at `slot` (plus its
-      // padding), and `entry.data()` is a `&[u8]` of exactly that
-      // length; the two regions belong to different allocations.
-      unsafe { core::ptr::copy_nonoverlapping(entry.data().as_ptr(), slot, size) };
+    match written {
+      Some(written) => {
+        // SAFETY: FFmpeg just allocated `size` bytes at `slot` (plus its
+        // padding), live for as long as the packet and reached through
+        // nothing else; zeroed first, so that what the writer is handed
+        // is initialized.
+        let room = unsafe {
+          core::ptr::write_bytes(slot, 0, size);
+          core::slice::from_raw_parts_mut(slot, size)
+        };
+        if !written.fill(room) {
+          return Err(PacketBuildError::Ffmpeg(ffmpeg_next::Error::Bug));
+        }
+      }
+      None if size > 0 => {
+        // SAFETY: FFmpeg just allocated `size` bytes at `slot` (plus its
+        // padding), and `entry.data()` is a `&[u8]` of exactly that
+        // length; the two regions belong to different allocations.
+        unsafe { core::ptr::copy_nonoverlapping(entry.data().as_ptr(), slot, size) };
+      }
+      None => {}
     }
   }
   Ok(())
@@ -1246,6 +1386,45 @@ pub(crate) fn build_audio_packet_framed(
   )?;
   let mut out = try_packet_copy_framed(header, body)?;
   attach_side_data(&mut out, packet.extra().side_data())?;
+  if let Some(ts) = packet.pts() {
+    out.set_pts(Some(ts.pts()));
+  }
+  if let Some(ts) = packet.dts() {
+    out.set_dts(Some(ts.pts()));
+  }
+  if let Some(d) = packet.duration() {
+    out.set_duration(d.pts());
+  }
+  write_md_flags(&mut out, packet.flags());
+  out.set_stream(packet.extra().stream_index() as usize);
+  Ok(out)
+}
+
+/// A video packet whose payload its caller writes — `payload`, in place of
+/// the packet's own, which is not copied — and whose entry of new
+/// extradata too, where `new_extradata` names one: H.264's, HEVC's and
+/// VVC's units behind their lengths and their configuration record, which
+/// `mediaencode-ffmpeg`'s muxer makes of an Annex B stream itself. The one
+/// packet built is allocated at the payload's size and written in place,
+/// its padding zeroed, and the entry of new extradata at its own; the
+/// packet's other side data, its times, flags and stream as the copy
+/// road's. The packet is judged as built
+/// ([`check_packet_build_written`]).
+pub(crate) fn build_video_packet_written(
+  packet: &mediaspine::packet::VideoPacket<VideoPacketExtra, impl AsRef<[u8]>>,
+  payload: InPlace<'_>,
+  new_extradata: Option<InPlace<'_>>,
+  limits: PacketLimits,
+) -> std::result::Result<Packet, PacketBuildError> {
+  check_packet_build_written(
+    packet.flags(),
+    payload.len(),
+    packet.extra().side_data(),
+    new_extradata.map(|written| written.len()),
+    limits,
+  )?;
+  let mut out = try_packet_written(payload)?;
+  attach_side_data_written(&mut out, packet.extra().side_data(), new_extradata)?;
   if let Some(ts) = packet.pts() {
     out.set_pts(Some(ts.pts()));
   }
@@ -4806,5 +4985,220 @@ mod tests {
       from_av_pixel_format(AVPixelFormat::AV_PIX_FMT_VAAPI as i32),
       PixelFormat::None,
     );
+  }
+  /// **A packet written in place is the copy road's packet, of the bytes
+  /// its caller writes** (findit-studio/mediaio#94). The muxer writes an
+  /// Annex B packet's units behind their lengths, and its new
+  /// configuration's record, straight into the one packet libavformat is
+  /// handed ([`build_video_packet_written`]): the payload allocated at the
+  /// size counted and written once, its padding zeroed; the entry of new
+  /// extradata allocated at its own size and written once; every other
+  /// entry, the times, the flags and the stream as the copy road carries
+  /// them. Each room is handed to its writer zeroed, whole and once.
+  ///
+  /// PLANT: the entry of new extradata copied as it is.
+  #[test]
+  fn a_packet_written_in_place_is_the_copy_roads_of_the_bytes_written() {
+    use ffmpeg_next::packet::Ref;
+    const A53: i32 = ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_A53_CC as i32;
+    let tb = mediaspine::Timebase::default();
+    let at = |ticks: i64| Some(mediaspine::Timestamp::new(ticks, tb));
+    let stated = [0u8, 0, 1, 0x67, 0x42];
+    let packet = mediaspine::packet::VideoPacket::new(
+      FfmpegBytes::copy_from_slice(&[0u8, 0, 1, 0x65, 0x88]),
+      VideoPacketExtra::new(3).with_side_data(vec![
+        SideDataEntry::new(A53, FfmpegBytes::copy_from_slice(&[9u8, 8, 7])),
+        SideDataEntry::new(NEW_EXTRADATA, FfmpegBytes::copy_from_slice(&stated)),
+      ]),
+    )
+    .with_pts(at(40))
+    .with_dts(at(20))
+    .with_duration(at(20))
+    .with_flags(MdPacketFlags::KEY);
+    let limits = PacketLimits::default();
+    let copied = ffmpeg_packet_from_owned_video_packet(&packet, limits).expect("copied");
+
+    let payload = [0u8, 0, 0, 2, 0x65, 0x88];
+    let record = [1u8, 0x42, 0, 0x1F, 0xFF, 0xE1, 0xAA];
+    let rooms = core::cell::RefCell::new(Vec::new());
+    let writing = |bytes: &'static [u8]| {
+      let rooms = &rooms;
+      move |room: &mut [u8]| {
+        rooms
+          .borrow_mut()
+          .push((room.len(), room.iter().all(|&byte| byte == 0)));
+        room.copy_from_slice(bytes);
+        true
+      }
+    };
+    static PAYLOAD: [u8; 6] = [0, 0, 0, 2, 0x65, 0x88];
+    static RECORD: [u8; 7] = [1, 0x42, 0, 0x1F, 0xFF, 0xE1, 0xAA];
+    let (write_payload, write_record) = (writing(&PAYLOAD), writing(&RECORD));
+    let built = build_video_packet_written(
+      &packet,
+      InPlace::new(payload.len(), &write_payload),
+      Some(InPlace::new(record.len(), &write_record)),
+      limits,
+    )
+    .expect("built");
+    assert_eq!(
+      *rooms.borrow(),
+      [(payload.len(), true), (record.len(), true)],
+      "each room its bytes', zeroed, handed over once"
+    );
+    assert_eq!(built.data(), Some(&payload[..]));
+    // SAFETY: `built` owns a live `AVPacket` whose buffer holds its
+    // payload and the padding `av_new_packet` allocates past it.
+    let padding = unsafe {
+      let raw = built.as_ptr();
+      core::slice::from_raw_parts(
+        (*raw).data.add(payload.len()),
+        ffmpeg_next::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize,
+      )
+    };
+    assert!(padding.iter().all(|&byte| byte == 0), "the padding zeroed");
+    assert_eq!(
+      (built.pts(), built.dts(), built.duration(), built.stream()),
+      (
+        copied.pts(),
+        copied.dts(),
+        copied.duration(),
+        copied.stream()
+      ),
+      "the times and the stream as the copy road's"
+    );
+    // SAFETY: both packets are live; `flags` is a plain field.
+    let flags = |packet: &Packet| unsafe { (*packet.as_ptr()).flags };
+    assert_eq!(
+      flags(&built),
+      flags(&copied),
+      "the flags as the copy road's"
+    );
+    // SAFETY: `built` came from this crate's own builder, which wrote
+    // every side-data byte it attached.
+    let carried = unsafe { packet_side_data(&built) }.expect("readable");
+    let carried: Vec<(i32, &[u8])> = carried
+      .iter()
+      .map(|entry| (entry.kind(), entry.data().as_ref()))
+      .collect();
+    assert_eq!(
+      carried,
+      [(A53, &[9u8, 8, 7][..]), (NEW_EXTRADATA, &record[..])],
+      "the other entry copied, the new extradata's written"
+    );
+    assert_eq!(
+      packet.data().as_ref(),
+      [0u8, 0, 1, 0x65, 0x88],
+      "the caller's bytes untouched"
+    );
+
+    // No entry written anew: the new extradata as it is.
+    let built = build_video_packet_written(
+      &packet,
+      InPlace::new(payload.len(), &write_payload),
+      None,
+      limits,
+    )
+    .expect("built");
+    // SAFETY: as above.
+    let carried = unsafe { packet_side_data(&built) }.expect("readable");
+    assert_eq!(carried[1].data().as_ref(), stated);
+    // A packet of no bytes is one all the same.
+    let empty = build_video_packet_written(
+      &packet,
+      InPlace::new(0, &|room: &mut [u8]| room.is_empty()),
+      None,
+      limits,
+    )
+    .expect("built");
+    assert_eq!(empty.size(), 0);
+
+    // A writer that does not fill its room — the payload's, or the
+    // entry's — builds no packet.
+    let unfilled = |_: &mut [u8]| false;
+    for (payload, new_extradata) in [
+      (InPlace::new(6, &unfilled), None),
+      (
+        InPlace::new(6, &write_payload),
+        Some(InPlace::new(7, &unfilled)),
+      ),
+    ] {
+      assert_eq!(
+        build_video_packet_written(&packet, payload, new_extradata, limits).map(|_| ()),
+        Err(PacketBuildError::Ffmpeg(ffmpeg_next::Error::Bug))
+      );
+    }
+  }
+
+  /// **A packet written in place is judged as it is built**
+  /// (findit-studio/mediaio#94): the payload's budget against the bytes
+  /// written, not the packet's own, and the side data's against the entry
+  /// of new extradata as written ([`check_packet_build_written`]) — before
+  /// anything is allocated, and by the builder the same.
+  #[test]
+  fn a_packet_written_in_place_is_judged_as_built() {
+    use crate::convert::SIDE_DATA_MAX_TOTAL_BYTES;
+    let packet = |new_extradata: usize| {
+      mediaspine::packet::VideoPacket::new(
+        FfmpegBytes::copy_from_slice(&[0u8; 8]),
+        VideoPacketExtra::new(0).with_side_data(vec![SideDataEntry::new(
+          NEW_EXTRADATA,
+          FfmpegBytes::copy_from_slice(&vec![0x42u8; new_extradata]),
+        )]),
+      )
+    };
+    let filled = |room: &mut [u8]| {
+      room.fill(0x11);
+      true
+    };
+    let limits = PacketLimits::default().with_max_packet_bytes(8);
+    let small = packet(4);
+    let judged = |len: usize, written: Option<usize>| -> std::result::Result<(), PacketRefusal> {
+      check_packet_build_written(
+        small.flags(),
+        len,
+        small.extra().side_data(),
+        written,
+        limits,
+      )
+    };
+    // The payload as written: eight bytes pass, nine do not, whatever the
+    // packet's own.
+    assert_eq!(judged(8, None), Ok(()));
+    assert!(matches!(
+      judged(9, None),
+      Err(PacketRefusal::SendPayloadTooLarge(payload)) if payload.limit() == 8
+    ));
+    assert_eq!(
+      build_video_packet_written(&small, InPlace::new(9, &filled), None, limits).map(|_| ()),
+      Err(PacketBuildError::from(
+        judged(9, None).expect_err("refused")
+      )),
+      "the builder answers the same, and allocates nothing first"
+    );
+    // The new extradata as written: at the side data's ceiling it passes,
+    // a byte past it is refused, the entry's own four bytes no matter.
+    assert_eq!(judged(8, Some(SIDE_DATA_MAX_TOTAL_BYTES)), Ok(()));
+    assert!(matches!(
+      judged(8, Some(SIDE_DATA_MAX_TOTAL_BYTES + 1)),
+      Err(PacketRefusal::SendSideDataTooLarge(_))
+    ));
+    // And an entry past the ceiling as it is passes written within it.
+    let large = packet(SIDE_DATA_MAX_TOTAL_BYTES + 1);
+    assert!(matches!(
+      check_packet_build(large.flags(), 8, large.extra().side_data(), limits),
+      Err(PacketRefusal::SendSideDataTooLarge(_))
+    ));
+    let built = build_video_packet_written(
+      &large,
+      InPlace::new(8, &filled),
+      Some(InPlace::new(16, &filled)),
+      limits,
+    )
+    .expect("built");
+    // SAFETY: `built` came from this crate's own builder, which wrote
+    // every side-data byte it attached.
+    let carried = unsafe { packet_side_data(&built) }.expect("readable");
+    assert_eq!(carried[0].data().as_ref(), [0x11u8; 16]);
   }
 }

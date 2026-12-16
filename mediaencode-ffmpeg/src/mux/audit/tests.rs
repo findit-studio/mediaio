@@ -929,6 +929,58 @@ fn l223_lhvcs_rewind_is_named_on_both_faces() {
   );
 }
 
+/// **L258 — the write audit expects no `lhvC` beside the `hvcC` this muxer
+/// makes** (review 2, 14). A track whose records are this muxer's is never
+/// handed the multilayer flag — its configuration's units of a layer above
+/// the base leave it to libavformat — so movenc writes no `lhvC` beside its
+/// `hvcC` (`movenc.c` 1654–1674), and the audit expects none
+/// ([`Carried::Made`]): the record alone passes, an `lhvC` beside it is
+/// named, counted one where none was; beside libavformat's `hvcC` of a
+/// stream not flagged, the same.
+///
+/// PLANT (R05): the expectation of no `lhvC` dropped, the `lhvC` beside the
+/// record passes.
+#[test]
+fn l258_the_audit_expects_no_lhvc_beside_this_muxers_hvcc() {
+  use crate::mux::tests::{hevc_pps, hevc_sps, hevc_vps, start_coded};
+  let config = start_coded(&[&hevc_vps(0, None), &hevc_sps(0, 0, 1, None), &hevc_pps()]);
+  let form = crate::mux::nal::Form::Hvcc { complete: false };
+  let writer = Writer::Hvcc {
+    complete: false,
+    lhvc: false,
+  };
+  let made = form.record(&config).expect("the premise: a record").len();
+  let lhvc = boxed(b"lhvC", &[0; 8]);
+  for (carried, len) in [
+    (Carried::Made(form, writer), made),
+    (
+      Carried::Record(writer),
+      records::hvcc_written_len(&config) as usize,
+    ),
+  ] {
+    let handed = || Handed::new(carried, vec![Some(config.clone())], Vec::new());
+    let hvcc = boxed(b"hvcC", &vec![0; len]);
+    let alone = described(
+      b"vide",
+      &[video_entry(b"hev1", std::slice::from_ref(&hvcc))],
+    );
+    assert_eq!(
+      judged_with(&alone, MovMode::Mp4, handed()),
+      None,
+      "{carried:?}"
+    );
+    let beside = described(b"vide", &[video_entry(b"hev1", &[hvcc, lhvc.clone()])]);
+    assert_eq!(
+      judged_with(&beside, MovMode::Mp4, handed()),
+      named(
+        WrittenPart::Configuration(0),
+        Found::Count(Counts::new(1, 0))
+      ),
+      "{carried:?}"
+    );
+  }
+}
+
 /// **Gate condition 3: `avio_flush`'s seek-back** (`aviobuf.c` 238–245): a
 /// flush that leaves the sink behind the frontier — the writer having gone
 /// back inside its buffer — then a write there, where no field lies: the

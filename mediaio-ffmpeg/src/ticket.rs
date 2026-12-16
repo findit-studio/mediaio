@@ -556,6 +556,19 @@ impl CodecTicket {
   /// [`Self::mirror`]; what this allocates is exactly
   /// [`Self::footprint_bytes`].
   pub fn rebuild(&self) -> Result<Parameters, ParametersError> {
+    self.rebuild_of(self.extradata.as_slice())
+  }
+
+  /// [`Self::rebuild`], but for the extradata: none is allocated, and the
+  /// parameters hold none. For the caller that gives the stream made of them
+  /// its extradata itself ([`Output::add_stream`](crate::output::Output)), so
+  /// that the ticket's is not copied to be copied again or thrown away.
+  pub(crate) fn rebuild_without_extradata(&self) -> Result<Parameters, ParametersError> {
+    self.rebuild_of(&[])
+  }
+
+  /// [`Self::rebuild`] with `extradata` for the ticket's own.
+  fn rebuild_of(&self, extradata: &[u8]) -> Result<Parameters, ParametersError> {
     let stream_index = self.stream_index;
     let mut out = Parameters::new();
     // SAFETY: reading the pointer the constructor stored without
@@ -633,7 +646,7 @@ impl CodecTicket {
     // before the next one is attempted, so a failure part way leaves
     // `out`'s own destructor a well-formed struct to free.
     unsafe {
-      write_extradata(dst, self.extradata.as_slice(), stream_index)?;
+      write_extradata(dst, extradata, stream_index)?;
       write_side_data(dst, &self.coded_side_data, stream_index)?;
       write_channel_layout(dst, &self.ch_layout, stream_index)?;
     }

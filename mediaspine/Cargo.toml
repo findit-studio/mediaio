@@ -42,6 +42,14 @@ quickcheck = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+criterion  = { workspace = true }
+
+# What the start-code search and the Annex B rewrite cost, and what the
+# vector kernel gains over the scalar one (`src/nal/scan.rs`).
+[[bench]]
+name    = "nal"
+path    = "benches/nal.rs"
+harness = false
 
 [package.metadata.docs.rs]
 all-features = true

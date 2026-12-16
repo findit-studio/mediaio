@@ -13,6 +13,218 @@ crate moves only when it changes.
 
 ### Added
 
+- **The muxer's own `avcC`, `hvcC` and `vvcC`, and its own length-prefixed
+  packets** (findit-studio/mediaio#94), retiring libavformat's conversion
+  of an Annex B stream and with it rows A4, A22, A26 and A27 of the
+  census — a dynamic buffer whose failure FFmpeg never answers — for
+  every H.264, HEVC and VVC track that states an Annex B configuration,
+  into the MOV family, Matroska, WebM and FLV. At open the parameter sets
+  are read where they lie by `mediaspine::nal::record` — pure functions
+  that perform no I/O, allocate nothing and know nothing of FFmpeg — the
+  record's size is counted, and the record is written once into the
+  stream's extradata, whose one allocation is libavutil's and fallible; a
+  packet's new Annex B configuration is made a record of the same way at
+  its write. Each packet's start codes become length prefixes here: the
+  rewrite is counted as the packet is judged, allocating nothing, then
+  written once into the one packet libavformat is handed, allocated at
+  exactly that size — under MP4's `hvc1` the units movenc's walk keeps,
+  its parameter sets dropped. A refused allocation is a fault of that
+  write (`MuxStage::Write`, `OutputError::Build`), the packet never
+  built, nothing recorded and the output not failed. libavformat is
+  handed a record and length-prefixed packets and converts nothing; the
+  file is the one its conversion writes, byte for byte, held so on
+  x264's, x265's, VideoToolbox's and VVenC's streams into every container
+  (L249–L254), each read back by FFmpeg's demuxers and decoded — except
+  where `mediaspine::nal::record` holds the standard and FFmpeg's writer
+  does not, and the file holds that record: HEVC's HRD parameters of a
+  fixed picture rate (x265's `hrd=1` with temporal layers) and its
+  `min_spatial_segmentation_idc` of 4096, the record as long as the
+  conversion's; a VVC VPS of one layer or one sub-layer, the record of
+  another length where the conversion reads its profile, tier and level
+  otherwise; VVC's sub-layers' level flags, written as FFmpeg's own
+  readers read them, so that a file whose parameter sets are in its
+  record alone decodes (L255); and VVC's general constraint information,
+  written whole as 14496-15 lays it out, the record of another length
+  than the conversion's nine bytes of it, and read past in place by
+  FFmpeg's decoder and `vvc_mp4toannexb` (L256); and a VVC SPS of
+  subpictures, whose positions FFmpeg's writer counts in 31 bits each
+  (`AV_CEIL_RSHIFT` of an `unsigned`, `vvc.c` 381–384) and so reads its
+  bit depth out of place, read where H.266 codes it as FFmpeg's own CBS
+  reads it — the record of the conversion's length, its bit depth the
+  stream's — and taken in Matroska as in MP4 and FLV, Matroska judging a
+  track of this muxer's records of the record its writer is handed
+  (L257); and a VVC VPS's profile, tier and level that writes no profile
+  and tier, whose general constraint information and sub-profiles H.266
+  infers to be the one before it's, kept as that one's where FFmpeg's
+  writer folds them as none and as zeros. A configuration of fewer than 6
+  bytes, which `hvcC`'s and `vvcC`'s writers refuse unread, is no
+  record's: left to the writer and refused, at open and as a packet's new
+  extradata, in every container, though it holds no unit the pure layer
+  refuses (L115a). A configuration no record is made of is
+  refused by name, at open (`MuxOpenError::ConfigurationInvalid`) and as
+  a packet's new extradata (`PayloadRule::NewExtradata`) — a parameter
+  set that ends before the fields its record is made of among them, which
+  FFmpeg's writer reads as zeros past its end. A configuration only the
+  conversion refuses is taken, the record's writers and the write audit
+  judging the record they are handed: an HEVC SPS of 32 long-term
+  reference pictures, which the standard allows and libavformat's
+  conversion refuses (`hevc.c` 749–751), is written into MP4, FLV and
+  Matroska alike, where MP4 and FLV refused it at open and Matroska's
+  header failed (L115j).
+  Left to libavformat's conversion, as they were, its census rows open
+  there (findit-studio/mediaio#94 stays open for them): an H.264
+  configuration that is neither a record nor Annex B; MP4's HEVC handed
+  the multilayer flag (`lhvC`); an HEVC configuration of a layer above
+  the base, at open or brought by a packet; LCEVC; FLV's track that
+  states no configuration, whose record its `extract_extradata` makes of
+  the first packet inside libavformat (L263); and MP4's track of no
+  configuration, refused at open by name as before
+  (`MuxOpenError::ConfigurationMissing`; L263). FFmpeg's movenc can make
+  that record of the first packet, and its file reads back right, but it
+  keeps the parameter sets in the samples, `avc1`'s and `vvc1`'s too,
+  whose records say none holds them: it stays refused until mediaio makes
+  the records of a track of no configuration itself, its header written
+  after the track's first packet. Matroska's track of no configuration is
+  refused at open by name too, its header having failed handing the
+  empty configuration to the record's writer. `hvcC`'s writer still walks
+  the record it is handed — its fields read back, each unit's RBSP copied,
+  a small allocation whose failure the write audit names at `finish` — but
+  parses none of its parameter sets (`hevc.c` 917–919).
+- `PayloadRule::NoUnit`: MP4's packet of bytes whose rewrite is none — no
+  start code, or under `hvc1` parameter sets alone — on a track whose
+  packets this muxer rewrites. movenc drops a packet of no bytes before
+  it makes a sample of it, where its own rewrite wrote a sample of none;
+  the packet is refused by name. FLV and Matroska take it.
+- **Samples whose sample entry holds the parameter sets** (the Codex final
+  review of 843c176). Under MP4's `avc1`, `hvc1` and `vvc1`, whose
+  records hold the parameter sets out of band (ISO/IEC 14496-15:2010 5.1
+  for AVC; the arrays `hvcC` and `vvcC` declare complete), a packet's
+  parameter set the description's record holds byte for byte is dropped
+  from the sample, and one it does not hold — changed, or new — is
+  refused before any of the packet is written, the packet handed back,
+  by `PayloadRule::ParameterSetChanged { in_band }`, which names the
+  sample entry that carries it (`avc3`, `hev1`, `vvi1`), unless the same
+  packet brings a new description (`AV_PKT_DATA_NEW_EXTRADATA`) that
+  holds it (L261) — H.264's and HEVC's alone, whose FFmpeg decoders read
+  a new description's sets: under `vvc1` a set the description in use
+  does not hold is refused whatever new extradata brings it, FFmpeg's VVC
+  decoder reading none (L265). FFmpeg's conversion keeps them in `avc1`'s
+  and `vvc1`'s samples and drops every one by its type under `hvc1`, a
+  changed one lost and the pictures after it decoded by the description's.
+  `avc3`, `hev1`, `vvi1`, Matroska and FLV keep them in band; FLV's VVC
+  record no longer declares its arrays complete. VVC's prefix APSs, which
+  `vvcC` now holds and FFmpeg's decoder reads in band alone
+  (`vvc/dec.c` 1280–1284), are also written in band, in MP4, Matroska
+  and FLV alike, where a decoder may read one and lacks it: before the
+  first picture under a record, and before each random access point after
+  it — an IRAP or a GDR picture, or a packet marked a key — after the AUD
+  and OPI its access unit opens on (H.266, 7.4.2.4.3). Key by key, a key
+  being `aps_params_type` and identifier: not one the picture holds a
+  prefix APS of, nor one whose content the source has replaced since, by a
+  prefix or a suffix APS, until a packet or a new record brings the
+  record's content again (L267, L269, L271, L272, L274). An APS of a
+  reserved type, which decoders ignore, is never copied. The copy is
+  said at the first packet written with one
+  (`Rewrite::ParameterSetsInBand`; L260, L267, L269), no longer at open,
+  where a stream whose pictures hold their own APSs has none. FLV's tag
+  counts the copy within its 24-bit size (`PayloadRule::TagSize`; L273).
+  A configuration `mediaspine::nal::record` refuses is refused at open by
+  `MuxOpenError::ConfigurationRecord { track, codec, refusal }`, which
+  names the refusal — a bad NAL header field (L262), a VVC unit no array
+  holds, a multilayer VVC VPS, two contents of one identifier, a set that
+  ends before its identifiers, or that names one the configuration does not
+  hold (L278); units of no decoding meaning left out of
+  `vvcC` are said (`Rewrite::ConfigurationUnitsDropped`), as is an HEVC
+  `min_spatial_segmentation_idc` of 4096 written as none
+  (`Rewrite::SegmentationDropped`; L270). An owned track's packet is judged
+  against the packet's own bounds on the bytes it retains, no longer
+  against the buffer libavformat's conversion would have opened.
+- **A picture is written only by the sets it was coded with** (the Codex
+  final reviews of bebd091 and 8d58d67; the rules the coordinator's rulings
+  on them). Of an H.264, HEVC or VVC track whose description holds a record
+  that is read — one this muxer makes, or the one its source states — one
+  state (`mediaspine::nal::sets`) answers which parameter sets and APSs
+  FFmpeg's decoder holds at each packet, reading the file from its start and
+  starting at this random access point, and every decision follows from it:
+  - `PayloadRule::ParameterSetUnheld`: a picture that reads a set the file's
+    reader does not hold, or holds with other content than the source last
+    gave it — beside a new configuration that does not hold it (L275); of a
+    VVC configuration that changes beside its packets alone, which no
+    decoder reads, in every container (L276); in Matroska, which writes no
+    new configuration.
+  - `PayloadRule::TrackHeld`: after a picture refused whose sets the file
+    lacks, every picture is, until that one comes again with its sets, no
+    other refused between, or an IDR picture whose sets are held: H.264's
+    type 5, HEVC's 19 and 20, VVC's 7 and 8. A CRA, BLA or GDR picture ends
+    no hold: pictures it opens may read what was lost.
+  - `Uncarried::RandomAccess { track, at }`: a random access point that is
+    written, and that a reader starting there cannot decode: a set sent in
+    band before it and not again, FLV's new sequence header, which a reader
+    that seeks past it is not handed — its sets, the size of its lengths, or
+    an HEVC record's SEI, which that reader is not handed beside the first
+    picture after it, where its packet does not state the same in band
+    (L285, L291) — or an APS replaced since the record and neither in its
+    packet nor copied.
+  - `PayloadRule::LengthSizeChanged`: a packet behind lengths of another size
+    than the file's reader of the track splits them by — in Matroska, which
+    writes no new record; of VVC, whose decoder reads none; and in MPEG-TS
+    and the raw streams, under the Annex B filter, which reads HEVC's and
+    VVC's record once — refused before libavformat sees it, where the filter
+    failed the write and every one after it. A new file from that key holds
+    it (L291).
+  - `Uncarried::AdaptationSetsUnread { track }`: a VVC track with a random
+    access point that does not repeat an APS packets before it held and no
+    configuration did. Which APSs a picture reads is not read, so this is
+    said once a track: of VVenC's streams it is so at nearly every IRAP
+    picture, which reads none of them (L284).
+  - `Uncarried::ReferencesRefused { track, at }`: the first picture written
+    after one that was refused, for whatever reason, and not offered again and
+    written, where it is no IDR picture: it and those up to the next IDR may
+    refer to a picture the file does not hold. Once for each gap, in every
+    container, MPEG-TS and the raw streams among them; nothing is refused for
+    it (L288). Not where the refused pictures' unit headers show that none
+    after them reads one: H.264's of `nal_ref_idc` 0, and HEVC's and VVC's
+    leading pictures before a trailing or an IRAP one (L290).
+
+  Held to one law over real streams, every way a set may change by every
+  container, loss before it and picture that resumes (L277): 4,251 tracks,
+  each file read from its start and from every key it advertises against the
+  raw stream — pictures, sizes, times and frame side data — and each sample
+  unit by unit, none of a parameter set type its entry holds out of band; and
+  1,071 tracks more whose source states the record.
+- **A track copied with its record is judged by it** (the Codex final review
+  of 8d58d67, 202). Its packets are written byte for byte, as they were, so
+  that a set in one is never a reason to refuse it; a picture is refused only
+  where its source gave a set the file does not hold. So a file of two clips
+  joined, copied into FLV, has its second key named
+  (`Uncarried::RandomAccess`), where a reader that seeks there decoded it by
+  the first clip's sets, unsaid; copied into Matroska, which writes one
+  record, the second clip's pictures are refused
+  (`PayloadRule::ParameterSetUnheld`), where they were decoded wrong: the
+  caller starts a new file at that key, or takes a container that writes the
+  new record (L286). And of a file of two `vvc1` descriptions the second's are
+  refused in every container, FFmpeg's VVC decoder reading the first alone, in
+  the source as in the copy (L287). A record that is not read leaves its track
+  unjudged (L289).
+- `Rewrite::ConfigurationSeiUnread`: an SEI unit of the configuration that
+  FFmpeg's decoder hands back from no part of the file — H.264's, which
+  `avcC` has no place for, and VVC's, which its decoder reads of packets
+  alone — is said at open, or at the packet that brings it (L279).
+- `Rewrite::ConfigurationSeiRepeated`: an SEI unit of the HEVC configuration a
+  track opens with, which `hvcC` holds, this muxer's as FFmpeg's, and which
+  FFmpeg's decoder hands back with every picture, not the first alone: said
+  once, at open, of user data unregistered and the 3D reference displays
+  information; of a mastering display or a content light level, which it
+  keeps for the stream's pictures anyway (L285, of a real HDR10 encode), at
+  the packet of the first picture of a coded video sequence that does not
+  state one the record does, which the decoder hands the record's (the Codex
+  final review of 5477665, 405; L292, of an HDR10 clip joined to one
+  without); and not of an ambient viewing environment. FFmpeg's own writer
+  makes the same records, and its reader reads them so.
+- Matroska's block is held to its bound with the APSs copied into it (L280),
+  and a track whose record this muxer makes is added to libavformat without
+  the configuration the record is made of, which it held a copy of until the
+  record replaced it (L282).
 - **The write audit** (findit-studio/mediaio#95): what FFmpeg wrote, read
   as the caller's sink takes it — the base's tap on the writer guard,
   walking the file in constant memory, keeping no byte and allocating
@@ -724,6 +936,15 @@ crate moves only when it changes.
 
 ### Changed
 
+- A container that writes one of a packet's two times reports the
+  other's loss whatever the two are. Matroska and WebM write a block's
+  presentation time and no decode time, and IVF likewise: every packet
+  states a decode time, whose loss IVF reported only where a packet's two
+  times differed and Matroska and WebM never. `Rewrite::DecodeTimes` is
+  now reported once, at a track's first packet. Matroska's video in VFW
+  mode writes the decode time instead, and reports
+  `Rewrite::PresentationTimes` at the first packet whose two times
+  differ (L259; L40, L74 and L77 changed with it).
 - **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** A container's name is
   `smol-bytes` 0.2's `Utf8Bytes` (`ContainerName`), and the write faces this
   crate implements are `mediaencode` 0.20's, on `mediaspine` 0.2 and

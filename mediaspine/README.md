@@ -18,7 +18,7 @@ allocator.
 | `adapter` | the per-kind adapter traits: `VideoAdapter`, `AudioAdapter`, `SubtitleAdapter`, `ImageAdapter` |
 | `resampler` | the resampler face: `AudioResampler`, `AdapterAudioFrame` |
 | `hdr` | HDR metadata: `MasteringDisplay`, `ContentLightLevel` |
-| `nal` | what an H.264 or HEVC packet's NAL units say: `NalStream` reads whether nothing references the packet's picture (`Verdict`, `KeptReason`), for `PacketFlags::DISPOSABLE` in any container |
+| `nal` | what an H.264 or HEVC packet's NAL units say: `NalStream` reads whether nothing references the packet's picture (`Verdict`, `KeptReason`), for `PacketFlags::DISPOSABLE` in any container. `nal::record` makes the `avcC`, `hvcC` and `vvcC` of an Annex B configuration, `nal::annexb` splits an Annex B stream into its units and rewrites them behind lengths, and `nal::scan` finds its start codes — pure functions over bytes that allocate nothing, the search in safe Rust the compiler makes vectors of where the target has them |
 | `pixel_format`, `color`, `cfa` | re-exports from `mediaframe` |
 
 The time primitives (`Timebase`, `Timestamp`, `TimeRange`) are
