@@ -1196,6 +1196,13 @@ fn ffmpegs_layouts() -> Vec<(String, Av)> {
     ("ambisonic 2", Av::ambisonic(9, 0)),
     ("ambisonic 3", Av::ambisonic(16, 0)),
     ("ambisonic 1 and stereo", Av::ambisonic(6, stereo)),
+    // As many further channels as the one above, and other ones: two
+    // ambisonic layouts that differ in nothing but which speakers their
+    // masks name.
+    (
+      "ambisonic 1 with FC and LFE",
+      Av::ambisonic(6, ffi::AV_CH_FRONT_CENTER | ffi::AV_CH_LOW_FREQUENCY),
+    ),
     ("ambisonic, five channels", Av::ambisonic(5, 0)),
     ("ambisonic, six channels", Av::ambisonic(6, 0)),
   ] {
@@ -1215,9 +1222,10 @@ fn ffmpegs_layouts() -> Vec<(String, Av)> {
 /// conversion beside it does.
 ///
 /// PLANT (each planted and seen red here): the labels of two custom maps
-/// unread; two ambisonic layouts held one whatever their masks — the one
-/// test that sees it; two layouts of different orders held one by their
-/// count; a mask's channels walked highest bit first.
+/// unread; two ambisonic layouts held one whatever their masks, or where
+/// their masks name as many speakers — the one test that sees either;
+/// two layouts of different orders held one by their count; a mask's
+/// channels walked highest bit first.
 #[test]
 fn the_crates_own_description_is_one_layout_with_its_ticket() {
   let layouts = ffmpegs_layouts();
@@ -1254,6 +1262,11 @@ fn the_crates_own_description_is_one_layout_with_its_ticket() {
     &held.allocated[..held.allocated.len().min(8)]
   );
   assert_eq!(held.rows, layouts.len() * layouts.len());
+  // The 40 standard layouts in three forms (native, custom, custom with
+  // names), the four masks without a name in two (native, custom) and
+  // the seven ambisonic ones in two (their own order, custom): 142
+  // layouts, 20,164 pairs.
+  assert_eq!(layouts.len(), 3 * 40 + 2 * 4 + 2 * 7);
   // Each beside its own, and something other than that.
   let own = layouts.len();
   let one: usize = layouts
@@ -1296,7 +1309,9 @@ fn the_crates_own_description_is_one_layout_with_its_ticket() {
 ///
 /// PLANT (each planted and seen red here): the labels unread; an invalid
 /// sequence taken without its replacement character; a truncated tail
-/// that ends the comparison as equal; a label that may run past the name.
+/// that ends the comparison as equal; a label that may run past the name;
+/// two labels taken for one without regard to case; a label read to the
+/// last byte that is not NUL.
 #[test]
 fn two_custom_maps_agree_in_their_labels_as_the_crate_decodes_them() {
   let side = Av::native(ffi::AV_CH_LAYOUT_5POINT1);
@@ -1314,6 +1329,9 @@ fn two_custom_maps_agree_in_their_labels_as_the_crate_decodes_them() {
   // its speaker.
   let reversed = Av::custom(&[FRONT_RIGHT, FRONT_LEFT], &[b"R", b"L"]);
   let mislabelled = Av::custom(&[FRONT_RIGHT, FRONT_LEFT], &[b"L", b"R"]);
+  // A name whose sixteen bytes hold more after its first NUL: the label
+  // is what stands before it.
+  let cut = Av::custom(&[FRONT_LEFT, FRONT_RIGHT], &[b"L\0x", b"R"]);
   let relabel = |layout: &Av, index: usize, label: &str| {
     let mut list = layout.described().custom_channels().to_vec();
     list[index] = list[index].clone().with_label(label);
@@ -1412,7 +1430,25 @@ fn two_custom_maps_agree_in_their_labels_as_the_crate_decodes_them() {
       mislabelled.described(),
       Contradiction,
     ),
+    (
+      "a name with bytes after its first NUL beside the label before it",
+      &cut,
+      cut.described(),
+      BeyondCount,
+    ),
+    (
+      "a name with bytes after its first NUL beside a label of them all",
+      &cut,
+      relabel(&cut, 0, "Lx"),
+      Contradiction,
+    ),
   ];
+  assert_eq!(cut.described().custom_channels()[0].label(), "L");
+  assert_eq!(
+    cut.ticket().ch_layout().map()[0].name_bytes()[..4],
+    *b"L\0x\0",
+    "the ticket holds the bytes after the NUL",
+  );
   assert_eq!(odd.described().custom_channels()[0].label(), "L\u{FFFD}");
   assert_eq!(odd.described().custom_channels()[1].label(), "\u{FFFD}");
   for (what, layout, description, want) in &cases {
@@ -1487,14 +1523,22 @@ fn arrangements(ids: &[i32]) -> Vec<Vec<i32>> {
 /// else: the same speakers in another order are another layout, whichever
 /// side holds the map and whatever order its ids come in.
 ///
-/// Every other law here that has a custom map makes it in the mask's own
-/// order; this one does not.
+/// **And a map may hold one speaker more than once**, as dual mono does
+/// (`FC+FC`): three lists with a repeated speaker are arranged the same
+/// way, beside the named layout of as many channels. No mask can state
+/// one, so each is one layout with itself alone.
+///
+/// The matrix and the label law have a few rows with a rearranged map
+/// (the reversed stereo map; a rearranged map with labels). This law is
+/// where the order is varied, and where a speaker stands twice.
 ///
 /// PLANT: a ticket's map required to ascend turns this red at a map
 /// beside its own description; a custom list compared with a native mask
-/// as a set of speakers, at a rearranged map beside the mask.
+/// as a set of speakers, at a rearranged map beside the mask; a map
+/// refused where two neighbours have one id, at "FC twice".
 #[test]
 fn a_custom_map_is_its_channels_in_its_own_order() {
+  const FC: i32 = ffi::AVChannel::AV_CHAN_FRONT_CENTER as i32;
   let layouts = [
     ("stereo", Av::native(ffi::AV_CH_LAYOUT_STEREO)),
     ("3.0", Av::native(ffi::AV_CH_LAYOUT_SURROUND)),
@@ -1507,24 +1551,33 @@ fn a_custom_map_is_its_channels_in_its_own_order() {
       Av::ambisonic(6, ffi::AV_CH_LAYOUT_STEREO),
     ),
   ];
+  // Lists in which a speaker stands twice, each beside the named layout
+  // of as many channels, and how many ways each can be arranged.
+  let repeated = [
+    (
+      "FC twice",
+      vec![FC, FC],
+      Av::native(ffi::AV_CH_LAYOUT_STEREO),
+      1,
+    ),
+    (
+      "FL twice and FR",
+      vec![FRONT_LEFT, FRONT_LEFT, FRONT_RIGHT],
+      Av::native(ffi::AV_CH_LAYOUT_SURROUND),
+      3,
+    ),
+    (
+      "FL and FR, each twice",
+      vec![FRONT_LEFT, FRONT_LEFT, FRONT_RIGHT, FRONT_RIGHT],
+      Av::native(ffi::AV_CH_LAYOUT_QUAD),
+      6,
+    ),
+  ];
   let mut held = Held::new(&layout_agreement);
   let mut rows = 0;
-  for (name, layout) in &layouts {
-    let orders = arrangements(&layout.ids());
-    let expected = match layout.channels() {
-      2 => 2,
-      3 => 6,
-      4 => 24,
-      // The order given, its reverse, a rotation and a swap for each of
-      // the others, and eight shuffles, no two of them the same.
-      count => 2 + 2 * (count as usize - 1) + 8,
-    };
-    assert_eq!(orders.len(), expected, "{name}: its arrangements");
-    // The layout in its own order, then each arrangement as a custom map.
-    let mut forms: Vec<(String, Av)> = vec![(format!("{name}, its own order"), layout.copy())];
-    for order in &orders {
-      forms.push((format!("{name} as {order:?}"), Av::custom(order, &[])));
-    }
+  // Every form beside every form, each row's expectation libavutil's;
+  // answers how many pairs it holds for one layout.
+  let mut each_beside_each = |forms: &[(String, Av)]| {
     let made: Vec<(CodecTicket, ChannelLayoutDescription)> = forms
       .iter()
       .map(|(_, form)| (form.ticket(), form.described()))
@@ -1548,11 +1601,54 @@ fn a_custom_map_is_its_channels_in_its_own_order() {
         );
       }
     }
+    rows += forms.len() * forms.len();
+    one
+  };
+  for (name, layout) in &layouts {
+    let orders = arrangements(&layout.ids());
+    let expected = match layout.channels() {
+      2 => 2,
+      3 => 6,
+      4 => 24,
+      // The order given, its reverse, a rotation and a swap for each of
+      // the others, and eight shuffles, no two of them the same.
+      count => 2 + 2 * (count as usize - 1) + 8,
+    };
+    assert_eq!(orders.len(), expected, "{name}: its arrangements");
+    // The layout in its own order, then each arrangement as a custom map.
+    let mut forms: Vec<(String, Av)> = vec![(format!("{name}, its own order"), layout.copy())];
+    for order in &orders {
+      forms.push((format!("{name} as {order:?}"), Av::custom(order, &[])));
+    }
     // Each form beside itself, and the layout's own order beside the
     // custom map of the same order, either way round: no two
     // arrangements are one layout.
-    assert_eq!(one, forms.len() + 2, "{name}: the pairs that are one");
-    rows += forms.len() * forms.len();
+    assert_eq!(
+      each_beside_each(&forms),
+      forms.len() + 2,
+      "{name}: the pairs that are one"
+    );
+  }
+  for (name, ids, named, ways) in &repeated {
+    let mut distinct = ids.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert!(distinct.len() < ids.len(), "{name}: a speaker stands twice");
+    let orders = arrangements(ids);
+    assert_eq!(orders.len(), *ways, "{name}: its arrangements");
+    assert_eq!(named.channels() as usize, ids.len(), "{name}: as many");
+    // The named layout of as many channels, then each arrangement.
+    let mut forms: Vec<(String, Av)> = vec![(format!("{name}: the named layout"), named.copy())];
+    for order in &orders {
+      forms.push((format!("{name} as {order:?}"), Av::custom(order, &[])));
+    }
+    // Each form beside itself and no other: no mask holds a speaker
+    // twice.
+    assert_eq!(
+      each_beside_each(&forms),
+      forms.len(),
+      "{name}: the pairs that are one"
+    );
   }
   assert!(
     held.wrong.is_empty(),
@@ -1567,6 +1663,7 @@ fn a_custom_map_is_its_channels_in_its_own_order() {
     &held.allocated[..held.allocated.len().min(8)]
   );
   assert_eq!(held.rows, rows, "a row that is not asked holds nothing");
-  // 3, 7, 25, 21, 25, 7 and 21 forms, each beside each.
-  assert_eq!(rows, 9 + 49 + 625 + 441 + 625 + 49 + 441);
+  // 3, 7, 25, 21, 25, 7 and 21 forms, each beside each; then 2, 4 and 7
+  // of the lists with a repeated speaker.
+  assert_eq!(rows, 9 + 49 + 625 + 441 + 625 + 49 + 441 + 4 + 16 + 49);
 }

@@ -3,14 +3,15 @@
 Usage: python3 make.py
 
 Needs `openssl` (AES-128-CTR, for the ciphertext) and the `ffmpeg` tool
-(for the files that are `clear.mka` copied with tags, and for the Ogg) on
-the PATH. The first four are the EBML written out below, element by
-element (RFC 8794, RFC 9559).
+(for the files that are `clear.mka` copied with tags, for the two Ogg
+and for the one with a track of text) on the PATH. The first four are
+the EBML written out below, element by element (RFC 8794, RFC 9559).
 """
 
 from hashlib import sha256
 from pathlib import Path
 from subprocess import run
+from tempfile import TemporaryDirectory
 import struct
 
 HERE = Path(__file__).resolve().parent
@@ -171,11 +172,25 @@ COPIES = {
     # comment of the stream, spelled as given.
     "tagged.ogg": ["-c:a", "flac", "-flags:a", "+bitexact",
                    "-metadata:s:a:0", "enc_key_id=ogg"],
+    # The name in mixed case, which Ogg keeps as given (Matroska's writer
+    # would spell it in capitals).
+    "mixed-case.ogg": ["-c:a", "flac", "-flags:a", "+bitexact",
+                       "-metadata:s:a:0", "EnC_KeY_Id=mixed"],
+    # A value that is not ASCII, and no key id of any kind.
+    "unicode.mka": ["-c", "copy", "-metadata:s:a:0", "enc_key_id=音声"],
 }
 for name, arguments in COPIES.items():
     ffmpeg(name, *arguments)
 
+# A track that is neither sound nor picture: the sound track, clear, and
+# one line of SubRip text beside it with the tag.
+with TemporaryDirectory() as scratch:
+    text = Path(scratch) / "one.srt"
+    text.write_text("1\n00:00:00,000 --> 00:00:00,005\nline\n")
+    ffmpeg("subtitle.mka", "-f", "srt", "-i", str(text), "-map", "0", "-map", "1",
+           "-c:a", "copy", "-c:s", "srt", "-metadata:s:s:0", "enc_key_id=text")
+
 print(f"plain  {len(PLAIN):5}  {sha256(PLAIN).hexdigest()}")
-for name in [*FILES, *COPIES]:
+for name in [*FILES, *COPIES, "subtitle.mka"]:
     data = (HERE / name).read_bytes()
     print(f"{name:14} {len(data):5}  {sha256(data).hexdigest()}")

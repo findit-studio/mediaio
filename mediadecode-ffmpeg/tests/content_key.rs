@@ -1,6 +1,6 @@
 //! **A content key declared at a stream's open reaches the row's ticket**
 //! (`CodecTicket::content_key`, findit-studio/mediaio#93), read here from
-//! real Matroska files, each opened by this crate's demuxer.
+//! real Matroska and Ogg files, each opened by this crate's demuxer.
 //!
 //! libavformat's Matroska demuxer exports a track's `ContentEncKeyID` as
 //! the stream's `enc_key_id` metadata, takes no key and marks no packet.
@@ -16,11 +16,24 @@
 //! ([`DECLARED`]): which tracks of which file declare a key, by file and
 //! by index, for each carrier lane on its own. The two lanes agreeing
 //! with each other is no part of it.
+//!
+//! The rule asks one thing, whether a tag of that name is on the stream.
+//! So three things are varied that it must not ask: **which stream**
+//! (two tracks, a track that is neither sound nor picture, the file's own
+//! tags), **how the name is spelled** (capitals from Matroska, small
+//! letters and mixed case from Ogg, and every casing of it written here),
+//! and **what the value is** (a key id, a word, text that is not ASCII,
+//! one character, and values at and past the length this crate reads a
+//! metadata value to).
 
 use std::path::{Path, PathBuf};
 
 use mediadecode::demuxer::{DemuxedPacket, Demuxer};
 use mediadecode_ffmpeg::{CodecTicket, FfmpegDemuxer, FfmpegOwnedDemuxer};
+
+/// The name libavformat gives a Matroska track's content key, and the
+/// one the rule asks for.
+const NAME: &str = "enc_key_id";
 
 fn fixture(name: &str) -> PathBuf {
   Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -30,7 +43,7 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Every fixture, and whether each of its tracks declares a content key,
 /// by index.
-const DECLARED: [(&str, &[bool]); 10] = [
+const DECLARED: [(&str, &[bool]); 13] = [
   ("clear.mka", &[false]),
   ("encrypted.mka", &[true]),
   ("scope2.mka", &[true]),
@@ -46,6 +59,29 @@ const DECLARED: [(&str, &[bool]); 10] = [
   ("near.mka", &[false, false]),
   // Another container, the tag spelled in small letters.
   ("tagged.ogg", &[true]),
+  // The name in mixed case, which Ogg keeps as written.
+  ("mixed-case.ogg", &[true]),
+  // A value that is not ASCII.
+  ("unicode.mka", &[true]),
+  // The sound track clear, and the tag on a track of text.
+  ("subtitle.mka", &[false, true]),
+];
+
+/// How the file itself spells the name on each track that declares a
+/// key, as libavformat hands the entry over: Matroska's own key id comes
+/// in small letters, a tag FFmpeg's Matroska muxer wrote in capitals, and
+/// an Ogg comment as it was given.
+const SPELLED: [(&str, usize, &str); 10] = [
+  ("encrypted.mka", 0, "enc_key_id"),
+  ("scope2.mka", 0, "enc_key_id"),
+  ("signed.mka", 0, "enc_key_id"),
+  ("tag-only.mka", 0, "ENC_KEY_ID"),
+  ("first.mka", 0, "ENC_KEY_ID"),
+  ("second.mka", 1, "ENC_KEY_ID"),
+  ("tagged.ogg", 0, "enc_key_id"),
+  ("mixed-case.ogg", 0, "EnC_KeY_Id"),
+  ("unicode.mka", 0, "ENC_KEY_ID"),
+  ("subtitle.mka", 1, "ENC_KEY_ID"),
 ];
 
 /// The fixtures' samples, clear: 240 of 24 bits, little-endian, sample
@@ -59,10 +95,14 @@ fn plain() -> Vec<u8> {
 /// The ticket of every track of a fixture as each carrier lane's demuxer
 /// builds it: the owned lane's rows, then the view lane's.
 fn tickets(name: &str) -> [Vec<CodecTicket>; 2] {
-  let path = fixture(name);
+  tickets_at(&fixture(name), name)
+}
+
+/// [`tickets`], of the file at `path`.
+fn tickets_at(path: &Path, name: &str) -> [Vec<CodecTicket>; 2] {
   macro_rules! rows {
     ($lane:ty) => {{
-      let demuxer = <$lane>::open(&path).unwrap_or_else(|e| panic!("open {name}: {e}"));
+      let demuxer = <$lane>::open(path).unwrap_or_else(|e| panic!("open {name}: {e}"));
       demuxer
         .tracks()
         .iter()
@@ -98,6 +138,50 @@ fn tag(metadata: &ffmpeg_next::DictionaryRef<'_>, key: &str) -> Option<String> {
   metadata.get(key).map(str::to_owned)
 }
 
+/// Every entry of a dictionary whose name is [`NAME`] in some casing, as
+/// the dictionary spells it, with its value: read entry by entry, by no
+/// lookup, so that the spelling is the file's and not the asker's.
+fn named_entries(metadata: &ffmpeg_next::DictionaryRef<'_>) -> Vec<(String, String)> {
+  metadata
+    .iter()
+    .filter(|(key, _)| key.eq_ignore_ascii_case(NAME))
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect()
+}
+
+/// A copy of the one track of the fixture `source`, written to `to` by
+/// libavformat's own muxer for `to`'s extension — the track's parameters
+/// and its packets as they are — with one tag on the stream: `key`,
+/// holding `value`.
+fn copied_with_tag(source: &str, to: &Path, key: &str, value: &str) {
+  let mut input = ffmpeg_next::format::input(&fixture(source))
+    .unwrap_or_else(|e| panic!("{source}: libavformat could not open the fixture: {e}"));
+  let (parameters, time_base) = {
+    let stream = input.stream(0).expect("the fixture's track");
+    (stream.parameters(), stream.time_base())
+  };
+  let mut output = ffmpeg_next::format::output(to).expect("the copy's muxer");
+  {
+    let mut stream = output
+      .add_stream(None::<ffmpeg_next::Codec>)
+      .expect("a stream");
+    stream.set_parameters(parameters);
+    stream.set_time_base(time_base);
+    let mut tags = ffmpeg_next::Dictionary::new();
+    tags.set(key, value);
+    stream.set_metadata(tags);
+  }
+  output.write_header().expect("the header");
+  let written = output.stream(0).expect("the stream").time_base();
+  for (_, mut packet) in input.packets() {
+    packet.set_stream(0);
+    packet.set_position(-1);
+    packet.rescale_ts(time_base, written);
+    packet.write_interleaved(&mut output).expect("a packet");
+  }
+  output.write_trailer().expect("the trailer");
+}
+
 /// LAW: **each track's ticket says whether that track's stream declared a
 /// content key** — every track of every fixture, by index, in each
 /// carrier lane, against what is written down for it. A key on one track
@@ -111,7 +195,10 @@ fn tag(metadata: &ffmpeg_next::DictionaryRef<'_>, key: &str) -> Option<String> {
 /// PLANT: the fact taken from the first track alone turns this red at
 /// "second.mka, track 1"; the key looked up as a prefix, at "near.mka,
 /// track 0"; the file's tags read for a track's, at "global.mka"; the key
-/// looked up with regard to case, at "tag-only.mka".
+/// looked up with regard to case, at "tag-only.mka"; the key looked up
+/// under the two spellings `enc_key_id` and `ENC_KEY_ID` alone, at
+/// "mixed-case.ogg"; a value that must be ASCII, at "unicode.mka"; the
+/// fact kept to sound and picture tracks, at "subtitle.mka, track 1".
 #[test]
 fn each_tracks_ticket_says_whether_that_track_declared_a_key() {
   for (name, want) in &DECLARED {
@@ -175,10 +262,239 @@ fn each_tracks_ticket_says_whether_that_track_declared_a_key() {
     stream_tag("tagged.ogg", 0, "enc_key_id").as_deref(),
     Some("ogg")
   );
+  assert_eq!(
+    stream_tag("unicode.mka", 0, "enc_key_id").as_deref(),
+    Some("音声"),
+    "a value that is not ASCII",
+  );
+  assert_eq!(
+    stream_tag("subtitle.mka", 1, "enc_key_id").as_deref(),
+    Some("text")
+  );
+}
+
+/// LAW: **the name is found in whatever case the file spells it**, and
+/// the files spell it three ways: [`SPELLED`] says how each declaring
+/// track's file holds it, and libavformat's dictionary, read entry by
+/// entry, holds exactly that. The mixed-case one is held to the file's
+/// own bytes too: the comment is there as `EnC_KeY_Id=mixed`, and the
+/// name stands in the file in no other casing.
+///
+/// PLANT: the key looked up under the spellings `enc_key_id` and
+/// `ENC_KEY_ID` alone turns
+/// `each_tracks_ticket_says_whether_that_track_declared_a_key` red at
+/// "mixed-case.ogg"; this law is what says that file is mixed case.
+#[test]
+fn the_name_is_spelled_three_ways_in_the_files() {
+  // Every track that declares a key has its spelling written down, and
+  // no other track has one.
+  let mut declaring: Vec<(&str, usize)> = DECLARED
+    .iter()
+    .flat_map(|(name, tracks)| {
+      tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, declares)| **declares)
+        .map(|(index, _)| (*name, index))
+    })
+    .collect();
+  let mut spelled: Vec<(&str, usize)> = SPELLED
+    .iter()
+    .map(|(name, index, _)| (*name, *index))
+    .collect();
+  declaring.sort_unstable();
+  spelled.sort_unstable();
+  assert_eq!(spelled, declaring, "a spelling for each declaring track");
+
+  for (name, index, spelling) in &SPELLED {
+    let input = ffmpeg_next::format::input(&fixture(name)).expect("the fixture");
+    let entries = named_entries(&input.stream(*index).expect("the stream").metadata());
+    assert_eq!(entries.len(), 1, "{name}, track {index}: one such tag");
+    assert_eq!(entries[0].0, *spelling, "{name}, track {index}: as spelled");
+  }
+  let spellings: std::collections::BTreeSet<&str> =
+    SPELLED.iter().map(|(_, _, spelling)| *spelling).collect();
+  assert_eq!(
+    spellings.into_iter().collect::<Vec<_>>(),
+    ["ENC_KEY_ID", "EnC_KeY_Id", "enc_key_id"],
+    "capitals, mixed case and small letters",
+  );
+
+  // The file's own bytes, with no demuxer between.
+  let bytes = std::fs::read(fixture("mixed-case.ogg")).expect("the fixture");
+  let found: Vec<&[u8]> = bytes
+    .windows(NAME.len())
+    .filter(|window| window.eq_ignore_ascii_case(NAME.as_bytes()))
+    .collect();
+  assert_eq!(found, [b"EnC_KeY_Id"], "the name, once, in mixed case");
+  assert!(
+    bytes
+      .windows(b"EnC_KeY_Id=mixed".len())
+      .any(|window| window == b"EnC_KeY_Id=mixed"),
+    "the comment as it was given",
+  );
+}
+
+/// LAW: **every casing of the name declares a key.** For each of the 256
+/// ways to case the eight letters of `enc_key_id`, libavformat's own Ogg
+/// muxer writes `tagged.ogg`'s track with the tag under that spelling;
+/// libavformat reads the file back with the name spelled exactly so; and
+/// each lane's ticket says the stream declared a key.
+///
+/// PLANT: the key looked up with regard to case turns this red at every
+/// spelling but one; looked up under a list of spellings, at every
+/// spelling off the list.
+#[test]
+fn every_casing_of_the_name_declares_a_key() {
+  let scratch = tempfile::tempdir().expect("a temp dir");
+  let letters: Vec<usize> = NAME
+    .bytes()
+    .enumerate()
+    .filter(|(_, byte)| byte.is_ascii_alphabetic())
+    .map(|(at, _)| at)
+    .collect();
+  assert_eq!(letters.len(), 8, "eight letters and two underscores");
+  let mut seen = std::collections::BTreeSet::new();
+  for casing in 0..1u32 << letters.len() {
+    let mut spelling = NAME.as_bytes().to_vec();
+    for (bit, at) in letters.iter().enumerate() {
+      if casing >> bit & 1 == 1 {
+        spelling[*at] = spelling[*at].to_ascii_uppercase();
+      }
+    }
+    let spelling = String::from_utf8(spelling).expect("ASCII");
+    let path = scratch.path().join(format!("{casing}.ogg"));
+    copied_with_tag("tagged.ogg", &path, &spelling, "cased");
+
+    let input = ffmpeg_next::format::input(&path).expect("the copy");
+    assert_eq!(
+      named_entries(&input.stream(0).expect("the stream").metadata()),
+      [(spelling.clone(), "cased".to_owned())],
+      "libavformat reads the name as it was written",
+    );
+    for (lane, rows) in ["owned", "view"].iter().zip(tickets_at(&path, &spelling)) {
+      assert_eq!(rows.len(), 1, "{spelling}, the {lane} lane: one track");
+      assert!(rows[0].content_key(), "{spelling}, the {lane} lane");
+    }
+    seen.insert(spelling);
+  }
+  assert_eq!(seen.len(), 256, "every casing, each once");
+}
+
+/// What one written value comes to: the container it is written to, the
+/// value, how many bytes of it libavformat reads back under the name
+/// (`None` where it reads no such tag), and whether the track then
+/// declares a key.
+struct Valued {
+  what: &'static str,
+  source: &'static str,
+  value: String,
+  read: Option<usize>,
+  declares: bool,
+}
+
+/// LAW: **the rule asks whether the name is there, and nothing of its
+/// value.** A tag of that name declares a key whether its value is a key
+/// id, one character, a space, text that is not ASCII, or longer than
+/// this crate reads a metadata value to: 65,535 bytes is the longest
+/// value whose end it finds, and 65,536 and 65,537 are past it, and all
+/// three declare a key. So does an empty value where the file holds the
+/// tag, as Matroska's does. Only where the file holds no such tag — the
+/// same empty value through Ogg, whose file has no comment for it — is
+/// there none.
+///
+/// Each file is written here by libavformat's own Matroska or Ogg muxer
+/// from a committed fixture's track, and libavformat's own reading of it
+/// — the length of the value it hands back — is held to what is written
+/// down before the crate is asked.
+///
+/// PLANT: a value that must end within the reading limit turns this red
+/// at the first value past it ("not ASCII, and long", 90,000 bytes, and
+/// "the reading limit"); one that must be ASCII, at "not ASCII"; one that
+/// must not be blank, at "a space"; one that must not read as no, at "one
+/// character"; one that must be a key id, at "one character" too.
+#[test]
+fn a_tag_of_that_name_declares_a_key_whatever_its_value() {
+  let long = "k".repeat(65_537);
+  let mut rows = Vec::new();
+  for source in ["clear.mka", "tagged.ogg"] {
+    for (what, value) in [
+      ("a key id in base64", "EBESExQVFhcYGRobHB0eHw=="),
+      ("one character", "0"),
+      ("a space", " "),
+      ("a word that reads as no", "false"),
+      ("not ASCII", "音声"),
+      ("not ASCII, and long", &"音".repeat(30_000)),
+      ("one byte short of the reading limit", &long[..65_535]),
+      ("the reading limit", &long[..65_536]),
+      ("past the reading limit", &long[..65_537]),
+    ] {
+      rows.push(Valued {
+        what,
+        source,
+        value: value.to_owned(),
+        read: Some(value.len()),
+        declares: true,
+      });
+    }
+  }
+  // An empty value: Matroska's file holds the tag, empty, and it names a
+  // key as any other does; Ogg's file holds no such comment at all, and
+  // that track declares none — the one row here where the name is not
+  // there.
+  rows.push(Valued {
+    what: "empty",
+    source: "clear.mka",
+    value: String::new(),
+    read: Some(0),
+    declares: true,
+  });
+  rows.push(Valued {
+    what: "empty",
+    source: "tagged.ogg",
+    value: String::new(),
+    read: None,
+    declares: false,
+  });
+
+  let scratch = tempfile::tempdir().expect("a temp dir");
+  for (
+    at,
+    Valued {
+      what,
+      source,
+      value,
+      read,
+      declares,
+    },
+  ) in rows.iter().enumerate()
+  {
+    let extension = source.rsplit('.').next().expect("an extension");
+    let path = scratch.path().join(format!("{at}.{extension}"));
+    copied_with_tag(source, &path, NAME, value);
+    let what = format!("{what}, as {extension}");
+
+    let input = ffmpeg_next::format::input(&path).expect("the copy");
+    let entries = named_entries(&input.stream(0).expect("the stream").metadata());
+    assert_eq!(
+      entries.first().map(|(_, value)| value.len()),
+      *read,
+      "{what}: the bytes libavformat reads back",
+    );
+    if read.is_some() {
+      assert_eq!(entries[0].1, *value, "{what}: and they are the value");
+    }
+    for (lane, rows) in ["owned", "view"].iter().zip(tickets_at(&path, &what)) {
+      assert_eq!(rows.len(), 1, "{what}, the {lane} lane: one track");
+      assert_eq!(rows[0].content_key(), *declares, "{what}, the {lane} lane");
+    }
+  }
+  assert_eq!(rows.len(), 20, "ten values in each of two containers");
 }
 
 /// LAW: **every fixture in the directory has a row in the list**, so a
-/// file added without an expectation is seen.
+/// file added without an expectation is seen: every file there, whatever
+/// its extension, but the script and the README.
 #[test]
 fn every_fixture_has_a_row() {
   let mut listed: Vec<&str> = DECLARED.iter().map(|(name, _)| *name).collect();
@@ -192,7 +508,7 @@ fn every_fixture_has_a_row() {
         .into_string()
         .expect("a name")
     })
-    .filter(|name| name.ends_with(".mka") || name.ends_with(".ogg"))
+    .filter(|name| name != "make.py" && name != "README.md")
     .collect();
   present.sort_unstable();
   assert_eq!(present, listed);

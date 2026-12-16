@@ -3,7 +3,7 @@
 //! description this crate's demuxer makes of the same track, and beside
 //! the description of every other file's.
 //!
-//! Two kinds of layout that real writers produce and that a matrix built
+//! Three kinds of layout that real writers produce and that a matrix built
 //! from FFmpeg's named layouts in their own order does not reach:
 //!
 //! - **a native order whose mask has no name** — `FL+FR+TC`, which a WAV's
@@ -13,7 +13,9 @@
 //! - **a custom order** — the same speakers as a named layout in another
 //!   order, as MOV's `chan` atom carries `FR+FL`. Its map's ids do not
 //!   ascend, and it is another layout than the one its speakers would make
-//!   as a mask.
+//!   as a mask;
+//! - **a custom order that holds one speaker twice** — dual mono, `FC+FC`.
+//!   Its two positions have the same id, which no mask can say.
 //!
 //! What each file holds is written down here, checked first against
 //! libavformat's own reading of the file, and only then asked of the
@@ -117,6 +119,13 @@ fn fixtures() -> Vec<Fixture> {
       kind: unnamed(),
       text: "3 channels (FC+FL+FR)",
     },
+    Fixture {
+      name: "fc-fc.mov",
+      order: CUSTOM,
+      channels: &[FC, FC],
+      kind: unnamed(),
+      text: "2 channels (FC+FC)",
+    },
   ]
 }
 
@@ -142,6 +151,33 @@ impl Read {
     let input = ffmpeg_next::format::input(&path)
       .unwrap_or_else(|e| panic!("{name}: libavformat could not open the fixture: {e}"));
     assert_eq!(input.streams().count(), 1, "{name}: one stream");
+    // libavformat's own reading is held to what is written down before
+    // the crate opens the file, so that a fixture that is not what this
+    // file says fails as that.
+    // SAFETY: the input owns one stream (asserted above) and keeps it and
+    // its parameters live; the layout is read while `input` is.
+    unsafe {
+      let raw = core::ptr::addr_of!((*(**(*input.as_ptr()).streams).codecpar).ch_layout);
+      assert_eq!(
+        ffi::av_channel_layout_check(raw),
+        1,
+        "{name}: a layout libavutil takes"
+      );
+      assert_eq!(
+        (*raw).order as i32,
+        fixture.order,
+        "{name}: libavformat's order"
+      );
+      assert_eq!(
+        (*raw).nb_channels as usize,
+        fixture.channels.len(),
+        "{name}: its count",
+      );
+      let channels: Vec<i32> = (0..fixture.channels.len() as u32)
+        .map(|index| ffi::av_channel_layout_channel_from_index(raw, index) as i32)
+        .collect();
+      assert_eq!(channels, fixture.channels, "{name}: its channels");
+    }
 
     macro_rules! row {
       ($lane:ty) => {{
@@ -184,9 +220,10 @@ impl Read {
 }
 
 /// The fixtures and what was read of each, **each held first to what is
-/// written down for it** — by libavformat's reading, so that a fixture
-/// that is not what this file says fails here and not as a wrong answer;
-/// then by the crate's ticket and description, in each lane.
+/// written down for it** — by libavformat's reading ([`Read::of`], before
+/// the crate opens the file), so that a fixture that is not what this
+/// file says fails there and not as a wrong answer; then, here, by the
+/// crate's ticket and description, in each lane.
 fn read_and_held() -> Vec<(Fixture, Read)> {
   let all: Vec<(Fixture, Read)> = fixtures()
     .into_iter()
@@ -197,24 +234,6 @@ fn read_and_held() -> Vec<(Fixture, Read)> {
     .collect();
   for (fixture, read) in &all {
     let name = fixture.name;
-    let raw = read.raw();
-    // SAFETY: `raw` is the live layout of the input's one stream.
-    let (order, count, valid) = unsafe {
-      (
-        (*raw).order as i32,
-        (*raw).nb_channels,
-        ffi::av_channel_layout_check(raw),
-      )
-    };
-    assert_eq!(valid, 1, "{name}: a layout libavutil takes");
-    assert_eq!(order, fixture.order, "{name}: libavformat's order");
-    assert_eq!(count as usize, fixture.channels.len(), "{name}: its count");
-    assert_eq!(
-      read.raw_channels(),
-      fixture.channels,
-      "{name}: its channels"
-    );
-
     for (lane, (ticket, description)) in ["owned", "view"].iter().zip(&read.rows) {
       let what = format!("{name}, the {lane} lane");
       assert_eq!(ticket.order(), fixture.order, "{what}: the ticket's order");
@@ -372,6 +391,64 @@ fn a_reversed_custom_map_agrees_with_itself_and_contradicts_the_mask_of_its_spea
         "{native}'s ticket, lane {lane}: beside the description of {custom}",
       );
     }
+  }
+}
+
+/// LAW: **a custom map may hold one speaker at two positions**: dual
+/// mono, `FC+FC`, as FFmpeg's PCM encoder and MOV muxer write it. It is
+/// one layout with the description this crate makes of it, and another
+/// than ordinary stereo, two channels too, whichever of the two the ticket
+/// is.
+///
+/// PLANT: a ticket's map refused where two neighbours have one id turns
+/// this red at "beside its own description"; a description's list refused
+/// so, the same.
+#[test]
+fn a_custom_map_may_hold_one_speaker_at_two_positions() {
+  let all = read_and_held();
+  let of = |name: &str| {
+    all
+      .iter()
+      .find(|(fixture, _)| fixture.name == name)
+      .map(|(_, read)| read)
+      .unwrap_or_else(|| panic!("{name} is a fixture"))
+  };
+  let (dual, stereo) = (of("fc-fc.mov"), of("stereo.mov"));
+  // Two positions, one speaker; and libavutil holds it for another
+  // layout than stereo's two.
+  assert_eq!(dual.raw_channels(), [FC, FC], "the same id twice");
+  assert_eq!(stereo.raw_channels(), [FL, FR]);
+  // SAFETY: both raw layouts are live with their inputs.
+  unsafe {
+    assert_eq!(
+      ffi::av_channel_layout_compare(dual.raw(), dual.raw()),
+      0,
+      "libavutil: dual mono is itself",
+    );
+    assert_ne!(
+      ffi::av_channel_layout_compare(dual.raw(), stereo.raw()),
+      0,
+      "libavutil: dual mono is not stereo",
+    );
+  }
+  for lane in 0..2 {
+    let (ticket, description) = &dual.rows[lane];
+    let (stereo_ticket, stereo_description) = &stereo.rows[lane];
+    assert_eq!(
+      layout_agreement(ticket, description),
+      LayoutAgreement::BeyondCount,
+      "fc-fc.mov, lane {lane}: beside its own description",
+    );
+    assert_eq!(
+      layout_agreement(ticket, stereo_description),
+      LayoutAgreement::Contradiction,
+      "fc-fc.mov's ticket, lane {lane}: beside the description of stereo.mov",
+    );
+    assert_eq!(
+      layout_agreement(stereo_ticket, description),
+      LayoutAgreement::Contradiction,
+      "stereo.mov's ticket, lane {lane}: beside the description of fc-fc.mov",
+    );
   }
 }
 

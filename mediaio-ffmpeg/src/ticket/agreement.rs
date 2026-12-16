@@ -492,9 +492,10 @@ impl Named {
 /// 9.0.0 and 9.0.1 — both within this crate's requirement, `"9"` — that
 /// header gives `5.1.4` FFmpeg 8's formula, the back channels, where
 /// FFmpeg 9 names the side ones (see `ffmpeg_nines_own_5_1_4_is_named`
-/// in [`crate::channel_layout`]). 9.1.0 and 9.1.1, the release this
-/// workspace locks, choose the formula by libavutil's version and are
-/// right. What holds the masks to the linked library either way is
+/// in [`crate::channel_layout`]). 9.1.0 and 9.1.1 choose the formula by
+/// libavutil's version and are right; a build here resolves 9.1.1 today,
+/// and no lockfile is committed to keep it there. What holds the masks
+/// to the linked library either way is
 /// `the_name_table_is_ffmpegs_and_the_familys`, which parses every
 /// spelling with `av_channel_layout_from_string` and compares the layout
 /// it answers, and walks the roster for a name without a row.

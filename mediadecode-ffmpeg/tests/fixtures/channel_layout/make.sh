@@ -27,5 +27,8 @@ fixture "3.0" 3.0.wav
 # atom carries.
 fixture "FR+FL" fr-fl.mov
 fixture "FC+FL+FR" fc-fl-fr.mov
+# The same speaker at two positions: dual mono, a custom map whose two
+# ids are equal.
+fixture "FC+FC" fc-fc.mov
 
 shasum -a 256 *.wav *.mov

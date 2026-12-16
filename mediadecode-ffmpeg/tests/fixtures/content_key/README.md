@@ -1,7 +1,8 @@
 # The content-key fixtures of `tests/content_key.rs`
 
-Nine Matroska files and one Ogg, the same 240 samples of 24-bit mono PCM
-at 48 kHz (720 bytes, sample *i* is 257 *i*) in every track, for the one
+Eleven Matroska files and two Ogg, the same 240 samples of 24-bit mono
+PCM at 48 kHz (720 bytes, sample *i* is 257 *i*) in every sound track, for
+the one
 protection FFmpeg signals by stream and not by packet: a track's
 `ContentEncKeyID`, which libavformat's Matroska demuxer exports as the
 stream's `enc_key_id` metadata and which the demuxer's row carries on its
@@ -26,12 +27,28 @@ is asked for. Each track is `clear.mka`'s, with no `ContentEncodings`:
 | `near.mka` | two | `ENC_KEY_ID_ALT=near` on the first track, `OLD_ENC_KEY_ID=near` on the second: a name that begins with the name, and one that ends with it | neither |
 | `tagged.ogg` | one, the samples as FLAC | the Vorbis comment `enc_key_id=ogg`, which libavformat reads as the stream's, spelled as written | the one |
 
+Three more hold it to nothing but the name: not its case, not its value,
+not the kind of track it is on.
+
+| file | tracks | tags | which tracks declare a key |
+|---|---|---|---|
+| `mixed-case.ogg` | one, the samples as FLAC | the Vorbis comment `EnC_KeY_Id=mixed`: Ogg keeps the name as given, and the file holds it in that mixed case and no other | the one |
+| `unicode.mka` | one | `ENC_KEY_ID=音声`: a value that is not ASCII, and no key id | the one |
+| `subtitle.mka` | two: the sound track, and one line of SubRip text | `ENC_KEY_ID=text` on the text track | the second alone |
+
 No encoder FFmpeg links writes a Matroska content encryption, and its
 Matroska writer has none, so the first four are written element by
-element by `make.py`, beside this file. `tag-only.mka` and the five of
-the second table are `clear.mka` copied by the FFmpeg tool (`-c copy`,
-its track mapped twice for the files of two, and encoded with FFmpeg's
-own FLAC encoder for the Ogg), with the tags the tables name. The key is
+element by `make.py`, beside this file. `tag-only.mka` and the eight of
+the second and third tables are `clear.mka` copied by the FFmpeg tool
+(`-c copy`, its track mapped twice for the files of two, encoded with
+FFmpeg's own FLAC encoder for the two Ogg, and beside one cue of SubRip
+text for `subtitle.mka`), with the tags the tables name.
+
+Values at and past the length the demuxer reads a metadata value to
+(65,535, 65,536 and 65,537 bytes), an empty value, and each of the 256
+casings of the name are not committed: `tests/content_key.rs` writes
+those files at run time, through libavformat's own Matroska and Ogg
+muxers, from `clear.mka` and `tagged.ogg`. The key is
 `000102030405060708090a0b0c0d0e0f`, the key id
 `101112131415161718191a1b1c1d1e1f`, the IV `0102030405060708`.
 
@@ -55,11 +72,15 @@ The output is deterministic: two runs write the same bytes.
 | `global.mka` | 2075 | `f4b0f801db10d8cb5c68e084958d9caa2d8ce8ccb1eb88f8c7b3cd8e50519898` |
 | `near.mka` | 2098 | `850704d5fa63cf9a0e892a341c9022acf65feab48f809458c9eda8eb433ff020` |
 | `tagged.ogg` | 433 | `348857cc43b24493e5ddf593ce4d3e86e5f14c6451746935f292ead1e0fb6faa` |
+| `mixed-case.ogg` | 435 | `e49a4ae75fb17e916a69ecc68a11a72931d6dc5fa62339f854af2ab4b0364a32` |
+| `unicode.mka` | 1200 | `932c4ef3013747ec97a97d88aef9ad06eda5be4222bfe3bc2401ee21c2a49619` |
+| `subtitle.mka` | 1364 | `f5237e0c4dd8011750f8e8eb0d43bf7f7af1034fa5f2297b55fa4f1b7c6a6c99` |
 
 What ffprobe 9.0.2 reads of each (`-show_packets -show_data_hash sha256
 -show_entries stream_tags`) of the first table's five: one `pcm_s24le` key
 packet at 0 with no side data — of 729 bytes, SHA-256 `1917eae3…`, for
 `encrypted.mka`, and of the 720 clear bytes, SHA-256 `a6854b66…`, for the
-other four. Of the second table's (`-show_entries
-stream=index:stream_tags:format_tags`): the tags where the table puts
-them and nowhere else.
+other four. Of the second and third tables' (`-show_entries
+stream=index:stream_tags:format_tags`): the tags where the tables put
+them and nowhere else, and `mixed-case.ogg`'s under the name `EnC_KeY_Id`
+as given.

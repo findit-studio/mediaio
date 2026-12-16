@@ -6291,8 +6291,13 @@ mod tests {
   /// demuxer is declared and not by default. The context is a bare one,
   /// read as `mov` would open it.
   ///
+  /// Of the three, the row's ticket declares a content key for the first
+  /// alone (`CodecTicket::content_key`).
+  ///
   /// PLANT: the metadata unread turns this red at "`enc_key_id`"; the side
-  /// data unread, at "`ENCRYPTION_INIT_INFO`"; the tag unread, at "`encv`".
+  /// data unread, at "`ENCRYPTION_INIT_INFO`"; the tag unread, at "`encv`";
+  /// a key declared for a protected sample entry too, or for any stream
+  /// named encrypted at the open, at "a content key is declared".
   #[test]
   fn a_track_ffmpeg_names_encrypted_at_the_open_is_never_read() {
     use ffmpeg_next::ffi::{avformat_alloc_context, avformat_new_stream};
@@ -6308,6 +6313,9 @@ mod tests {
         let stream = avformat_new_stream(ctx, ptr::null());
         assert!(!stream.is_null(), "a stream");
         as_h264((*stream).codecpar);
+        // A time base, as every demuxer gives a stream: the row builder
+        // refuses one without.
+        (*stream).time_base = ffmpeg_next::ffi::AVRational { num: 1, den: 25 };
         match signal {
           // A protected video sample entry's four-cc, where a demuxer
           // keeps it.
@@ -6334,6 +6342,30 @@ mod tests {
     assert!(readings[1].is_none(), "`enc_key_id`: never read");
     assert!(readings[2].is_none(), "`ENCRYPTION_INIT_INFO`: never read");
     assert!(readings[3].is_none(), "`encv`: never read");
+    // Of the three signals that end the reading, the row's ticket carries
+    // one (`CodecTicket::content_key`): the other two are compatible with
+    // clear samples. The rows are the row builder's own, of the same four
+    // streams.
+    let Ok(pre_probe) = PreProbeDurations::read(&input) else {
+      panic!("the durations of four streams");
+    };
+    let (rows, _) =
+      build_tracks::<crate::Owned>(&input, &pre_probe, request.limits()).expect("the rows");
+    let declared: Vec<bool> = rows
+      .iter()
+      .map(|row| row.extra().ticket().content_key())
+      .collect();
+    assert_eq!(
+      declared,
+      [false, true, false, false],
+      "a content key is declared by `enc_key_id` alone, not by \
+       `ENCRYPTION_INIT_INFO` and not by `encv`",
+    );
+    assert_eq!(
+      rows[3].extra().ticket().codec_tag(),
+      u32::from_le_bytes(*b"encv"),
+      "the row that declares none is the protected entry's",
+    );
     let readings = bitstreams(&input, Some(&named(MOV)), &[]).expect("the readings");
     assert!(
       readings.iter().all(Option::is_none),
@@ -7137,6 +7169,13 @@ mod tests {
         "named encrypted by nothing at the open"
       );
     }
+    // Protection FFmpeg signals nowhere passes unmarked on the ticket as
+    // in the reading: the row declares no content key.
+    assert_eq!(
+      declared_keys(&path),
+      [false],
+      "OMA PDCF: no content key declared"
+    );
 
     assert_eq!(
       marks_of(&path, &DemuxerOpen::new()),

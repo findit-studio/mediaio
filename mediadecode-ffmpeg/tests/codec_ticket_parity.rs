@@ -1416,9 +1416,10 @@ fn every_scalar_field_is_written_back() {
 // ---------------------------------------------------------------------------
 
 /// LAW: **a declared content key changes nothing a ticket rebuilds**
-/// (`CodecTicket::content_key`). Over every track of the content-key
-/// fixtures — tracks that declare a key and tracks that do not, alone
-/// and two to a file — the parameters a row's ticket rebuilds are the
+/// (`CodecTicket::content_key`). Over every track of every content-key
+/// fixture in the directory — tracks that declare a key and tracks that
+/// do not, alone and two to a file, of sound and of text — the
+/// parameters a row's ticket rebuilds are the
 /// file's own, field for field ([`compare`]: all thirty-two, the kind and
 /// the payload of each side-data entry among them); and the same ticket
 /// with the fact stated the other way rebuilds them too.
@@ -1429,19 +1430,22 @@ fn every_scalar_field_is_written_back() {
 fn a_declared_content_key_changes_nothing_a_ticket_rebuilds() {
   let fixtures =
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/content_key");
+  // Every file there but the script that writes them and the README.
+  let mut names: Vec<String> = std::fs::read_dir(&fixtures)
+    .expect("the fixtures")
+    .map(|entry| {
+      entry
+        .expect("an entry")
+        .file_name()
+        .into_string()
+        .expect("a name")
+    })
+    .filter(|name| name != "make.py" && name != "README.md")
+    .collect();
+  names.sort_unstable();
+  assert_eq!(names.len(), 13, "the fixtures");
   let (mut declaring, mut silent) = (0, 0);
-  for name in [
-    "clear.mka",
-    "encrypted.mka",
-    "scope2.mka",
-    "signed.mka",
-    "tag-only.mka",
-    "first.mka",
-    "second.mka",
-    "global.mka",
-    "near.mka",
-    "tagged.ogg",
-  ] {
+  for name in &names {
     let path = fixtures.join(name);
     let input = ffmpeg_next::format::input(&path)
       .unwrap_or_else(|e| panic!("{name}: libavformat could not open the fixture: {e}"));
@@ -1475,7 +1479,7 @@ fn a_declared_content_key_changes_nothing_a_ticket_rebuilds() {
       }
     }
   }
-  // Both kinds were swept: seven tracks that declare a key, seven that do
+  // Both kinds were swept: ten tracks that declare a key, eight that do
   // not.
-  assert_eq!((declaring, silent), (7, 7));
+  assert_eq!((declaring, silent), (10, 8));
 }
