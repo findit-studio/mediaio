@@ -2678,13 +2678,24 @@ fn build_tracks<C: crate::FfmpegCarrier + crate::CarrierOps>(
         std::ptr::null_mut(),
       )
     };
+    // The one protection FFmpeg signals by stream, with no mark on any
+    // packet, for the writer the ticket reaches: a writer that copies
+    // payloads has nothing else to know such a track by
+    // (`CodecTicket::content_key`). The predicate that ends this
+    // demuxer's own reading of the track ([`declares_content_key`]),
+    // asked here of every stream.
+    //
+    // SAFETY: `stream` keeps the `AVStream` — and so its metadata
+    // dictionary — live for the call, which reads it and keeps no borrow.
+    let content_key = unsafe { declares_content_key((*stream.as_ptr()).metadata) };
     let ticket = crate::ticket::CodecTicket::mirror_with(
       &parameters,
       index,
       limits.max_codec_parameter_bytes(),
       extradata_policy,
     )?
-    .with_sample_aspect_ratio(crate::ticket::Ratio::new(guess.num, guess.den));
+    .with_sample_aspect_ratio(crate::ticket::Ratio::new(guess.num, guess.den))
+    .with_content_key(content_key);
     let extra = TrackExtra::new(index as i32, ticket)
       .with_disposition(disposition)
       .with_start_time((raw_start != AV_NOPTS_VALUE).then_some(raw_start))
@@ -3576,6 +3587,33 @@ const ENCRYPTED_SIDE_DATA: &[AVPacketSideDataType] = &[
   AVPacketSideDataType::AV_PKT_DATA_ENCRYPTION_INIT_INFO,
 ];
 
+/// Whether a stream's `metadata` holds `enc_key_id`: the name
+/// `matroska` gives a track's content key (`libavformat/matroskadec.c`
+/// 2062–2076, 3274–3277 in FFmpeg 9.0.1), and the one signal of
+/// [`encrypted_at_open`] that the row's ticket carries to a writer
+/// (`CodecTicket::content_key`). One predicate for both, so that the
+/// reading this demuxer ends and the fact it hands on cannot differ; not
+/// one lookup: the row builder asks it of every stream, and
+/// [`encrypted_at_open`] asks it again of each H.264 or HEVC video
+/// stream of a demuxer whose bitstreams are read.
+///
+/// The key is found as `av_dict_get` finds it, without regard to case,
+/// and a value of any kind counts — one with no terminator within
+/// [`METADATA_VALUE_MAX_BYTES`] among them: the question is whether the
+/// stream names a key, not what the key is.
+///
+/// # Safety
+///
+/// `metadata` is null or a live `AVDictionary` for the call.
+unsafe fn declares_content_key(metadata: *const AVDictionary) -> bool {
+  // SAFETY: the caller's contract; the borrow `metadata_value` answers is
+  // dropped before this returns.
+  !matches!(
+    unsafe { metadata_value(metadata, c"enc_key_id") },
+    MetadataValue::Absent
+  )
+}
+
 /// Whether `stream` is one FFmpeg names encrypted at the open, before any
 /// of its packets is read: **its payloads may be ciphertext with no packet
 /// side data to say so**, so its bitstream is never read, from its first
@@ -3605,12 +3643,8 @@ unsafe fn encrypted_at_open(stream: *const AVStream) -> bool {
   /// `MKTAG('e','n','c','v')` spells a four-cc: its first byte lowest.
   const PROTECTED_VIDEO_ENTRY: u32 = u32::from_le_bytes(*b"encv");
   // SAFETY: the caller's contract; `metadata` is the stream's own
-  // dictionary, read by `metadata_value` without being modified.
-  let metadata = unsafe { (*stream).metadata };
-  if !matches!(
-    unsafe { metadata_value(metadata, c"enc_key_id") },
-    MetadataValue::Absent
-  ) {
+  // dictionary, read without being modified.
+  if unsafe { declares_content_key((*stream).metadata) } {
     return true;
   }
   // SAFETY: the caller's contract; the three fields are a pointer and two
@@ -6257,8 +6291,13 @@ mod tests {
   /// demuxer is declared and not by default. The context is a bare one,
   /// read as `mov` would open it.
   ///
+  /// Of the three, the row's ticket declares a content key for the first
+  /// alone (`CodecTicket::content_key`).
+  ///
   /// PLANT: the metadata unread turns this red at "`enc_key_id`"; the side
-  /// data unread, at "`ENCRYPTION_INIT_INFO`"; the tag unread, at "`encv`".
+  /// data unread, at "`ENCRYPTION_INIT_INFO`"; the tag unread, at "`encv`";
+  /// a key declared for a protected sample entry too, or for any stream
+  /// named encrypted at the open, at "a content key is declared".
   #[test]
   fn a_track_ffmpeg_names_encrypted_at_the_open_is_never_read() {
     use ffmpeg_next::ffi::{avformat_alloc_context, avformat_new_stream};
@@ -6274,6 +6313,9 @@ mod tests {
         let stream = avformat_new_stream(ctx, ptr::null());
         assert!(!stream.is_null(), "a stream");
         as_h264((*stream).codecpar);
+        // A time base, as every demuxer gives a stream: the row builder
+        // refuses one without.
+        (*stream).time_base = ffmpeg_next::ffi::AVRational { num: 1, den: 25 };
         match signal {
           // A protected video sample entry's four-cc, where a demuxer
           // keeps it.
@@ -6300,6 +6342,30 @@ mod tests {
     assert!(readings[1].is_none(), "`enc_key_id`: never read");
     assert!(readings[2].is_none(), "`ENCRYPTION_INIT_INFO`: never read");
     assert!(readings[3].is_none(), "`encv`: never read");
+    // Of the three signals that end the reading, the row's ticket carries
+    // one (`CodecTicket::content_key`): the other two are compatible with
+    // clear samples. The rows are the row builder's own, of the same four
+    // streams.
+    let Ok(pre_probe) = PreProbeDurations::read(&input) else {
+      panic!("the durations of four streams");
+    };
+    let (rows, _) =
+      build_tracks::<crate::Owned>(&input, &pre_probe, request.limits()).expect("the rows");
+    let declared: Vec<bool> = rows
+      .iter()
+      .map(|row| row.extra().ticket().content_key())
+      .collect();
+    assert_eq!(
+      declared,
+      [false, true, false, false],
+      "a content key is declared by `enc_key_id` alone, not by \
+       `ENCRYPTION_INIT_INFO` and not by `encv`",
+    );
+    assert_eq!(
+      rows[3].extra().ticket().codec_tag(),
+      u32::from_le_bytes(*b"encv"),
+      "the row that declares none is the protected entry's",
+    );
     let readings = bitstreams(&input, Some(&named(MOV)), &[]).expect("the readings");
     assert!(
       readings.iter().all(Option::is_none),
@@ -6578,6 +6644,89 @@ mod tests {
       marked_after_writing(&scratch.path().join("pssh.mp4"), "mp4", pssh, &declared),
       (false, vec![false, false, false]),
       "a `pssh` box: never read"
+    );
+    // What ends the reading is wider than what the ticket hands on: the
+    // initialization is no `enc_key_id`, and `mov` decrypts or marks each
+    // sample itself, so the row declares no content key and a writer is
+    // not told to refuse a clear track (`CodecTicket::content_key`).
+    assert_eq!(
+      declared_keys(&scratch.path().join("pssh.mp4")),
+      [false],
+      "a `pssh` box: no content key declared"
+    );
+    assert_eq!(
+      declared_keys(&scratch.path().join("clear.mp4")),
+      [false],
+      "the control declares none"
+    );
+  }
+
+  /// Whether each track's ticket says its stream declared a content key
+  /// (`CodecTicket::content_key`), the file at `path` opened by default.
+  fn declared_keys(path: &Path) -> Vec<bool> {
+    let demuxer = CarrierDemuxer::<crate::Owned>::open_from_impl(path, DemuxerOpen::new())
+      .expect("the file opens");
+    demuxer
+      .tracks
+      .iter()
+      .map(|track| track.extra().ticket().content_key())
+      .collect()
+  }
+
+  /// LAW: **a video track that names a key says so on its ticket, as a
+  /// sound track does**, through `matroska`'s own muxer and demuxer: the
+  /// stream's `enc_key_id` is written as a tag of the track and read back
+  /// onto the stream, which is then never read and whose row declares the
+  /// key. The same file without it is read and declares none; and so does
+  /// a track whose `ContentEncryption` names no key id, which FFmpeg
+  /// signals nowhere.
+  ///
+  /// PLANT: the fact kept from every track but a sound one turns this red
+  /// at "a video track", and so does the key looked up with regard to
+  /// case (the muxer writes the tag in capitals); the fact set on every
+  /// row, at "the control declares none". The row of no key id holds what
+  /// FFmpeg exports for such a track today, which is nothing; no wrong
+  /// version of this crate that was planted turns it red.
+  #[test]
+  fn a_video_track_that_names_a_key_says_so_on_its_ticket() {
+    unsafe fn key(stream: *mut ffmpeg_next::ffi::AVStream) {
+      // SAFETY: `marked_after_writing` hands over a live stream, whose
+      // dictionary `av_dict_set` allocates or extends.
+      let set = unsafe {
+        av_dict_set(
+          &mut (*stream).metadata,
+          c"enc_key_id".as_ptr(),
+          c"WlpaWlpaWlpaWlpaWlpaWg==".as_ptr(),
+          0,
+        )
+      };
+      assert!(set >= 0, "the metadata");
+    }
+    let scratch = tempfile::tempdir().expect("a temp dir");
+    let declared = declaring(&["matroska,webm"]);
+
+    let tagged = scratch.path().join("tagged.mkv");
+    assert_eq!(
+      marked_after_writing(&tagged, "matroska", key, &declared),
+      (false, vec![false, false, false]),
+      "a video track that names a key: never read"
+    );
+    assert_eq!(declared_keys(&tagged), [true], "a video track");
+
+    let clear = scratch.path().join("clear.mkv");
+    assert_eq!(
+      marked_after_writing(&clear, "matroska", no_signal, &declared),
+      (true, vec![false, true, true]),
+      "the control"
+    );
+    assert_eq!(declared_keys(&clear), [false], "the control declares none");
+
+    let keyless = scratch.path().join("keyless.mkv");
+    write_keyless_encrypted_matroska(&keyless);
+    assert_eq!(
+      declared_keys(&keyless),
+      [false],
+      "a `ContentEncryption` with no key id: none declared"
     );
   }
 
@@ -7020,6 +7169,13 @@ mod tests {
         "named encrypted by nothing at the open"
       );
     }
+    // Protection FFmpeg signals nowhere passes unmarked on the ticket as
+    // in the reading: the row declares no content key.
+    assert_eq!(
+      declared_keys(&path),
+      [false],
+      "OMA PDCF: no content key declared"
+    );
 
     assert_eq!(
       marks_of(&path, &DemuxerOpen::new()),
