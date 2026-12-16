@@ -1987,7 +1987,7 @@ fn l284_an_aps_that_only_packets_held_is_said_not_to_be_judged() {
 /// Its two APSs, at its IDR and its CRA picture, are both of key 7 and signal
 /// the filters of one count each, so that either parses where the other does:
 /// the content was chosen for it.
-const VVENC_A: &str = "000000010079004b0210800000804081846a0047ffeb084d958c10209c02a252adea544a472290cc118f1400\
+pub(super) const VVENC_A: &str = "000000010079004b0210800000804081846a0047ffeb084d958c10209c02a252adea544a472290cc118f1400\
   0003000400000300646200000001008100002040c22e182000000001008907922a70159a2616590000010041\
   c40141e0f180dc9384cf352a1ad860dbbd69651db99ecd34485136e9adf785868ef834962b19f1ea27209301\
   b0e98fe4d3431bd76393bcfc88fe75128f1ac5d9267d01197754f43eb297008b88ad9c2591e0b837b7417a3c\

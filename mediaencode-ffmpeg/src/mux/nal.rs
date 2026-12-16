@@ -102,10 +102,11 @@ pub(super) const fn in_band_entry(codec: SetCodec) -> &'static str {
 /// it, for the caller to say: VVC's units of no decoding process, which no
 /// array of `vvcC` holds ([`Vvcc::dropped_units`]); H.264's SEI, which `avcC`
 /// has no place for ([`Avcc::sei_dropped`]), and VVC's, which FFmpeg's decoder
-/// hands back of a packet's alone ([`Vvcc::holds_sei`]); HEVC's SEI, which it
-/// hands back with every picture ([`Hvcc::holds_sei`]), but only of the record
-/// it opens with: the one a packet brings it reads with that packet alone, as
-/// it stood in the source; HEVC's `min_spatial_segmentation_idc` past the 4095
+/// hands back of a packet's alone ([`Vvcc::holds_sei`]); HEVC's SEI of the
+/// types it hands back with every picture where a record holds them, and with
+/// one picture or none where a stream does ([`Hvcc::sei_repeated`]) — of the
+/// record it opens with alone: the one a packet brings it reads with that
+/// packet alone, as it stood in the source; HEVC's `min_spatial_segmentation_idc` past the 4095
 /// H.265 allows, written as none ([`Hvcc::segmentation_dropped`]). VVC's prefix APSs, written in band too
 /// ([`Record::in_band`]), are said at the first packet a copy of them is
 /// written in, not here: a record's may never be (Claude's review of 9672356,
@@ -188,7 +189,7 @@ impl<'a> Record<'a> {
         ..Losses::default()
       },
       Self::Hvcc(record) => Losses {
-        sei_repeated: opens && record.holds_sei(),
+        sei_repeated: opens && record.sei_repeated(),
         segmentation: record.segmentation_dropped(),
         ..Losses::default()
       },
@@ -277,15 +278,21 @@ impl<'a> Given<'a> {
     Framing::Length(self.size)
   }
 
-  /// The parameter sets it holds, in its order: the one thing FFmpeg's
-  /// decoders take of it that a picture reads — a VVC APS of a record reaches
-  /// none ([`Record::in_band`]).
-  pub(super) fn sets(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+  /// The size of the lengths it declares its packets' units behind.
+  pub(super) const fn size(&self) -> LengthSize {
+    self.size
+  }
+
+  /// The units of it FFmpeg's decoders take, in its order: with
+  /// [`Self::size`], the parameter sets, which a picture reads — a VVC APS of
+  /// a record reaches none ([`Record::in_band`]) — and HEVC's SEI, which its
+  /// decoder hands beside the pictures ([`SetCodec::is_handed`]).
+  pub(super) fn taken(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
     let codec = self.codec;
     record::read(codec, self.record)
       .into_iter()
       .flat_map(|(_, units)| units)
-      .filter(move |unit| codec.is_set(unit))
+      .filter(move |unit| codec.is_set(unit) || codec.is_handed(unit))
   }
 }
 

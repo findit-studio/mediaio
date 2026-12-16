@@ -5858,3 +5858,49 @@ fn a_copy_writes_the_apss_of_the_keys_asked_for() {
     );
   }
 }
+
+/// **A track whose description holds no record keeps no table of sets** (Codex
+/// final review of 8fbd3e0, 309; the owner's requirement, "要避免不必要的
+/// allocation和reallocation"): of MPEG-TS and the raw streams, an H.264, HEVC
+/// or VVC track of any configuration — none, Annex B, a record — keeps the
+/// pictures refused, how its packets hold their units and the size its filter
+/// splits them by, on the track, in a few bytes, and no box of the sets a
+/// reader holds, which no reader of it takes of a record. One whose container
+/// holds records keeps those, boxed, as before.
+///
+/// PLANT: a track of no record given the box.
+#[test]
+fn a_track_of_no_record_keeps_no_table_of_sets() {
+  use mediaencode::mediaspine::nal::sets::SetCodec;
+  assert!(core::mem::size_of::<StreamSets>() <= 64);
+  assert!(core::mem::size_of::<Sets>() <= 64);
+  assert!(core::mem::size_of::<TrackSets>() > 27_000, "the premise");
+  let configs: [&[u8]; 3] = [
+    &[],
+    &[0, 0, 0, 1, 0x09, 0xF0],
+    &[1, 0x64, 0, 0x1F, 0xFF, 0xE0, 0],
+  ];
+  for (muxer, held) in [
+    ("mpegts", false),
+    ("h264", false),
+    ("hevc", false),
+    ("mp4", true),
+    ("matroska", true),
+    ("flv", true),
+  ] {
+    let audited = Audited::of(muxer).expect("audited");
+    for codec in [SetCodec::Avc, SetCodec::Hevc, SetCodec::Vvc] {
+      for config in configs {
+        let sets = Sets::open((audited.family(), audited), codec, None, config);
+        // Of a container that holds records, an Annex B configuration's or
+        // none's is one libavformat makes.
+        let coded = config.first() != Some(&1);
+        assert_eq!(
+          matches!(sets, Sets::Read(_)),
+          held && !coded,
+          "{muxer}, {codec:?}, {config:?}"
+        );
+      }
+    }
+  }
+}

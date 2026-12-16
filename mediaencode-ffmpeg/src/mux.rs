@@ -825,8 +825,18 @@
 //! where the source gave a set the file does not hold, and no other. Of a
 //! record that is not read nothing is said, and nothing refused. And of every
 //! track of the three, in MPEG-TS and raw streams too, it is said at the first
-//! picture written past a refused one that the pictures may read it
-//! ([`Uncarried::ReferencesRefused`]; L288).
+//! picture written past a refused one that the pictures may read it, where its
+//! units' headers leave it to ([`Uncarried::ReferencesRefused`]; L288, L290);
+//! a track of no record keeps that alone, on the track, of a few bytes
+//! ([`Sets::Stream`]).
+//!
+//! The same answer holds the size of the lengths each reader splits the
+//! packets' units by, which it takes of a record with its sets: a packet behind
+//! lengths of another size is refused where no reader takes the record that
+//! declares them, and said of the point where a reader that starts there does
+//! not ([`PayloadRule::LengthSizeChanged`], [`Uncarried::RandomAccess`]; L291).
+//! So is one behind lengths of another size than the Annex B filter of
+//! MPEG-TS and the raw streams splits by, before it fails the write.
 //!
 //! **R20's rulings** (the coordinator's, under the class rules ruled
 //! before). **r1, the write-failure poison:** a write that failed — the
@@ -1677,6 +1687,7 @@
 //! | the raw streams, ADTS, FLAC, IVF, WAV | an empty packet | written as nothing, or IVF's as a header its reader's parser drops (`demux.c` 1192–1203) | [`PayloadRule::Empty`] — L75, L76, L79 |
 //! | raw H.264, HEVC | a packet not opening on a start code no filter converts | written length-prefixed into an Annex B stream | [`PayloadRule::StartCode`] — L79 |
 //! | the raw streams | a first packet that carries none of the configuration the track states | the stream reads back without it | [`PayloadRule::InBandConfiguration`] — L79 |
+//! | MPEG-TS, raw H.264 and HEVC, Matroska; VVC in any container | a packet whose units are behind lengths of another size than the file's reader of the track splits them by: under the Annex B filter, HEVC's or VVC's past a new record of another size, H.264's past one the filter was not handed; in Matroska, or of VVC, past a record no reader takes | the filter fails the write and every write after it, the track lost (`hevc_mp4toannexb.c` 101–118); the packets written behind lengths their reader misreads | [`PayloadRule::LengthSizeChanged`] — L291 |
 //! | ADTS | a configuration ADTS cannot write in its headers; on a configured track an ADTS frame, and a frame past 13 bits of length; on one with no configuration a frame without a header, and new extradata the writer refuses | refused at the header; a second header written; the length refused past 16383 after taking the packet, and below it cut into the field; the frame written headless; refused after taking the packet (`adtsenc.c` 52–190) | [`MuxOpenError::ConfigurationInvalid`], [`PayloadRule::AdtsHeader`], [`PayloadRule::AdtsFrameLength`], [`PayloadRule::AdtsFrame`], [`PayloadRule::NewExtradata`] — L75 |
 //! | FLAC | a video track; no configuration, or one opening with its `fLaC` marker | a video stream taken for an attached picture, one packet of it, the rest ignored, which this muxer makes none of there; refused at the header, or the marker written as the STREAMINFO (`flacenc.c` 203–270; `flacenc_header.c` 28–45) | [`MuxOpenError::CodecNotCarried`], [`MuxOpenError::ConfigurationMissing`], [`MuxOpenError::ConfigurationInvalid`] — L76 |
 //! | IVF | a dimension past 65535 | written cut into its 16-bit field (`ivfenc.c` 65–66) | [`MuxOpenError::Dimensions`] — L77 |
@@ -1754,7 +1765,9 @@ pub use audit::{Counts, Found, Unfollowed, Why, WrittenOtherwise, WrittenPart};
 use mediaencode::mediaspine::nal::{
   Framing, LengthSize,
   record::RecordError,
-  sets::{self, Brought, HeldSets, Judgment, Packet, Reach, Readers, Route, SetCodec},
+  sets::{
+    self, Brought, HeldSets, Judgment, Packet, Reach, Readers, RefusedPictures, Route, SetCodec,
+  },
 };
 use records::{Units, Writer, Wrote};
 
@@ -3781,7 +3794,8 @@ pub enum Uncarried {
     read_back: CodedSideDataReadBack,
   },
   /// A random access point of an H.264, HEVC or VVC track that a reader
-  /// starting there cannot decode from by what the file gives it ([`HeldSets`];
+  /// starting there cannot decode from by what the file gives it, or reads
+  /// with another record's metadata than the description in use gives ([`HeldSets`];
   /// Codex final review of bebd091, 105): of a track whose description holds a
   /// record this muxer makes ([`OwnRecords`]) or reads, the one its source
   /// states included (Codex final review of 8d58d67, 202). Of one whose record
@@ -3795,6 +3809,20 @@ pub enum Uncarried {
   ///   point, or, in FLV, a configuration a packet brought as new extradata,
   ///   which FLV's reader hands with the tag after it alone, so that every
   ///   later point opens with the header's;
+  /// - or, in FLV, its packets are behind lengths of another size than that
+  ///   header declares: a configuration of another `lengthSizeMinusOne` a
+  ///   packet brought, which a reader from the start takes with its sets, and
+  ///   one that starts here does not, splitting the packets by the first
+  ///   (Codex final review of 8fbd3e0, 301). Where no reader takes the new
+  ///   one, such a packet is refused ([`PayloadRule::LengthSizeChanged`]);
+  /// - or, in FLV, that header holds other SEI than the HEVC configuration in
+  ///   use, which holds some: FFmpeg's decoder hands a record's SEI beside the
+  ///   pictures, a reader from the start that configuration's, with the frame
+  ///   of the packet that brought it, and one that starts here the header's
+  ///   alone, where one of MP4, which keeps a description of each, is handed
+  ///   the one in use (`hevc/hevcdec.c` 3864–3866, 4112–4159; L285). Its
+  ///   pictures are decoded alike. Which messages the packet repeats in band
+  ///   is not read, so this says that the point may read otherwise;
   /// - or they may read a VVC APS that a packet, by a prefix or a suffix APS,
   ///   has replaced since the record gave it, and that this point does not
   ///   repeat: the replacement is not kept to be copied, and the record's would
@@ -3842,9 +3870,21 @@ pub enum Uncarried {
   /// wrong without an error, or not at all. An IDR alone ends it: after a
   /// recovery point, a CRA or a GDR picture, one may still reach back.
   ///
-  /// It says *may*: whether the refused picture was one others refer to, and
-  /// whether these do, is not read of them. Where several were refused and
-  /// some of them offered again, it is said as long as one is missing. Nothing
+  /// It says *may*, as far as the units' headers tell, and no slice header is
+  /// read (Codex final review of 8fbd3e0, 303; `mediaspine::nal::sets`). It is
+  /// not said where the refused pictures can be read by none that follows: an
+  /// H.264 picture of `nal_ref_idc` 0, which no picture refers to (H.264,
+  /// 7.4.1); or HEVC's or VVC's leading pictures, RADL or RASL, past which the
+  /// picture written is a trailing or an IRAP one — HEVC's types 0 to 5 and 16
+  /// to 21, VVC's 0 and 7 to 9 — which a leading picture is not referred to by
+  /// (H.265, 8.3.2; H.266, 8.3.2). HEVC's sub-layer non-reference pictures,
+  /// the `_N` types, may still be read by a picture of a higher sub-layer, and
+  /// are said, but as leading ones; and so is a leading picture past which the
+  /// picture written is another leading one, or VVC's STSA or GDR. Where
+  /// several were refused and some of them offered again, it is said as long
+  /// as one that may be read is missing. A packet the track wrote, offered
+  /// again and refused for its time, is taken for a picture lost: the pictures
+  /// after it are said to may read it, though the file holds it. Nothing
   /// is refused for it, since the caller went on after a refusal that named
   /// the packet: one that can offers the packet again, amended as the refusal
   /// asks, before the next, and nothing is said; one that cannot, and wants a
@@ -4157,17 +4197,28 @@ pub enum Rewrite {
   ConfigurationSeiUnread,
   /// An HEVC configuration whose record this muxer makes (#94) holds an SEI
   /// unit, which `hvcC` carries (ISO/IEC 14496-15, 8.3.3.1) and which FFmpeg's
-  /// writer keeps there too: a reader of FFmpeg's hands what it says with every
-  /// picture of the track, where it stood before the first alone (Codex final
-  /// review of 8d58d67, 201). Its decoder takes the SEI of the record it opens
-  /// with for the whole stream's (`hevc_sei_to_context`, `hevc/hevcdec.c`
-  /// 4112–4159, called at 4184; `decode.c` 1607–1612 puts it on each frame). So
-  /// the encoder's settings x265 states in user data with its global headers,
-  /// one copy of them in the stream, come back as the metadata of every frame.
-  /// The pictures are the same; a mastering display or a content light level,
-  /// which holds until another comes, reads as it did. A caller that wants
+  /// writer keeps there too, of a message a reader of FFmpeg's hands with every
+  /// picture of the track, where in the stream it stood before the first alone
+  /// (Codex final review of 8d58d67, 201). Its decoder takes the SEI of the
+  /// record it opens with for the whole stream's (`hevc_sei_to_context`,
+  /// `hevc/hevcdec.c` 4112–4159, called at 4184; `decode.c` 1604–1612 puts it
+  /// on each frame). So the encoder's settings x265 states in user data with
+  /// its global headers, one copy of them in the stream, come back as the
+  /// metadata of every frame. The pictures are the same. A caller that wants
   /// such an SEI read of the first picture alone puts it in the first packet,
   /// and not in the configuration.
+  ///
+  /// Of the messages FFmpeg 9.0.2's decoder reads
+  /// ([`Hvcc::sei_repeated`](mediaencode::mediaspine::nal::record::Hvcc::sei_repeated),
+  /// which cites it): user data unregistered (payload type 5) and the 3D
+  /// reference displays information (176) are said, which in a stream it hands
+  /// with one picture, or none. A mastering display colour volume (137) and a
+  /// content light level (144), which it keeps for the coded video sequence
+  /// and so for every picture of a stream that states them at each IRAP
+  /// picture, as HDR10 encoders do, and an ambient viewing environment (148),
+  /// which it keeps until it is flushed, are not: a configuration of those
+  /// alone reads as its stream does (Codex final review of 8fbd3e0, 302; L285).
+  /// Nor is any other, which it hands of a record as of the first packet.
   ///
   /// Said at open alone: of a configuration a packet brings, the decoder hands
   /// the SEI with that packet's picture and no other (`hevcdec.c` 3864–3866).
@@ -5377,6 +5428,44 @@ pub enum PayloadRule {
     "the track is held: a picture before the packet was refused, and the packet is neither that picture again nor an IDR picture whose parameter sets are held"
   )]
   TrackHeld,
+  /// Of an H.264, HEVC or VVC track whose packets hold their units behind
+  /// lengths (Codex final review of 8fbd3e0, 301 and 307): a packet behind
+  /// lengths of another size than the file's reader of the track splits its
+  /// units by — of two clips joined, one of 2-byte lengths and one of 4, each
+  /// record declaring its own (`lengthSizeMinusOne`, ISO/IEC 14496-15, 5.3.2.1
+  /// and 8.3.2.1). FFmpeg's decoders take the size of the record they open
+  /// with, and of a new one where they read it (`ff_h264_decode_extradata`,
+  /// `h264_ps.c`; `ff_hevc_decode_extradata`, `hevc/parse.c` 80–121); the
+  /// Annex B filters MPEG-TS and the raw streams write through take theirs of
+  /// the stream's record at the first packet, and `h264_mp4toannexb` a new
+  /// `avcC`'s with the packet that brings it (`h264_mp4toannexb.c` 300–309),
+  /// `hevc_mp4toannexb` and `vvc_mp4toannexb` none (`hevc_mp4toannexb.c`
+  /// 101–118, `vvc_mp4toannexb.c` 193–211): a packet they cannot split fails
+  /// the write, and every write after it (Codex's 307). Refused, before any
+  /// byte of it is written:
+  ///
+  /// - in Matroska, which writes no new configuration of H.264 or HEVC, and of
+  ///   VVC in any container, whose decoder reads its record once: a packet
+  ///   behind other lengths than the record the file opens with declares;
+  /// - in MPEG-TS and the raw streams, under the filter: a packet behind other
+  ///   lengths than the filter splits by — HEVC's and VVC's past a new record
+  ///   of another size, H.264's past one the filter was not handed, its packet
+  ///   refused.
+  ///
+  /// In the MOV family the new record is a new sample description, and in FLV
+  /// a new sequence header, which a reader from the start takes: the packet is
+  /// written; a reader that starts at a later point of the FLV file holds the
+  /// first record alone, which is said ([`Uncarried::RandomAccess`]).
+  ///
+  /// A caller goes on in a new file from this key, opened with the record in
+  /// use there, or in a container that takes the new record; or rewrites the
+  /// packets behind the lengths the file reads. Every packet behind those
+  /// lengths is refused alike, and the track goes on with the next that is
+  /// not.
+  #[error(
+    "the packet's units are behind lengths of another size than the file's reader of the track splits them by: a new file from this key holds them"
+  )]
+  LengthSizeChanged,
   /// Matroska and WebM: a packet whose block — its payload as written and
   /// the side data written with it, or each block its track's filter puts
   /// out with it, VP9's superframe and PGS's display set, and what the
@@ -5885,15 +5974,97 @@ pub enum MuxOpenError {
   Fault(#[from] MuxFault),
 }
 
-/// What the muxer keeps of the parameter sets of an H.264, HEVC or VVC track.
+/// What the muxer keeps of the parameter sets of an H.264, HEVC or VVC track,
+/// as its file's readers take them.
 ///
-/// One whose description holds a record that is read — one this muxer makes
+/// One whose container's description holds records — one this muxer makes
 /// ([`OwnRecords`]), or the one its source states, written as it is — is judged
-/// by its sets. Any other is not: MPEG-TS's and a raw stream's, which hold no
-/// record; one whose record is not read ([`nal::Given`]); and one libavformat
-/// makes of an Annex B configuration. Of every one, a picture that may read a
-/// refused one is said ([`Uncarried::ReferencesRefused`]), but where how its
-/// packets hold their units is not known.
+/// by its sets ([`TrackSets`]), but under a record that is not read
+/// ([`nal::Given`]). Any other is not, and keeps no table of them
+/// ([`StreamSets`]): MPEG-TS's and a raw stream's, which hold no record, and
+/// one libavformat makes of an Annex B configuration. Of every one, a picture
+/// that may read a refused one is said ([`Uncarried::ReferencesRefused`]), but
+/// where how its packets hold their units is not known.
+#[derive(Debug, Clone)]
+enum Sets {
+  /// Of a description that holds records: the sets each reader holds, some
+  /// 27 KB, boxed.
+  Read(Box<TrackSets>),
+  /// Of any other: the pictures refused and how the packets hold their units,
+  /// on the track (Codex final review of 8fbd3e0, 309).
+  Stream(StreamSets),
+}
+
+impl Sets {
+  /// The state of the track of `codec` the description `config` opens, in
+  /// `family`, whose records `own` makes where it makes any: the record's sets,
+  /// where it is one that is read and the container holds it; else none known.
+  fn open(
+    (family, audited): (Family, Audited),
+    codec: SetCodec,
+    own: Option<OwnRecords>,
+    config: &[u8],
+  ) -> Self {
+    let given = nal::Given::read(codec, config);
+    let coded = config.is_empty()
+      || annex_b(config)
+      || (codec == SetCodec::Avc && config.first() != Some(&1));
+    let framing = match given {
+      Some(given) => Some(given.framing()),
+      None => coded.then_some(Framing::AnnexB),
+    };
+    let records = own.is_some()
+      || (!coded
+        && (audited == Audited::Flv
+          || matches!(family, Family::Mp4 | Family::Matroska | Family::WebM)));
+    if !records {
+      return Self::Stream(StreamSets {
+        pictures: RefusedPictures::new(codec),
+        framing,
+        split: given.map(|given| given.size()),
+      });
+    }
+    // One written as it is keeps the sets its samples hold, whatever its entry
+    // says of them.
+    let route = own.map_or(
+      Route {
+        codec,
+        out_of_band: false,
+        readers: readers((family, audited), codec),
+      },
+      |own| own.route,
+    );
+    Self::Read(Box::new(TrackSets {
+      held: match given {
+        Some(given) => HeldSets::new(route, given.size(), given.taken()),
+        None => HeldSets::unknown(route),
+      },
+      framing,
+      in_band: Vec::new(),
+      point: None,
+    }))
+  }
+
+  /// The decode time of the last random access point written, where it is
+  /// kept.
+  fn point(&self) -> Option<Timestamp> {
+    match self {
+      Self::Read(sets) => sets.point,
+      Self::Stream(_) => None,
+    }
+  }
+
+  /// The record's units FFmpeg's decoder reads in band alone
+  /// ([`TrackSets::in_band`]).
+  fn in_band(&self) -> &[u8] {
+    match self {
+      Self::Read(sets) => &sets.in_band,
+      Self::Stream(_) => &[],
+    }
+  }
+}
+
+/// The sets of a track whose description holds records ([`Sets::Read`]).
 #[derive(Debug, Clone)]
 struct TrackSets {
   /// Which sets and APSs FFmpeg's decoder holds at each packet, read from the
@@ -5910,9 +6081,6 @@ struct TrackSets {
   /// How the track's packets hold their units, as the configuration in use has
   /// them: `None` under a record that is not read.
   framing: Option<Framing>,
-  /// Whether the container's description of the track holds records its sets
-  /// are read of, the one it opens with and those its packets bring.
-  records: bool,
   /// The units of the record in use — the stated configuration's, else the
   /// last new extradata's — that FFmpeg's decoder reads in band alone, VVC's
   /// prefix APSs ([`nal::Record::in_band`]), each behind its 4-byte length:
@@ -5924,47 +6092,60 @@ struct TrackSets {
   point: Option<Timestamp>,
 }
 
-impl TrackSets {
-  /// The state of the track of `codec` the description `config` opens, in
-  /// `family`, whose records `own` makes where it makes any: the record's sets,
-  /// where it is one that is read and the container holds it; else none known.
-  fn open(
-    (family, audited): (Family, Audited),
-    codec: SetCodec,
-    own: Option<OwnRecords>,
-    config: &[u8],
-  ) -> Self {
-    let given = nal::Given::read(codec, config);
-    let coded = config.is_empty()
-      || annex_b(config)
-      || (codec == SetCodec::Avc && config.first() != Some(&1));
-    let records = own.is_some()
-      || (!coded
-        && (audited == Audited::Flv
-          || matches!(family, Family::Mp4 | Family::Matroska | Family::WebM)));
-    // One written as it is keeps the sets its samples hold, whatever its entry
-    // says of them.
-    let route = own.map_or(
-      Route {
-        codec,
-        out_of_band: false,
-        readers: readers((family, audited), codec),
-      },
-      |own| own.route,
-    );
-    Self {
-      held: match given.filter(|_| records) {
-        Some(given) => HeldSets::new(route, given.sets()),
-        None => HeldSets::unknown(route),
-      },
-      framing: match given {
-        Some(given) => Some(given.framing()),
-        None => coded.then_some(Framing::AnnexB),
-      },
-      records,
-      in_band: Vec::new(),
-      point: None,
-    }
+/// What a track whose description holds no record keeps of its sets
+/// ([`Sets::Stream`]): no table, since no reader takes one of a record — the
+/// Annex B filter of MPEG-TS and the raw streams writes the first record's sets
+/// before the first key alone, and the packets' own after — but the pictures
+/// refused, and how the packets hold their units, which the filter splits them
+/// by.
+#[derive(Debug, Clone, Copy)]
+struct StreamSets {
+  /// The pictures refused, and whether the pictures written after them may
+  /// read them ([`Uncarried::ReferencesRefused`]).
+  pictures: RefusedPictures,
+  /// How the source's packets hold their units, as the configuration it last
+  /// stated has them, written or refused: `None` where that is not known.
+  framing: Option<Framing>,
+  /// The size of the lengths an Annex B filter splits the packets' units by,
+  /// once inserted ([`PayloadRule::LengthSizeChanged`]): the one the stream's
+  /// record declares, and, of `h264_mp4toannexb`, the last a new `avcC` that
+  /// reached it did (`h264_mp4toannexb.c` 300–309); `None` where no record is
+  /// read.
+  split: Option<LengthSize>,
+}
+
+impl StreamSets {
+  /// What `payload` brings: how the source's packets hold their units from it
+  /// on, and the size the filter splits them by once it has the packet.
+  fn after(&self, payload: Payload<'_>) -> (Option<Framing>, Option<LengthSize>) {
+    let Some(new) = side_data(
+      payload.side_data,
+      AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA,
+    )
+    .filter(|new| !new.is_empty()) else {
+      return (self.framing, self.split);
+    };
+    let codec = self.pictures.codec();
+    let given = nal::Given::read(codec, new);
+    let framing = match given {
+      Some(given) => Some(given.framing()),
+      None => annex_b(new).then_some(Framing::AnnexB),
+    };
+    let split = if codec == SetCodec::Avc && new.first() == Some(&1) {
+      given.map(|given| given.size())
+    } else {
+      self.split
+    };
+    (framing, split)
+  }
+
+  /// Whether the Annex B filter, once inserted, cannot split `payload`'s
+  /// units: they are behind lengths of another size than it splits by.
+  fn unsplit(&self, payload: Payload<'_>) -> bool {
+    matches!(
+      self.after(payload),
+      (Some(Framing::Length(size)), Some(split)) if size != split
+    )
   }
 }
 
@@ -5987,7 +6168,7 @@ impl<'p> SetsPacket<'p> {
       payload.side_data,
       AVPacketSideDataType::AV_PKT_DATA_NEW_EXTRADATA,
     )
-    .filter(|new| !new.is_empty() && sets.records)
+    .filter(|new| !new.is_empty())
     .map(|new| {
       let made = own.map(|own| own.form.record(new));
       // A packet this muxer rewrites is Annex B whatever it brings: MP4
@@ -6050,7 +6231,10 @@ impl<'p> SetsPacket<'p> {
       units: made
         .into_iter()
         .flat_map(nal::Record::units)
-        .chain(given.into_iter().flat_map(nal::Given::sets)),
+        .chain(given.into_iter().flat_map(nal::Given::taken)),
+      // A record this muxer makes declares 4-byte lengths, as its packets
+      // are written behind.
+      length: given.map_or(LengthSize::Four, nal::Given::size),
       reach,
     })
   }
@@ -6109,8 +6293,8 @@ struct TrackState {
   /// first.
   written: bool,
   /// An H.264, HEVC or VVC track: the parameter sets and APSs a reader of it
-  /// holds, and the pictures it may lack ([`TrackSets`]).
-  sets: Option<Box<TrackSets>>,
+  /// holds, and the pictures it may lack ([`Sets`]).
+  sets: Option<Sets>,
   /// Whether a packet marked a key frame has reached the container.
   keyed: bool,
   /// MP4 `mov_text`: the samples MP4 has written of the track.
@@ -12830,13 +13014,12 @@ where
                   output
                     .write_stream_extradata(stream, InPlace::new(record.len(), &write))
                     .map_err(fault)?;
-                  sets = Some(Box::new(TrackSets {
-                    held: HeldSets::new(records.route, record.units()),
+                  sets = Some(Sets::Read(Box::new(TrackSets {
+                    held: HeldSets::new(records.route, LengthSize::Four, record.units()),
                     framing: Some(Framing::AnnexB),
-                    records: true,
                     in_band,
                     point: None,
-                  }));
+                  })));
                 }
                 Err(RecordError::UpperLayer(_)) => {
                   own = None;
@@ -12864,12 +13047,12 @@ where
             && sets.is_none()
             && let Some(set_codec) = set_codec(codec.codec())
           {
-            sets = Some(Box::new(TrackSets::open(
+            sets = Some(Sets::open(
               (family, audited),
               set_codec,
               own,
               codec.extradata(),
-            )));
+            ));
           }
           // A configuration's lengths that wrap on its writer's road, as the
           // stream holds it (R20, r2: a length that wraps is refused, under
@@ -14305,10 +14488,15 @@ where
   /// `by_sets` where they refused it ([`HeldSets::refused`]).
   fn sets_refused(&mut self, track: TrackIndex, payload: Payload<'_>, by_sets: bool) {
     let state = &mut self.tracks[track.get()];
-    if let Some(mut sets) = state.sets.take() {
+    if let Some(Sets::Stream(stream)) = &mut state.sets {
+      let (framing, _) = stream.after(payload);
+      stream.pictures.refused(SetsPacket::held(payload, framing));
+      stream.framing = framing;
+    }
+    if let Some(Sets::Read(mut sets)) = state.sets.take_if(|sets| matches!(sets, Sets::Read(_))) {
       let offered = SetsPacket::of(state, &sets, payload);
-      // The description in use stays, and with it how the packets after this
-      // one hold their units, whatever a configuration that is not read is.
+      // The description in use stays, and the packet is read as it holds its
+      // units, whatever a configuration that is not read is.
       let packet = match offered.stated {
         Some(nal::Stated::Unread) => SetsPacket::held(payload, sets.framing),
         _ => offered.packet,
@@ -14316,7 +14504,11 @@ where
       sets
         .held
         .refused(packet, offered.brought(Reach::Dropped), by_sets);
-      state.sets = Some(sets);
+      // The source's packets after it hold theirs as the configuration it
+      // brought has them, written or not: of two clips joined, the second's
+      // lengths are its own (Codex final review of 8fbd3e0, 301).
+      sets.framing = offered.framing;
+      state.sets = Some(Sets::Read(sets));
     }
   }
 
@@ -14324,7 +14516,12 @@ where
   /// of, was written ([`HeldSets::written`]).
   fn sets_written(&mut self, track: TrackIndex, payload: Payload<'_>, step: SetsStep) {
     let state = &mut self.tracks[track.get()];
-    let Some(mut sets) = state.sets.take() else {
+    if let Some(Sets::Stream(stream)) = &mut state.sets {
+      (stream.framing, stream.split) = stream.after(payload);
+      stream.pictures.written(&step.judgment);
+    }
+    let Some(Sets::Read(mut sets)) = state.sets.take_if(|sets| matches!(sets, Sets::Read(_)))
+    else {
       return;
     };
     let offered = SetsPacket::of(state, &sets, payload);
@@ -14343,7 +14540,7 @@ where
     if judgment.access || sets.point.is_none() {
       sets.point = state.last;
     }
-    state.sets = Some(sets);
+    state.sets = Some(Sets::Read(sets));
   }
 
   /// Judges a timed packet: the face's rules — the presentation rule on
@@ -14835,7 +15032,7 @@ where
     if let Some(SetsStep { judgment, .. }) = choices.sets
       && judgment.unheld
     {
-      let point = state.sets.as_ref().and_then(|sets| sets.point);
+      let point = state.sets.as_ref().and_then(Sets::point);
       let at = point.filter(|_| !judgment.access).unwrap_or(dts);
       try_push(&mut uncarried, Uncarried::RandomAccess { track, at })?;
     }
@@ -15113,7 +15310,7 @@ where
       ..
     } = plan.paid;
     // The new record's in-band units, the track's from here on.
-    if let (Some(in_band), Some(sets)) = (in_band, &mut state.sets) {
+    if let (Some(in_band), Some(Sets::Read(sets))) = (in_band, &mut state.sets) {
       sets.in_band = in_band;
     }
     for (kind, info) in apv {
@@ -15719,13 +15916,22 @@ fn check_packet_rules<'p>(
   if rules.no_empty && payload.bytes.is_empty() && !config_only {
     return refused(PayloadRule::Empty);
   }
+  // Under an Annex B filter, which MPEG-TS and the raw streams write H.264,
+  // HEVC and VVC through: a packet behind lengths of another size than it
+  // splits by, which would fail the write and every write after it (Codex
+  // final review of 8fbd3e0, 307).
+  let unsplit = || matches!(&state.sets, Some(Sets::Stream(stream)) if stream.unsplit(payload));
   // MPEG-TS's packets (`mpegts_write_packet_internal`, `mpegtsenc.c`
   // 1869–2240).
   let mut ts_framing = None;
   match rules.ts {
     Some(TsRules::StartCodes { .. }) => {
-      if !ts_annexb_filter(step, state) && (payload.bytes.len() < 5 || !annex_b(payload.bytes)) {
+      let converts = ts_annexb_filter(step, state);
+      if !converts && (payload.bytes.len() < 5 || !annex_b(payload.bytes)) {
         return refused(PayloadRule::StartCode);
+      }
+      if converts && unsplit() {
+        return refused(PayloadRule::LengthSizeChanged);
       }
     }
     Some(TsRules::Aac { .. } | TsRules::Opus { .. }) if payload.bytes.len() < 2 => {
@@ -15879,6 +16085,9 @@ fn check_packet_rules<'p>(
     });
   if rules.start_codes && !annexb_filter && !annex_b(payload.bytes) {
     return refused(PayloadRule::StartCode);
+  }
+  if rules.start_codes && annexb_filter && unsplit() {
+    return refused(PayloadRule::LengthSizeChanged);
   }
   if let Some(codec) = rules.in_band
     && !state.written
@@ -16558,7 +16767,16 @@ fn check_packet_rules<'p>(
   // coded with. Any other is written as it is.
   let mut rewrite = None;
   let mut sets_step = None;
-  if let Some(sets) = &state.sets {
+  // A track of no record: the pictures it may lack alone.
+  if let Some(Sets::Stream(stream)) = &state.sets {
+    let (framing, _) = stream.after(payload);
+    sets_step = Some(SetsStep {
+      reach: Reach::Dropped,
+      judgment: stream.pictures.judge(SetsPacket::held(payload, framing)),
+      foreign: false,
+    });
+  }
+  if let Some(Sets::Read(sets)) = &state.sets {
     let offered = SetsPacket::of(state, sets, payload);
     // What becomes of the configuration: MP4's as above; in FLV, the one in
     // use where its record is the one its last sequence header wrote, else a
@@ -16583,6 +16801,7 @@ fn check_packet_rules<'p>(
           },
           sets::Refusal::Unheld => PayloadRule::ParameterSetUnheld,
           sets::Refusal::Held => PayloadRule::TrackHeld,
+          sets::Refusal::LengthSize => PayloadRule::LengthSizeChanged,
         });
       }
     };
@@ -17418,7 +17637,7 @@ where
         let stated: &[u8] = self.tracks[plan.track.get()]
           .sets
           .as_ref()
-          .map_or(&[], |sets| &sets.in_band);
+          .map_or(&[], Sets::in_band);
         let payload = |room: &mut [u8]| match rewrite {
           Some(rewrite) => {
             let head = match rewrite.prefix {

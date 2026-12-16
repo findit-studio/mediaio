@@ -160,8 +160,17 @@ crate moves only when it changes.
   - `Uncarried::RandomAccess { track, at }`: a random access point that is
     written, and that a reader starting there cannot decode: a set sent in
     band before it and not again, FLV's new sequence header, which a reader
-    that seeks past it is not handed, or an APS replaced since the record
-    and neither in its packet nor copied.
+    that seeks past it is not handed — its sets, the size of its lengths, or
+    an HEVC record's SEI, which that reader is not handed beside the pictures
+    (L285, L291) — or an APS replaced since the record and neither in its
+    packet nor copied.
+  - `PayloadRule::LengthSizeChanged`: a packet behind lengths of another size
+    than the file's reader of the track splits them by — in Matroska, which
+    writes no new record; of VVC, whose decoder reads none; and in MPEG-TS
+    and the raw streams, under the Annex B filter, which reads HEVC's and
+    VVC's record once — refused before libavformat sees it, where the filter
+    failed the write and every one after it. A new file from that key holds
+    it (L291).
   - `Uncarried::AdaptationSetsUnread { track }`: a VVC track with a random
     access point that does not repeat an APS packets before it held and no
     configuration did. Which APSs a picture reads is not read, so this is
@@ -172,7 +181,9 @@ crate moves only when it changes.
     written, where it is no IDR picture: it and those up to the next IDR may
     refer to a picture the file does not hold. Once for each gap, in every
     container, MPEG-TS and the raw streams among them; nothing is refused for
-    it (L288).
+    it (L288). Not where the refused pictures' unit headers show that none
+    after them reads one: H.264's of `nal_ref_idc` 0, and HEVC's and VVC's
+    leading pictures before a trailing or an IRAP one (L290).
 
   Held to one law over real streams, every way a set may change by every
   container, loss before it and picture that resumes (L277): 4,251 tracks,
@@ -201,7 +212,10 @@ crate moves only when it changes.
 - `Rewrite::ConfigurationSeiRepeated`: an SEI unit of the HEVC configuration a
   track opens with, which `hvcC` holds, this muxer's as FFmpeg's, and which
   FFmpeg's decoder hands back with every picture, not the first alone: said
-  once, at open (L285).
+  once, at open, of user data unregistered and the 3D reference displays
+  information, and not of a mastering display, a content light level or an
+  ambient viewing environment, which it keeps for the stream's pictures
+  anyway (L285, of a real HDR10 encode).
 - Matroska's block is held to its bound with the APSs copied into it (L280),
   and a track whose record this muxer makes is added to libavformat without
   the configuration the record is made of, which it held a copy of until the

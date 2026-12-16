@@ -128,7 +128,12 @@ Its versions are its own: they do not move with the rest of the family's.
   taken, and nothing deeper is checked. `Avcc::sei_dropped` and
   `Vvcc::holds_sei` say of an SEI unit that a decoder is handed from no
   part of the record, and `Hvcc::holds_sei` of one that FFmpeg's hands back
-  with every picture (the Codex final review of 8d58d67). `record::read`
+  with every picture (the Codex final review of 8d58d67). `Hvcc::sei_repeated`
+  says whether its prefix SEI holds a message FFmpeg 9.0.2's decoder hands
+  with every picture from a record and once, or never, from a stream — user
+  data unregistered and the 3D reference displays information — its
+  messages read as that decoder reads them, up to the first it refuses (the
+  Codex final review of 8fbd3e0, 302). `record::read`
   reads a record that is there already, of any of the three codecs: the
   size of its packets' lengths and its units, in order, where they lie;
   `None` of one a unit of which does not lie in it.
@@ -152,6 +157,17 @@ Its versions are its own: they do not move with the rest of the family's.
   Codex final review of 8d58d67, 202). `HeldSets::unknown` is the state of a
   track whose record is not known, of which nothing is judged
   (`HeldSets::unjudged`, `HeldSets::forget`) but that gap.
+  Each decoder's description holds the size of the lengths it reads a
+  sample's units behind, which `HeldSets::new` and `Brought::Record` take of
+  the record, and an HEVC record's SEI, which FFmpeg's decoder hands beside
+  the pictures (`SetCodec::is_handed`): a packet behind other lengths than
+  the decoder from the start reads is refused (`Refusal::LengthSize`), and a
+  point whose decoder opened with other lengths, or other SEI, is said (the
+  Codex final review of 8fbd3e0, 301). The gap is not said where the refused
+  pictures' unit headers show no picture after them reads one: H.264's of
+  `nal_ref_idc` 0, and leading pictures before a trailing or an IRAP one
+  (303). `RefusedPictures`, 48 bytes, keeps that gap alone for a track whose
+  file holds no record of it (309).
 - **`nal::annexb`**: `units` splits an Annex B stream into its NAL units
   as libavformat's splitter does (`nal_parse_units`), and
   `length_prefixed_len` and `write_length_prefixed` rewrite them behind

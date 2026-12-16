@@ -214,12 +214,26 @@ impl Offer {
     }
   }
 
+  /// The size of the lengths the record beside it declares: its own.
+  fn length(&self) -> LengthSize {
+    match self.framing {
+      Framing::AnnexB => LengthSize::Four,
+      Framing::Length(size) => size,
+    }
+  }
+
   fn packet<'a>(&self, bytes: &'a [u8]) -> Packet<'a> {
     Packet {
       bytes,
       framing: self.framing,
       key: self.key,
     }
+  }
+
+  /// Behind lengths of `size`, and written as it is.
+  fn behind(mut self, size: LengthSize) -> Self {
+    self.framing = Framing::Length(size);
+    self
   }
 
   fn with(mut self, record: &[Vec<u8>], reach: Reach) -> Self {
@@ -241,7 +255,11 @@ struct Track(HeldSets);
 
 impl Track {
   fn new(route: Route, record: &[Vec<u8>]) -> Self {
-    Self(HeldSets::new(route, record.iter().map(Vec::as_slice)))
+    Self(HeldSets::new(
+      route,
+      LengthSize::Four,
+      record.iter().map(Vec::as_slice),
+    ))
   }
 
   /// Offers `offer`: it is written where it may be, refused where not.
@@ -251,6 +269,7 @@ impl Track {
     let brought = || {
       offer.record.as_ref().map(|(units, reach)| Brought::Record {
         units: units.iter().map(Vec::as_slice),
+        length: offer.length(),
         reach: *reach,
       })
     };
@@ -259,7 +278,9 @@ impl Track {
     assert_eq!(self.0, before, "judging changes nothing");
     match &judged {
       Ok(judgment) => self.0.written(packet, brought(), judgment),
-      Err(_) => self.0.refused(packet, brought(), true),
+      Err(refusal) => self
+        .0
+        .refused(packet, brought(), *refusal != Refusal::LengthSize),
     }
     judged
   }
@@ -270,6 +291,7 @@ impl Track {
     let packet = offer.packet(&bytes);
     let brought = offer.record.as_ref().map(|(units, reach)| Brought::Record {
       units: units.iter().map(Vec::as_slice),
+      length: offer.length(),
       reach: *reach,
     });
     self.0.refused(packet, brought, false);
@@ -1117,7 +1139,11 @@ fn a_track_of_an_unknown_description_is_judged_once_one_is_read() {
       unknown.refused(packet, NONE, false);
       unknown.refused(packet, unread(), false);
       assert!(!unknown.held(), "{codec:?}");
-      let mut known = HeldSets::new(mp4(codec, true), first.iter().map(Vec::as_slice));
+      let mut known = HeldSets::new(
+        mp4(codec, true),
+        LengthSize::Four,
+        first.iter().map(Vec::as_slice),
+      );
       known.refused(packet, NONE, false);
       assert!(!known.held(), "{codec:?}: nothing lost but the picture");
       known.refused(packet, unread(), false);
@@ -1133,7 +1159,11 @@ fn a_track_of_an_unknown_description_is_judged_once_one_is_read() {
     assert_eq!(track.offer(&offer).is_ok(), readers == Readers::Every);
     assert_eq!(track.0.held(), readers != Readers::Every, "{codec:?}");
     // And one forgotten again is judged by nothing.
-    let mut forgot = HeldSets::new(mp4(codec, true), first.iter().map(Vec::as_slice));
+    let mut forgot = HeldSets::new(
+      mp4(codec, true),
+      LengthSize::Four,
+      first.iter().map(Vec::as_slice),
+    );
     forgot.forget();
     forgot.refused(
       Packet {
@@ -1170,7 +1200,11 @@ fn a_picture_past_a_refused_one_is_said_once_up_to_an_idr() {
     );
     // Of sets alone: no picture.
     let sets = Offer::of(&record);
-    let mut unknown = HeldSets::new(mp4(codec, false), record.iter().map(Vec::as_slice));
+    let mut unknown = HeldSets::new(
+      mp4(codec, false),
+      LengthSize::Four,
+      record.iter().map(Vec::as_slice),
+    );
     unknown.forget();
     for (state, opened) in [
       Track::new(mp4(codec, false), &record).0,
@@ -1303,6 +1337,394 @@ fn a_packet_written_as_it_is_is_judged_by_what_its_source_gave() {
       assert_eq!(judged.map(|judged| judged.unheld), expected, "{codec:?}");
     }
   }
+}
+
+/// **A decoder reads a packet's units behind the lengths its description
+/// declares, from the start and from a point** (Codex final review of 8fbd3e0,
+/// 301). Of a record of four-byte lengths, a packet written as it is behind
+/// two, beside a record of the same sets that declares two, marked a key:
+///
+/// - where every decoder reads the new description (MP4): written, nothing
+///   said;
+/// - where one that reads on reads it, and one that starts at a later point the
+///   first (FLV): written, and the point said, and every later one under it —
+///   as a point of other sets is; once the four come back, none;
+/// - where none reads it, or none is written (VVC; Matroska): refused, every
+///   reader reading two bytes of the four as a unit's length
+///   ([`Refusal::LengthSize`]); and so is any packet behind lengths its
+///   description does not declare, a record beside it or not.
+///
+/// Under a description not known, nothing.
+///
+/// PLANT: the lengths left out of the description; the one from the start
+/// read as the one from a point, or the other way; a point not said; a refusal
+/// of lengths the description declares.
+#[test]
+fn a_decoder_reads_a_packets_units_behind_the_lengths_its_description_declares() {
+  for &codec in CODECS {
+    let record = config(codec, 1);
+    let idr = |salt| Offer::of(&[picture(codec, Pic::Idr, salt)]);
+    let trail = |salt| Offer::of(&[picture(codec, Pic::Trail, salt)]);
+    let two = |offer: Offer| offer.behind(LengthSize::Two);
+    let four = |offer: Offer| offer.behind(LengthSize::Four);
+    for (readers, reach) in [
+      (Readers::Every, Reach::New),
+      (Readers::Onward, Reach::New),
+      (Readers::None, Reach::New),
+      (Readers::Every, Reach::Dropped),
+      (Readers::Onward, Reach::Dropped),
+    ] {
+      let what = format!("{codec:?} {readers:?} {reach:?}");
+      let mut track = Track::new(route(codec, false, readers), &record);
+      let unheld = |judged: Result<Judgment, Refusal>| judged.map(|judged| judged.unheld);
+      assert_eq!(
+        unheld(track.offer(&four(idr(1)).key())),
+        Ok(false),
+        "{what}"
+      );
+      let joined = track.offer(&two(idr(2)).key().with(&record, reach));
+      if readers == Readers::None || reach == Reach::Dropped {
+        assert_eq!(joined, Err(Refusal::LengthSize), "{what}");
+        assert_eq!(
+          track.offer(&two(trail(3))),
+          Err(Refusal::LengthSize),
+          "{what}"
+        );
+        assert_eq!(unheld(track.offer(&four(trail(4)))), Ok(false), "{what}");
+        continue;
+      }
+      let onward = readers == Readers::Onward;
+      assert_eq!(unheld(joined), Ok(onward), "{what}: the join");
+      assert_eq!(
+        unheld(track.offer(&two(trail(3)))),
+        Ok(false),
+        "{what}: said once"
+      );
+      assert_eq!(
+        unheld(track.offer(&two(idr(4)).key())),
+        Ok(onward),
+        "{what}: a later point"
+      );
+      assert_eq!(
+        track.offer(&four(trail(5))),
+        Err(Refusal::LengthSize),
+        "{what}"
+      );
+      let back = track.offer(&four(idr(6)).key().with(&record, reach));
+      assert_eq!(unheld(back), Ok(false), "{what}: the four again");
+      assert_eq!(
+        unheld(track.offer(&four(idr(7)).key())),
+        Ok(false),
+        "{what}"
+      );
+    }
+    let mut unknown = Track(HeldSets::unknown(mp4(codec, false)));
+    assert!(unknown.offer(&two(idr(1)).key()).is_ok(), "{codec:?}");
+  }
+}
+
+/// An SEI unit of `codec`'s: H.264's type 6, HEVC's prefix SEI, 39, and VVC's,
+/// 23.
+fn sei(codec: SetCodec, salt: u8) -> Vec<u8> {
+  let header: &[u8] = match codec {
+    SetCodec::Avc => &[6],
+    SetCodec::Hevc => &[39 << 1, 1],
+    SetCodec::Vvc => &[0, 23 << 3 | 1],
+  };
+  unit(header, &[(5, 8), (1, 8)], salt)
+}
+
+/// **A decoder that starts at a point hands the SEI of the record it opened
+/// with** (Codex final review of 8fbd3e0, 301: what else of the record a
+/// reader takes from the opening one). Of a record of HEVC's, its sets and an
+/// SEI unit, a key beside a record of the same sets and another SEI:
+///
+/// - where every decoder reads the new description (MP4), or none does, or
+///   none is written (Matroska): nothing said;
+/// - where one that reads on reads it, and one that starts at a later point the
+///   first (FLV): the point said, and every later one under it, though every
+///   picture is decoded alike; once the description in use holds no SEI, or
+///   the first's, none: a decoder hands the first's beside every frame anyway.
+///
+/// Of H.264's records, which hold none, and VVC's, whose SEI FFmpeg's decoder
+/// reads not, nothing ([`SetCodec::is_handed`]). Packets Annex B and written as
+/// they are alike; under Miri, Annex B alone.
+///
+/// PLANT: the SEI left out of the description, or not read with it; a point
+/// said of a description of no SEI.
+#[test]
+fn a_decoder_that_starts_at_a_point_hands_the_sei_of_the_record_it_opened_with() {
+  for &codec in CODECS {
+    let sets = config(codec, 1);
+    let with = |salt| [&sets[..], &[sei(codec, salt)]].concat();
+    let idr = |salt| Offer::of(&[picture(codec, Pic::Idr, salt)]);
+    let trail = |salt| Offer::of(&[picture(codec, Pic::Trail, salt)]);
+    for given in [false, true]
+      .into_iter()
+      .take(if cfg!(miri) { 1 } else { 2 })
+    {
+      for (readers, reach) in [
+        (Readers::Every, Reach::New),
+        (Readers::Onward, Reach::New),
+        (Readers::None, Reach::New),
+        (Readers::Every, Reach::Dropped),
+        (Readers::Onward, Reach::Dropped),
+      ] {
+        let what = format!("{codec:?} {readers:?} {reach:?}, given {given}");
+        let framed = |offer: Offer| if given { offer.given() } else { offer };
+        let mut track = Track::new(route(codec, false, readers), &with(1));
+        let mut unheld = |offer: Offer| {
+          track
+            .offer(&framed(offer))
+            .map(|judged| judged.unheld)
+            .unwrap_or_else(|refusal| panic!("{what}: {refusal:?}"))
+        };
+        let said = codec == SetCodec::Hevc && readers == Readers::Onward && reach == Reach::New;
+        assert!(!unheld(idr(1).key()), "{what}");
+        assert_eq!(
+          unheld(idr(2).key().with(&with(2), reach)),
+          said,
+          "{what}: the join"
+        );
+        assert!(!unheld(trail(3)), "{what}: said once");
+        assert_eq!(unheld(idr(4).key()), said, "{what}: a later point");
+        assert!(
+          !unheld(idr(5).key().with(&sets, reach)),
+          "{what}: of no SEI"
+        );
+        assert!(!unheld(idr(6).key()), "{what}: of no SEI, a later point");
+        assert!(
+          !unheld(idr(7).key().with(&with(1), reach)),
+          "{what}: the first's"
+        );
+        assert!(!unheld(idr(8).key()), "{what}: the first's, a later point");
+      }
+    }
+  }
+}
+
+/// A slice of H.264's of type `kind` and `nal_ref_idc` `reference`, a whole
+/// picture, which reads PPS 0.
+fn avc_slice(kind: u8, reference: u8, salt: u8) -> Vec<u8> {
+  unit(&[reference << 5 | kind], &[ue(0), ue(7), ue(0)], salt)
+}
+
+/// **A picture is said to may read a refused one only where its headers leave
+/// it to** (Codex final review of 8fbd3e0, 303 and 304). Of each kind of
+/// picture refused, by a rule not of its sets, and each kind of picture written
+/// first after it, whether that one is said ([`Judgment::gap`]), written out
+/// by hand: never of an IDR picture; nor of H.264's of `nal_ref_idc` 0; nor of
+/// HEVC's and VVC's RADL and RASL pictures where a trailing or an IRAP one is
+/// next — of VVC, TRAIL alone of the trailing ones —; of the rest, always. A
+/// sub-layer non-reference picture, HEVC's `_N`, is no such. Of each, whether
+/// the track's sets are known or not, every packet Annex B or behind lengths,
+/// and of [`RefusedPictures`], which a track whose sets are never judged keeps
+/// in a few bytes.
+///
+/// And of a VVC picture whose subpictures are of two kinds, a slice of each:
+/// read where either part may be, and ending leading pictures where each part
+/// does. Under Miri, of packets Annex B alone: a target of 32 bits has 4 GiB
+/// of addresses for every law there is (8d58d67).
+///
+/// PLANT: the rule left out, or of H.264 by the type alone; a leading picture
+/// taken for none, or as ended by another leading one; a sub-layer
+/// non-reference picture taken for none; an STSA or a GDR picture of VVC's
+/// taken for the end of leading ones; of a hold of two, the second's kind
+/// forgotten; of a picture of two kinds of slices, the lesser taken, or the
+/// leading ones ended by either.
+#[test]
+fn a_picture_is_said_to_may_read_a_refused_one_where_its_headers_leave_it_to() {
+  // Each codec's kinds, named, and their slices; then of each kind refused, a
+  // row: of each kind next, `y` where it is said.
+  type Kinds = &'static [(&'static str, u8, u8)];
+  let tables: [(SetCodec, Kinds, &[&str]); 3] = [
+    (
+      SetCodec::Avc,
+      // Name, type, nal_ref_idc.
+      &[("P", 1, 2), ("b", 1, 0), ("IDR", 5, 3)],
+      &[
+        // P  b  IDR
+        "yyn", // P
+        "nnn", // b
+        "yyn", // IDR
+      ],
+    ),
+    (
+      SetCodec::Hevc,
+      &[
+        ("TRAIL_N", 0, 0),
+        ("TRAIL_R", 1, 0),
+        ("TSA_N", 2, 0),
+        ("STSA_R", 5, 0),
+        ("RADL_N", 6, 0),
+        ("RADL_R", 7, 0),
+        ("RASL_N", 8, 0),
+        ("RASL_R", 9, 0),
+        ("BLA_W_LP", 16, 0),
+        ("IDR_W_RADL", 19, 0),
+        ("CRA", 21, 0),
+      ],
+      &[
+        // TRAIL_N TRAIL_R TSA_N STSA_R RADL_N RADL_R RASL_N RASL_R BLA IDR CRA
+        "yyyyyyyyyny", // TRAIL_N
+        "yyyyyyyyyny", // TRAIL_R
+        "yyyyyyyyyny", // TSA_N
+        "yyyyyyyyyny", // STSA_R
+        "nnnnyyyynnn", // RADL_N
+        "nnnnyyyynnn", // RADL_R
+        "nnnnyyyynnn", // RASL_N
+        "nnnnyyyynnn", // RASL_R
+        "yyyyyyyyyny", // BLA_W_LP
+        "yyyyyyyyyny", // IDR_W_RADL
+        "yyyyyyyyyny", // CRA
+      ],
+    ),
+    (
+      SetCodec::Vvc,
+      &[
+        ("TRAIL", 0, 0),
+        ("STSA", 1, 0),
+        ("RADL", 2, 0),
+        ("RASL", 3, 0),
+        ("IDR_N_LP", 8, 0),
+        ("CRA", 9, 0),
+        ("GDR", 10, 0),
+      ],
+      &[
+        // TRAIL STSA RADL RASL IDR CRA GDR
+        "yyyynyy", // TRAIL
+        "yyyynyy", // STSA
+        "nyyynny", // RADL
+        "nyyynny", // RASL
+        "yyyynyy", // IDR_N_LP
+        "yyyynyy", // CRA
+        "yyyynyy", // GDR
+      ],
+    ),
+  ];
+  for (codec, kinds, rows) in tables {
+    if !CODECS.contains(&codec) {
+      continue;
+    }
+    let of = |&(_, kind, reference): &(&str, u8, u8), salt| {
+      Offer::of(&[if codec == SetCodec::Avc {
+        avc_slice(kind, reference, salt)
+      } else {
+        slice(codec, kind, 0, salt)
+      }])
+    };
+    let record = config(codec, 1);
+    let idr = Offer::of(&[picture(codec, Pic::Idr, 1)]);
+    assert_eq!(rows.len(), kinds.len(), "{codec:?}");
+    for (lost, row) in kinds.iter().zip(rows) {
+      assert_eq!(row.len(), kinds.len(), "{codec:?} {}", lost.0);
+      for (next, said) in kinds.iter().zip(row.chars()) {
+        let said = said == 'y';
+        for given in [false, true]
+          .into_iter()
+          .take(if cfg!(miri) { 1 } else { 2 })
+        {
+          let what = format!("{codec:?} {} then {}, given {given}", lost.0, next.0);
+          let framed = |offer: Offer| if given { offer.given() } else { offer };
+          let (lost, next) = (framed(of(lost, 2)), framed(of(next, 3)));
+          for state in [
+            Track::new(mp4(codec, false), &record).0,
+            HeldSets::unknown(mp4(codec, false)),
+          ] {
+            let mut track = Track(state);
+            track.offer(&framed(idr.clone())).expect("written");
+            track.refuse(&lost);
+            assert_eq!(
+              track.offer(&next).map(|judged| judged.gap),
+              Ok(said),
+              "{what}"
+            );
+          }
+          let mut pictures = RefusedPictures::new(codec);
+          let (lost, next) = (lost.bytes(), next.bytes());
+          let framing = if given {
+            Framing::Length(LengthSize::Four)
+          } else {
+            Framing::AnnexB
+          };
+          let packet = |bytes| Packet {
+            bytes,
+            framing,
+            key: false,
+          };
+          pictures.refused(packet(&lost));
+          let judged = pictures.judge(packet(&next));
+          assert_eq!(judged.gap, said, "{what}: of the pictures alone");
+          pictures.written(&judged);
+          assert!(!pictures.judge(packet(&next)).gap, "{what}: once");
+        }
+      }
+    }
+  }
+  // Two refused: said where either may be read.
+  let codec = SetCodec::Avc;
+  let (b, p, next) = (
+    Offer::of(&[avc_slice(1, 0, 2)]),
+    Offer::of(&[avc_slice(1, 2, 3)]),
+    Offer::of(&[avc_slice(1, 0, 4)]),
+  );
+  for (refused, said) in [(&[&b, &b][..], false), (&[&b, &p], true), (&[&p, &b], true)] {
+    let mut track = Track::new(mp4(codec, false), &config(codec, 1));
+    track
+      .offer(&Offer::of(&[picture(codec, Pic::Idr, 1)]))
+      .expect("written");
+    for offer in refused {
+      track.refuse(offer);
+    }
+    assert_eq!(
+      track.offer(&next).map(|judged| judged.gap),
+      Ok(said),
+      "{said}"
+    );
+  }
+  // A VVC picture whose subpictures are of two kinds
+  // (`pps_mixed_nalu_types_in_pic_flag`, H.266, 7.4.3.5), a slice of each:
+  // read where either part may be, and ending the leading pictures before it
+  // only where each part does. RASL 3, RADL 2, TRAIL 0.
+  let codec = SetCodec::Vvc;
+  if CODECS.contains(&codec) {
+    let of = |kinds: &[u8], salt| {
+      let slices: Vec<Vec<u8>> = kinds
+        .iter()
+        .map(|&kind| slice(codec, kind, 0, salt))
+        .collect();
+      Offer::of(&slices)
+    };
+    for (lost, next, said) in [
+      (&[3, 0][..], &[0][..], true),
+      (&[0, 3], &[0], true),
+      (&[3, 2], &[0], false),
+      (&[3], &[0, 2], true),
+      (&[3], &[2, 0], true),
+      (&[3], &[0, 0], false),
+    ] {
+      for state in [
+        Track::new(mp4(codec, false), &config(codec, 1)).0,
+        HeldSets::unknown(mp4(codec, false)),
+      ] {
+        let mut track = Track(state);
+        track
+          .offer(&Offer::of(&[picture(codec, Pic::Idr, 1)]))
+          .expect("written");
+        track.refuse(&of(lost, 2));
+        assert_eq!(
+          track.offer(&of(next, 3)).map(|judged| judged.gap),
+          Ok(said),
+          "{lost:?} then {next:?}"
+        );
+      }
+    }
+  }
+  assert!(
+    core::mem::size_of::<RefusedPictures>() <= 64,
+    "a few bytes: {}",
+    core::mem::size_of::<RefusedPictures>()
+  );
 }
 
 /// **Under a record that is not read, nothing is judged** — none before it or
@@ -1441,11 +1863,31 @@ impl Missing {
     self.0.insert(picture.to_vec());
   }
 
-  /// Takes `picture` as written: whether one that is missing may be read by
-  /// it, or by one after it.
-  fn written(&mut self, picture: &[u8], idr: bool) -> bool {
+  /// Takes `picture`, a slice of `codec`'s, as written: whether one that is
+  /// missing may be read by it, or by one after it.
+  fn written(&mut self, codec: SetCodec, picture: &[u8], idr: bool) -> bool {
     self.0.remove(picture);
-    !core::mem::take(&mut self.0).is_empty() && !idr
+    let missing = core::mem::take(&mut self.0);
+    !idr && missing.iter().any(|lost| may_be_read(codec, lost, picture))
+  }
+}
+
+/// Whether the picture of the slice `lost`, of `codec`, may be read by the
+/// picture of the slice `next`, written first after it, or by one after that,
+/// as their headers say: not where it is H.264's of `nal_ref_idc` 0, nor where
+/// it is HEVC's or VVC's RADL or RASL picture and `next` is a trailing or an
+/// IRAP one — of VVC, TRAIL's alone of the trailing ones.
+fn may_be_read(codec: SetCodec, lost: &[u8], next: &[u8]) -> bool {
+  match codec {
+    SetCodec::Avc => lost[0] >> 5 & 3 != 0,
+    SetCodec::Hevc => {
+      let (lost, next) = (lost[0] >> 1 & 0x3F, next[0] >> 1 & 0x3F);
+      !(matches!(lost, 6..=9) && (next <= 5 || (16..=21).contains(&next)))
+    }
+    SetCodec::Vvc => {
+      let (lost, next) = (lost[1] >> 3, next[1] >> 3);
+      !(matches!(lost, 2 | 3) && matches!(next, 0 | 7 | 8 | 9))
+    }
   }
 }
 
@@ -1714,6 +2156,7 @@ fn copied(
           Refusal::Changed => panic!("{what}: {at}: refused for a set it holds"),
           Refusal::Unheld => assert!(decoded.0 != given.0, "{what}: {at}: it holds what it reads"),
           Refusal::Held => assert!(was_held && !idr, "{what}: {at}"),
+          Refusal::LengthSize => panic!("{what}: {at}: refused, every length of one size"),
         }
         missing.refused(&coded);
         if !was_held {
@@ -1727,7 +2170,11 @@ fn copied(
         assert_eq!(judgment.copies, 0, "{what}: {at}");
         assert_eq!(judgment.len, lengths(&offer.units), "{what}: {at}");
         assert!(!judgment.unread, "{what}: {at}");
-        assert_eq!(judgment.gap, missing.written(&coded, idr), "{what}: {at}");
+        assert_eq!(
+          judgment.gap,
+          missing.written(codec, &coded, idr),
+          "{what}: {at}"
+        );
         if judgment.access {
           // Opened by the file's first description, and handed the one in use.
           (sought, said) = (opened(&first), false);
@@ -2043,6 +2490,7 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
             "{what}: {at}: the decoder holds what it reads"
           ),
           Refusal::Held => assert!(was_held && !idr, "{what}: {at}: an IDR picture"),
+          Refusal::LengthSize => panic!("{what}: {at}: refused, every length of one size"),
         }
         for unit in &offer.units {
           if let Some(set) = codec.set_of(unit) {
@@ -2061,7 +2509,11 @@ fn model(route: Route, dropped: bool, rng: &mut Rng, what: &str, counts: &mut [u
       }
       Ok(judgment) => {
         counts[0] += 1;
-        assert_eq!(judgment.gap, missing.written(&coded, idr), "{what}: {at}");
+        assert_eq!(
+          judgment.gap,
+          missing.written(codec, &coded, idr),
+          "{what}: {at}"
+        );
         counts[2] += u32::from(was_held);
         counts[3] += u32::from(judgment.unheld);
         if let Some((record, Reach::New)) = &offer.record {

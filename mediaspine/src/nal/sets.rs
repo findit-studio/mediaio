@@ -20,6 +20,22 @@
 //! - a decoder that started **at the last random access point** holds;
 //! - a decoder that starts **at a later one** takes from the description.
 //!
+//! And of each, two things more the description gives it. The size of the
+//! lengths it reads a sample's units behind, the record's
+//! `lengthSizeMinusOne` and one, which FFmpeg's decoders read of the record
+//! with its sets (`h264_ps.c`'s `ff_h264_decode_extradata`, `hevc/parse.c`
+//! 80–121): a decoder that reads a sample by other lengths than it was written
+//! behind reads none of its units, whatever sets it holds. And the SEI an HEVC
+//! record holds, which FFmpeg's decoder reads with the sets (`hevc/parse.c`
+//! 59–64) and hands beside the pictures: of the record it opens with, beside
+//! every frame where the frame has no message of the kind (`hevc/hevcdec.c`
+//! 4112–4159, 4184; `decode.c` 1604–1612); of one a packet brings, with the
+//! frames that packet starts (3864–3866). No picture is decoded by it, but a
+//! decoder that starts at a later point and opens with another record's hands
+//! that one's ([`SetCodec::is_handed`]). Nothing else of a record reaches a
+//! frame: its profile, level, chroma format and bit depths are read again of
+//! the SPS.
+//!
 //! A set states its content, wherever it stands: in a packet, or in the
 //! configuration a packet brings, read before its units; in a packet that
 //! was refused too, whose pictures the later ones read. A configuration
@@ -35,11 +51,12 @@
 //! | decision | what decides it |
 //! |---|---|
 //! | strip a set from a sample whose entry holds its sets out of band | the decoder from the start holds it, byte for byte; else the packet is refused ([`Refusal::Changed`]) |
+//! | write a packet | the decoder from the start reads its units behind lengths of the size they are written behind; else refused ([`Refusal::LengthSize`]) |
 //! | write a picture | the decoder from the start holds each set it reads — its PPS, that one's SPS, and the VPS that one names — with the content the source states; else refused ([`Refusal::Unheld`]) |
-//! | say that the pictures up to the next IDR picture may read one the file does not hold ([`Judgment::gap`]) | a picture was refused, whatever refused it, and the next one written is neither it nor an IDR picture |
+//! | say that the pictures up to the next IDR picture may read one the file does not hold ([`Judgment::gap`]) | a picture was refused, whatever refused it, the next one written is neither it nor an IDR picture, and its headers leave it to may read one ([pictures that were refused](self#pictures-that-were-refused)) |
 //! | hold a track, after a packet of sets the decoder does not hold was refused | every picture after it, until the first refused picture comes again, no other refused between, or an IDR picture comes, each reading sets that are held ([`Refusal::Held`]) |
 //! | copy an APS of the record before a picture ([`Judgment::copies`]) | the record's is what the source states, the packet holds none of its own, and the decoder — from the start, or at this random access point — holds none |
-//! | say that a random access point cannot be decoded ([`Judgment::unheld`]) | a decoder that starts there lacks a set, or an APS a record or a refused packet held, that the source states |
+//! | say that a random access point cannot be decoded ([`Judgment::unheld`]) | a decoder that starts there lacks a set, or an APS a record or a refused packet held, that the source states; or reads the packet's units behind lengths of another size than they are written behind; or opened with another SEI than that of the description in use, which holds some |
 //! | say that one is not known to be ([`Judgment::unread`]) | a decoder that starts there lacks an APS only packets before it held |
 //!
 //! # Packets written as they are
@@ -74,6 +91,28 @@
 //! does not end it: the pictures that lead one read what came before. The
 //! refused picture offered again, no other refused since, leaves nothing
 //! missing and nothing said.
+//!
+//! Nor is it said where the refused pictures' unit headers show that no
+//! picture written after them reads one, short of the slice headers' lists:
+//!
+//! - H.264's of `nal_ref_idc` 0, a non-reference picture, "not used for inter
+//!   prediction of any other pictures" (H.264, its definition in clause 3;
+//!   7.4.1), every slice of a picture of one value;
+//! - HEVC's and VVC's leading pictures, RADL and RASL, where the first picture
+//!   written after them is a trailing or an IRAP one. A leading picture is read
+//!   by the leading pictures of its IRAP picture alone: no trailing picture's
+//!   reference picture set holds one that precedes its IRAP picture in output
+//!   order, as each leading picture does, nor a CRA picture's one that precedes
+//!   the IRAP picture before it (H.265, 8.3.2; H.266, 8.3.2), and every leading
+//!   picture precedes the trailing pictures of its IRAP picture in decoding
+//!   order (H.265 and H.266, 7.4.2.2). Of VVC, a trailing picture is TRAIL's
+//!   alone: whether an STSA or a GDR picture ends them is left to may.
+//!
+//! A sub-layer non-reference picture, HEVC's `_N` types, is no such: a picture
+//! of a higher sub-layer may read it (H.265, its definition in clause 3). A
+//! packet offered again after it was written, and refused for its time, is
+//! taken for a picture lost: the pictures after it are said to may read it,
+//! though the file holds it.
 //!
 //! # What a decoder does
 //!
@@ -131,7 +170,7 @@ mod digest;
 mod tests;
 
 use super::{
-  Framing,
+  Framing, LengthSize,
   annexb::{self, LENGTH_BYTES},
   record::{Avcc, Hvcc, SetRef, UnitKind, Unreadable, Vvcc},
 };
@@ -196,12 +235,18 @@ pub enum Reach {
 /// The configuration a packet brings beside its units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Brought<I> {
-  /// One a record is made of: the units the record holds, in its order, and
-  /// what becomes of it.
+  /// One a record is made of: the units the record holds, in its order, the
+  /// size of the lengths it declares its samples' units behind, and what
+  /// becomes of it.
   Record {
     /// The record's units ([`Avcc::units`], [`Hvcc::units`],
-    /// [`Vvcc::units`]).
+    /// [`Vvcc::units`]): its sets, and its SEI where FFmpeg's decoder reads it
+    /// ([`SetCodec::is_handed`]), at least.
     units: I,
+    /// Its `lengthSizeMinusOne` and one: four of a record made of an Annex B
+    /// configuration ([`Avcc`], [`Hvcc`], [`Vvcc`]), and a record's own of one
+    /// that is written as it is ([`record::read`](super::record::read)).
+    length: LengthSize,
     /// What the container makes of it.
     reach: Reach,
   },
@@ -238,6 +283,15 @@ impl<'a> Packet<'a> {
   const fn is_given(&self) -> bool {
     matches!(self.framing, Framing::Length(_))
   }
+
+  /// The size of the lengths its units are written behind: its own, or, of an
+  /// Annex B stream, the four bytes it is rewritten behind.
+  const fn length(&self) -> LengthSize {
+    match self.framing {
+      Framing::Length(size) => size,
+      Framing::AnnexB => LengthSize::Four,
+    }
+  }
 }
 
 /// Why a packet may not be written: a picture of it would not be decoded by
@@ -257,6 +311,15 @@ pub enum Refusal {
   /// held.
   #[error("a picture before the packet was refused, and the packet does not start anew")]
   Held,
+  /// The packet's units are behind lengths of another size than a decoder
+  /// that read the file from its start reads them by: the size the
+  /// description it holds declares, which it took where it opened, or of the
+  /// last new description it read ([`Readers`]). No reader of the file reads
+  /// the packet; one that opens at it, under its own configuration, does.
+  #[error(
+    "the packet's units are behind lengths of another size than the file's reader reads them by"
+  )]
+  LengthSize,
 }
 
 /// What a packet that may be written is written as, and what is to be said
@@ -274,7 +337,9 @@ pub struct Judgment {
   pub access: bool,
   /// Whether a decoder that starts at this random access point, or at the
   /// last one before it, lacks a set this packet's pictures read, or an APS
-  /// they may — the first time it does since that point.
+  /// they may; reads its units behind lengths of another size; or hands
+  /// beside them the SEI of another record than the one in use, which holds
+  /// some ([the state](self#the-state)) — the first time since that point.
   pub unheld: bool,
   /// Whether it is a random access point, and a decoder that starts there
   /// lacks an APS that only packets before it held, in band: whether its
@@ -355,6 +420,26 @@ struct Coded {
   idr: bool,
   /// Of a picture a decoder may start at: IRAP, or GDR.
   access: bool,
+  /// Which pictures after its own may read its picture, as its header says.
+  read_by: ReadBy,
+  /// Of a picture after which no leading picture of an IRAP picture before it
+  /// comes: a trailing picture — HEVC's TRAIL, TSA and STSA, VVC's TRAIL alone
+  /// — or an IRAP one (H.265 and H.266, 7.4.2.2).
+  ends_leading: bool,
+}
+
+/// Which pictures may read a picture, as its slices' unit headers say
+/// ([pictures that were refused](self#pictures-that-were-refused)): in the
+/// order of more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReadBy {
+  /// None: H.264's of `nal_ref_idc` 0.
+  None,
+  /// The leading pictures of its IRAP picture alone: HEVC's and VVC's RADL
+  /// and RASL pictures.
+  Leading,
+  /// Any after it.
+  Any,
 }
 
 impl SetCodec {
@@ -365,6 +450,17 @@ impl SetCodec {
   /// to 16), but not its APS, which `vvc1`'s samples may hold.
   pub fn is_set(self, unit: &[u8]) -> bool {
     matches!(self.role(unit), Role::Set)
+  }
+
+  /// Whether `unit` is one a record holds that FFmpeg's decoder reads with its
+  /// sets and hands beside the pictures, which none is decoded by: HEVC's SEI,
+  /// prefix or suffix (types 39 and 40; `hevc/parse.c` 59–64). H.264's records
+  /// hold none, and FFmpeg's VVC decoder reads none of its record's.
+  pub fn is_handed(self, unit: &[u8]) -> bool {
+    self == Self::Hevc
+      && unit
+        .first()
+        .is_some_and(|&first| matches!(first >> 1 & 0x3F, 39 | 40))
   }
 
   /// What `unit` is.
@@ -379,6 +475,13 @@ impl SetCodec {
           slice: true,
           idr: kind == 5,
           access: kind == 5,
+          // `nal_ref_idc`.
+          read_by: if first & 0x60 == 0 {
+            ReadBy::None
+          } else {
+            ReadBy::Any
+          },
+          ends_leading: true,
         }),
         _ => Role::Other,
       },
@@ -390,6 +493,13 @@ impl SetCodec {
             slice: true,
             idr: matches!(kind, 19 | 20),
             access: kind >= 16,
+            // RADL_N, RADL_R, RASL_N, RASL_R.
+            read_by: if matches!(kind, 6..=9) {
+              ReadBy::Leading
+            } else {
+              ReadBy::Any
+            },
+            ends_leading: !matches!(kind, 6..=9),
           }),
           _ => Role::Other,
         }
@@ -406,6 +516,14 @@ impl SetCodec {
             slice: kind != 19,
             idr: matches!(kind, 7 | 8),
             access: matches!(kind, 7..=10),
+            // RADL_NUT, RASL_NUT.
+            read_by: if matches!(kind, 2 | 3) {
+              ReadBy::Leading
+            } else {
+              ReadBy::Any
+            },
+            // TRAIL_NUT, IDR_W_RADL, IDR_N_LP, CRA_NUT.
+            ends_leading: matches!(kind, 0 | 7..=9),
           }),
           _ => Role::Other,
         }
@@ -502,17 +620,26 @@ struct Entry {
   names: Names,
 }
 
-/// The sets one decoder holds.
+/// What one decoder holds of a track's descriptions: the sets, the size of
+/// the lengths it reads a sample's units behind, and the SEI it hands beside
+/// the pictures ([the state](self#the-state)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Table {
   digests: [Digest; SLOTS],
   names: [Names; SLOTS],
+  /// `None` where no description it read is known.
+  length: Option<LengthSize>,
+  /// The SEI units of the last description it read, in their order, folded
+  /// into one digest; [`Digest::NONE`] of none.
+  sei: Digest,
 }
 
 impl Table {
   const EMPTY: Self = Self {
     digests: [Digest::NONE; SLOTS],
     names: [Names::NONE; SLOTS],
+    length: None,
+    sei: Digest::NONE,
   };
 
   /// Reads `set` as `codec`'s decoder reads it
@@ -533,9 +660,12 @@ impl Table {
     self.put(set.slot, set.digest, set.names);
   }
 
-  /// Reads each set `record` holds, one after those it names: a description
-  /// handed on to a decoder that holds others.
+  /// Reads each set `record` holds, one after those it names, the size of its
+  /// lengths and its SEI: a description handed on to a decoder that holds
+  /// others.
   fn read_all(&mut self, codec: SetCodec, record: &Self) {
+    self.length = record.length;
+    self.sei = record.sei;
     // The slots are of PPSs first, then of SPSs, then of VPSs.
     for slot in (0..SLOTS).rev() {
       let (digest, names) = (record.digests[slot], record.names[slot]);
@@ -806,16 +936,28 @@ struct Described {
 }
 
 impl Described {
-  /// Of the units `units` a record of `codec` holds.
-  fn of<'a, I>(codec: SetCodec, units: I) -> Self
+  /// Of the units `units` a record of `codec` holds, which declares its
+  /// samples' units behind lengths of `length`.
+  fn of<'a, I>(codec: SetCodec, length: LengthSize, units: I) -> Self
   where
     I: Iterator<Item = &'a [u8]>,
   {
     let mut described = Self {
-      sets: Table::EMPTY,
+      sets: Table {
+        length: Some(length),
+        ..Table::EMPTY
+      },
       aps: [Digest::NONE; KEYS],
     };
+    // Each SEI unit behind its length, that two lists of units fold apart.
+    let mut sei = None::<Digester>;
     for unit in units {
+      if codec.is_handed(unit) {
+        let sei = sei.get_or_insert_with(Digester::new);
+        sei.write(&(unit.len() as u64).to_le_bytes());
+        sei.write(unit);
+        continue;
+      }
       match codec.role(unit) {
         Role::Set => {
           if let Some(set) = codec.entry(unit) {
@@ -830,6 +972,7 @@ impl Described {
         Role::Coded(_) | Role::Other => {}
       }
     }
+    described.sets.sei = sei.map_or(Digest::NONE, Digester::finish);
     described
   }
 
@@ -848,6 +991,10 @@ struct Hold {
   /// Whether another was refused since.
   others: bool,
   lost: Lost,
+  /// The most pictures any refused picture may be read by, whose loss is to
+  /// be said: of [`Lost::PicturesThenSets`], those before the first that took
+  /// sets, which offered again leaves them alone missing.
+  read_by: ReadBy,
 }
 
 /// What the refused pictures of a [`Hold`] took with them.
@@ -869,9 +1016,153 @@ impl Hold {
     !self.others && self.first == picture
   }
 
+  /// Whether `next`, the first picture written after the refused ones, or one
+  /// after it, may read one of them
+  /// ([pictures that were refused](self#pictures-that-were-refused)).
+  fn may_be_read(&self, next: &Pictures) -> bool {
+    match self.read_by {
+      ReadBy::None => false,
+      ReadBy::Leading => !next.ends_leading(),
+      ReadBy::Any => true,
+    }
+  }
+
   /// Whether the track is held.
   const fn binds(&self) -> bool {
     !matches!(self.lost, Lost::Pictures)
+  }
+
+  /// The hold after `hold`, once a picture folded `first` is refused, which
+  /// pictures `read_by` may read, and which took sets with it where `lacks`.
+  fn after(hold: Option<Self>, first: Digest, read_by: ReadBy, lacks: bool) -> Self {
+    match hold {
+      // The first to take sets with it: the hold begins at it, and what was
+      // lost before it is what offering it again leaves missing.
+      Some(hold) if lacks && !hold.binds() && !hold.is(first) => Self {
+        first,
+        others: false,
+        lost: Lost::PicturesThenSets,
+        read_by: hold.read_by,
+      },
+      Some(hold) => Self {
+        others: hold.others || hold.first != first,
+        lost: if hold.binds() || !lacks {
+          hold.lost
+        } else {
+          Lost::Sets
+        },
+        read_by: if hold.is(first) {
+          hold.read_by
+        } else {
+          hold.read_by.max(read_by)
+        },
+        ..hold
+      },
+      None => Self {
+        first,
+        others: false,
+        lost: if lacks { Lost::Sets } else { Lost::Pictures },
+        read_by,
+      },
+    }
+  }
+}
+
+/// The fold of `packet`'s picture, of `codec`: its slices and picture headers,
+/// in order. Not its sets, nor any unit beside them: the same picture offered
+/// again with its sets out of its packet is the same.
+fn picture_of(codec: SetCodec, packet: Packet<'_>) -> Digest {
+  let mut digester = Digester::new();
+  for unit in packet.units() {
+    if let Role::Coded(_) = codec.role(unit) {
+      digester.write(&(unit.len() as u64).to_le_bytes());
+      digester.write(unit);
+    }
+  }
+  digester.finish()
+}
+
+/// The pictures of `packet`, of `codec`.
+fn pictures_of(codec: SetCodec, packet: Packet<'_>) -> Pictures {
+  let mut pictures = Pictures::default();
+  for unit in packet.units() {
+    if let Role::Coded(coded) = codec.role(unit) {
+      pictures.take(codec, coded);
+    }
+  }
+  pictures
+}
+
+/// What `packet`, of `codec`, is judged under a description whose sets are
+/// not known, `hold` what was refused before it and does not hold the track:
+/// nothing of its sets, [`Judgment::len`] 0; and whether it is the first
+/// picture written after refused ones that may be read by it.
+fn unjudged(codec: SetCodec, hold: Option<Hold>, packet: Packet<'_>) -> Judgment {
+  let pictures = pictures_of(codec, packet);
+  let gap = hold.is_some_and(|hold| {
+    pictures.any
+      && !pictures.is_idr()
+      && !hold.is(picture_of(codec, packet))
+      && hold.may_be_read(&pictures)
+  });
+  Judgment {
+    len: 0,
+    copies: 0,
+    access: packet.key,
+    unheld: false,
+    unread: false,
+    gap,
+    picture: pictures.any,
+    changes: false,
+  }
+}
+
+/// The pictures refused on a track whose sets are not judged: what
+/// [`HeldSets`] keeps of them, alone, in a few bytes — whether the pictures
+/// written after refused ones may read them ([`Judgment::gap`]). For a
+/// container that holds no record a decoder reads the sets of: MPEG-TS and the
+/// raw streams, whose filter makes the stream's sets of the first record
+/// alone, and a track whose record libavformat makes. Its packets are judged
+/// as [`HeldSets::unjudged`] judges one under a description it does not know,
+/// and its refused pictures never hold the track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedPictures {
+  codec: SetCodec,
+  hold: Option<Hold>,
+}
+
+impl RefusedPictures {
+  /// A track of `codec`, nothing refused.
+  pub const fn new(codec: SetCodec) -> Self {
+    Self { codec, hold: None }
+  }
+
+  /// The codec.
+  pub const fn codec(&self) -> SetCodec {
+    self.codec
+  }
+
+  /// Judges `packet`: what it is written as, nothing of its sets
+  /// ([`HeldSets::unjudged`]). Nothing is changed.
+  pub fn judge(&self, packet: Packet<'_>) -> Judgment {
+    unjudged(self.codec, self.hold, packet)
+  }
+
+  /// Takes the packet judged `judgment` as written.
+  pub fn written(&mut self, judgment: &Judgment) {
+    if judgment.picture {
+      self.hold = None;
+    }
+  }
+
+  /// Takes `packet` as refused, by any rule of its owner's
+  /// ([`HeldSets::refused`]).
+  pub fn refused(&mut self, packet: Packet<'_>) {
+    let pictures = pictures_of(self.codec, packet);
+    if pictures.any {
+      let first = picture_of(self.codec, packet);
+      self.hold = Some(Hold::after(self.hold, first, pictures.read_by(), false));
+    }
   }
 }
 
@@ -907,6 +1198,11 @@ struct Pictures {
   /// (7.4.2.2); and each of VVC's, which may mix an IDR subpicture with
   /// another (`pps_mixed_nalu_types_in_pic_flag`, 7.4.3.5).
   idr: Option<bool>,
+  /// The most pictures any of its slices may be read by.
+  read_by: Option<ReadBy>,
+  /// Whether each of its slices ends the leading pictures before it: of a
+  /// VVC picture that mixes a leading subpicture with another, not.
+  ends_leading: Option<bool>,
 }
 
 impl Pictures {
@@ -917,23 +1213,40 @@ impl Pictures {
         None => coded.idr,
         Some(idr) => idr && (codec == SetCodec::Avc || coded.idr),
       });
+      self.read_by = Some(
+        self
+          .read_by
+          .map_or(coded.read_by, |by| by.max(coded.read_by)),
+      );
+      self.ends_leading = Some(self.ends_leading.unwrap_or(true) && coded.ends_leading);
     }
   }
 
   fn is_idr(&self) -> bool {
     self.idr == Some(true)
   }
+
+  /// Which pictures may read them: any, of a packet of no slice.
+  fn read_by(&self) -> ReadBy {
+    self.read_by.unwrap_or(ReadBy::Any)
+  }
+
+  fn ends_leading(&self) -> bool {
+    self.ends_leading == Some(true)
+  }
 }
 
 impl HeldSets {
   /// The state of a track whose file holds, from its start, a record of
-  /// `units` ([`Avcc::units`], [`Hvcc::units`], [`Vvcc::units`]).
-  pub fn new<'a, I>(route: Route, units: I) -> Self
+  /// `units` ([`Avcc::units`], [`Hvcc::units`], [`Vvcc::units`]), which
+  /// declares its samples' units behind lengths of `length`
+  /// ([`Brought::Record`]).
+  pub fn new<'a, I>(route: Route, length: LengthSize, units: I) -> Self
   where
     I: Iterator<Item = &'a [u8]>,
   {
     let mut held = Self::unknown(route);
-    let record = Described::of(route.codec, units);
+    let record = Described::of(route.codec, length, units);
     held
       .now
       .describe(route, &record, Reach::InUse, false, false);
@@ -992,29 +1305,10 @@ impl HeldSets {
   /// written, or the one in use: nothing of its sets, [`Judgment::len`] 0. A
   /// held track takes none: a packet not judged shows nothing that ends a hold.
   pub fn unjudged(&self, packet: Packet<'_>) -> Result<Judgment, Refusal> {
-    let mut pictures = Pictures::default();
-    let mut gap = false;
-    if let Some(hold) = self.hold {
-      if hold.binds() {
-        return Err(Refusal::Held);
-      }
-      for unit in packet.units() {
-        if let Role::Coded(coded) = self.route.codec.role(unit) {
-          pictures.take(self.route.codec, coded);
-        }
-      }
-      gap = pictures.any && !pictures.is_idr() && !hold.is(self.picture_of(packet));
+    if self.held() {
+      return Err(Refusal::Held);
     }
-    Ok(Judgment {
-      len: 0,
-      copies: 0,
-      access: packet.key,
-      unheld: false,
-      unread: false,
-      gap,
-      picture: pictures.any,
-      changes: false,
-    })
+    Ok(unjudged(self.route.codec, self.hold, packet))
   }
 
   /// Whether a packet that brings `brought` is judged by the sets: under a
@@ -1051,8 +1345,10 @@ impl HeldSets {
   }
 
   /// Takes `packet` as refused: handed back to its caller, who may offer it
-  /// again, mended, or drop it. `by_sets`, where this state refused it
-  /// ([`Self::judge`]).
+  /// again, mended, or drop it. `by_sets`, where this state refused it for its
+  /// sets ([`Self::judge`]: [`Refusal::Changed`], [`Refusal::Unheld`],
+  /// [`Refusal::Held`]); not for its lengths ([`Refusal::LengthSize`]), which
+  /// take no set with it.
   ///
   /// What it states is what the source's pictures read from here on. Where
   /// the decoder does not hold it, and the packet holds a picture, the track
@@ -1073,6 +1369,7 @@ impl HeldSets {
   {
     let codec = self.route.codec;
     let (mut lacks, mut picture) = (by_sets, false);
+    let mut pictures = Pictures::default();
     match self.described(brought) {
       // Which of its sets a description in use this state does not know
       // holds is not known either.
@@ -1127,36 +1424,18 @@ impl HeldSets {
             }
           }
         }
-        Role::Coded(_) => picture = true,
+        Role::Coded(coded) => {
+          pictures.take(codec, coded);
+          picture = true;
+        }
         _ => {}
       }
     }
     if !picture {
       return;
     }
-    let first = self.picture_of(packet);
-    self.hold = Some(match self.hold {
-      // The first to take sets with it: the hold begins at it.
-      Some(hold) if lacks && !hold.binds() && !hold.is(first) => Hold {
-        first,
-        others: false,
-        lost: Lost::PicturesThenSets,
-      },
-      Some(hold) => Hold {
-        others: hold.others || hold.first != first,
-        lost: if hold.binds() || !lacks {
-          hold.lost
-        } else {
-          Lost::Sets
-        },
-        ..hold
-      },
-      None => Hold {
-        first,
-        others: false,
-        lost: if lacks { Lost::Sets } else { Lost::Pictures },
-      },
-    });
+    let first = picture_of(codec, packet);
+    self.hold = Some(Hold::after(self.hold, first, pictures.read_by(), lacks));
   }
 
   /// The description in use from here on is one this state is not told of, a
@@ -1171,27 +1450,17 @@ impl HeldSets {
     }
   }
 
-  /// The fold of `packet`'s picture: its slices and picture headers, in order.
-  /// Not its sets, nor any unit beside them: the same picture offered again
-  /// with its sets out of its packet is the same.
-  fn picture_of(&self, packet: Packet<'_>) -> Digest {
-    let mut digester = Digester::new();
-    for unit in packet.units() {
-      if let Role::Coded(_) = self.route.codec.role(unit) {
-        digester.write(&(unit.len() as u64).to_le_bytes());
-        digester.write(unit);
-      }
-    }
-    digester.finish()
-  }
-
   /// `brought`, read.
   fn described<'a, I>(&self, brought: Option<Brought<I>>) -> Option<BroughtSets>
   where
     I: Iterator<Item = &'a [u8]>,
   {
     Some(match brought? {
-      Brought::Record { units, reach } => (Some(Described::of(self.route.codec, units)), reach),
+      Brought::Record {
+        units,
+        length,
+        reach,
+      } => (Some(Described::of(self.route.codec, length, units)), reach),
       Brought::Unread => (None, Reach::Dropped),
     })
   }
@@ -1258,6 +1527,19 @@ impl HeldSets {
       let missing = lacking & !copyable & (tables.aps_noted | tables.aps_lost);
       (copyable, missing, lacking & !copyable & !missing)
     };
+    // The lengths its units are behind, and those each decoder reads them by:
+    // the one from the start, by its description, or the packet is refused;
+    // the one from the last random access point, by the one it opened with
+    // there, or its pictures are said ([`Judgment::unheld`]), as they are of
+    // a set it lacks — and so where it is not known. And the SEI the
+    // description in use holds, which that one hands beside its pictures where
+    // it opened with it, and else the one's it opened with.
+    let length = packet.length();
+    if !packet.bytes.is_empty() && tables.whole.length.is_some_and(|read| read != length) {
+      return Err(Refusal::LengthSize);
+    }
+    let fresh_reads = tables.fresh.length == Some(length)
+      && (!tables.whole.sei.is_some() || tables.fresh.sei == tables.whole.sei);
 
     let mut len = 0;
     // Whether it holds a set or an APS of an identifier.
@@ -1268,7 +1550,7 @@ impl HeldSets {
     // whether one breaks before it; and whether the decoder that started at
     // the last access point holds all they read.
     let mut reading = None;
-    let (mut read, mut broken, mut fresh) = (false, false, true);
+    let (mut read, mut broken, mut fresh) = (false, false, fresh_reads);
     for unit in packet.units() {
       let role = codec.role(unit);
       if let Role::Set = role {
@@ -1353,7 +1635,7 @@ impl HeldSets {
     }
     let mut gap = false;
     if let Some(hold) = self.hold {
-      let again = pictures.any && !pictures.is_idr() && hold.is(self.picture_of(packet));
+      let again = pictures.any && !pictures.is_idr() && hold.is(picture_of(codec, packet));
       if hold.binds() {
         let lost = next.as_ref().unwrap_or(&self.now).aps_lost;
         let admitted = if pictures.any {
@@ -1367,7 +1649,10 @@ impl HeldSets {
         }
       }
       // An IDR picture reads none before it, and neither do those after it.
-      gap = pictures.any && !pictures.is_idr() && (!again || hold.lost == Lost::PicturesThenSets);
+      gap = pictures.any
+        && !pictures.is_idr()
+        && (!again || hold.lost == Lost::PicturesThenSets)
+        && hold.may_be_read(&pictures);
     }
     let lacks = pictures.any && (!fresh || missing != 0);
     Ok(Some(Judgment {

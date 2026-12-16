@@ -1510,6 +1510,133 @@ fn hvcc_incomplete_holds_what_it_is_given() {
   assert!(Kind::Hvcc { complete: false }.record(&many).is_ok());
 }
 
+/// A prefix SEI unit of `messages`, each a payload type and its payload, its
+/// RBSP's emulation prevention put in.
+fn sei_unit(messages: &[(u32, &[u8])]) -> Vec<u8> {
+  let mut rbsp = Vec::new();
+  for &(kind, payload) in messages {
+    for value in [kind as usize, payload.len()] {
+      rbsp.extend(core::iter::repeat_n(0xFF, value / 255));
+      rbsp.push((value % 255) as u8);
+    }
+    rbsp.extend_from_slice(payload);
+  }
+  rbsp.push(0x80);
+  let mut unit = vec![0x4E, 0x01];
+  let mut zeros = 0;
+  for byte in rbsp {
+    if zeros >= 2 && byte <= 3 {
+      unit.push(3);
+      zeros = 0;
+    }
+    unit.push(byte);
+    zeros = if byte == 0 { zeros + 1 } else { 0 };
+  }
+  unit
+}
+
+/// **An HEVC record's SEI is said to come back with every picture where
+/// FFmpeg's decoder hands it so, and only there** (Codex final review of
+/// 8fbd3e0, 302): of a prefix SEI unit's messages, user data unregistered (5)
+/// and 3D reference displays information (176), which it puts in its context
+/// and on each frame, where a stream's it hands once or never; not the
+/// mastering display (137), the content light level (144) nor the ambient
+/// viewing environment (148), which it keeps for the pictures after them in a
+/// stream too, nor any other, which it reads of a record as of a first packet.
+/// Its messages read as FFmpeg reads them: the emulation prevention dropped,
+/// types and sizes of more than one byte, user data of fewer than 16 bytes
+/// refused, and a message that does not fit, or that the decoder refuses for
+/// its bytes, ending the unit. A suffix SEI's messages FFmpeg hands none of.
+/// Written out by hand.
+///
+/// PLANT: any SEI said; the kept ones said; a message after the first passed
+/// over; the emulation prevention counted; a type's or a size's bytes of
+/// `0xFF` read as one; a message refused for its bytes read on.
+#[test]
+fn hvcc_says_the_sei_ffmpeg_hands_with_every_picture() {
+  let light: &[u8] = &[0x03, 0xE8, 0x01, 0x90];
+  let display: &[u8] = &[0x33; 24];
+  let ambient: &[u8] = &[0, 0, 0x7A, 0x12, 0x3D, 0x13, 0x40, 0x42];
+  let user: &[u8] = &[0x2C; 20];
+  let short: &[u8] = &[0x2C; 15];
+  let zeros: &[u8] = &[0, 0, 0, 0];
+  let long = [0x11; 300];
+  for (what, messages, said) in [
+    ("the light level", &[(144, light)][..], false),
+    ("HDR10", &[(137, display), (144, light)], false),
+    ("the ambient", &[(148, ambient)], false),
+    ("user data", &[(5, user)], true),
+    (
+      "user data after HDR10",
+      &[(137, display), (144, light), (5, user)],
+      true,
+    ),
+    ("3D displays", &[(176, &[0x80, 0x40][..])], true),
+    ("short user data", &[(5, short), (176, &[0x80][..])], false),
+    ("zeros, then user data", &[(144, zeros), (5, user)], true),
+    ("a type of two bytes", &[(255 + 5, user)], false),
+    ("a size of two bytes", &[(144, &long[..]), (5, user)], true),
+    // A message the decoder refuses for its bytes ends the unit.
+    (
+      "a short light level",
+      &[(144, &light[..3]), (5, user)],
+      false,
+    ),
+    (
+      "a short display",
+      &[(137, &display[..23]), (5, user)],
+      false,
+    ),
+    ("no transfer", &[(147, &[][..]), (5, user)], false),
+    ("a transfer", &[(147, &[16][..]), (5, user)], true),
+    (
+      "no illuminance",
+      &[(148, &[0, 0, 0, 0, 0x3D, 0x13, 0x40, 0x42][..]), (5, user)],
+      false,
+    ),
+    (
+      "a light past",
+      &[
+        (148, &[0, 0, 0x7A, 0x12, 0xC3, 0x51, 0x40, 0x42][..]),
+        (5, user),
+      ],
+      false,
+    ),
+    (
+      "the ambient, then user data",
+      &[(148, ambient), (5, user)],
+      true,
+    ),
+    (
+      "user data, then a short light level",
+      &[(5, user), (144, &light[..3])],
+      true,
+    ),
+  ] {
+    let unit = sei_unit(messages);
+    let config = annex_b(&[&unit]);
+    let record = Hvcc::of(&config, false).expect("a record");
+    assert!(record.holds_sei(), "{what}");
+    assert_eq!(record.sei_repeated(), said, "{what}");
+    // A suffix SEI's.
+    let mut suffix = unit.clone();
+    suffix[0] = 40 << 1;
+    let config = annex_b(&[&suffix]);
+    let record = Hvcc::of(&config, false).expect("a record");
+    assert!(record.holds_sei(), "{what}: in a suffix SEI");
+    assert!(!record.sei_repeated(), "{what}: in a suffix SEI");
+  }
+  // A message that does not fit ends the unit, the user data after it unread.
+  let mut cut = sei_unit(&[(144, light)]);
+  // Its size, four, made forty.
+  cut[3] = 40;
+  cut.pop();
+  cut.extend(sei_unit(&[(5, user)])[2..].iter());
+  let config = annex_b(&[&cut]);
+  let record = Hvcc::of(&config, false).expect("a record");
+  assert!(!record.sei_repeated());
+}
+
 /// A complete record declares its parameter sets' arrays complete, and no
 /// other array; an incomplete one none.
 #[test]
