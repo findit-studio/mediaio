@@ -426,10 +426,12 @@ struct Valued {
 /// PLANT: a value that must end within the reading limit turns this red
 /// at each value past it, in both containers ("not ASCII, and long",
 /// 90,000 bytes; "the reading limit"; "past the reading limit"); one that
-/// must be ASCII, at "not ASCII" and "not ASCII, and long"; one that must
-/// not be blank, at "a space" and at the empty value Matroska keeps; one
-/// that must not read as no, at "one character" and "a word that reads as
-/// no"; one that must be a key id, at every value but the key id.
+/// must be ASCII where its end is found, at "not ASCII" (the long value
+/// that is not ASCII ends past the limit, where that version reads
+/// nothing to judge); one that must not be blank, at "a space" and at the
+/// empty value Matroska keeps; one that must not read as no, at "one
+/// character" and "a word that reads as no"; one that must be a key id,
+/// at every value but the key id.
 #[test]
 fn a_tag_of_that_name_declares_a_key_whatever_its_value() {
   let long = "k".repeat(65_537);
