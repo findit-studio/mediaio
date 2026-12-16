@@ -25,6 +25,10 @@
 //! and **what the value is** (a key id, a word, text that is not ASCII,
 //! one character, and values at and past the length this crate reads a
 //! metadata value to).
+//!
+//! And one thing the fact must leave alone: the stream's own sample
+//! aspect ratio, which the row's ticket takes beside it
+//! (`a_track_that_declares_a_key_keeps_its_streams_aspect_ratio`).
 
 use std::path::{Path, PathBuf};
 
@@ -43,7 +47,7 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Every fixture, and whether each of its tracks declares a content key,
 /// by index.
-const DECLARED: [(&str, &[bool]); 13] = [
+const DECLARED: [(&str, &[bool]); 14] = [
   ("clear.mka", &[false]),
   ("encrypted.mka", &[true]),
   ("scope2.mka", &[true]),
@@ -65,13 +69,20 @@ const DECLARED: [(&str, &[bool]); 13] = [
   ("unicode.mka", &[true]),
   // The sound track clear, and the tag on a track of text.
   ("subtitle.mka", &[false, true]),
+  // Two picture tracks, each of its own shape, the tag on the second.
+  ("tagged-video.mkv", &[false, true]),
 ];
+
+/// The sample aspect ratio of each track of `tagged-video.mkv`, as the
+/// README beside it says the file was made: 16:15, and 4:3 on the track
+/// that declares a key.
+const SHAPES: [(i32, i32); 2] = [(16, 15), (4, 3)];
 
 /// How the file itself spells the name on each track that declares a
 /// key, as libavformat hands the entry over: Matroska's own key id comes
 /// in small letters, a tag FFmpeg's Matroska muxer wrote in capitals, and
 /// an Ogg comment as it was given.
-const SPELLED: [(&str, usize, &str); 10] = [
+const SPELLED: [(&str, usize, &str); 11] = [
   ("encrypted.mka", 0, "enc_key_id"),
   ("scope2.mka", 0, "enc_key_id"),
   ("signed.mka", 0, "enc_key_id"),
@@ -82,6 +93,7 @@ const SPELLED: [(&str, usize, &str); 10] = [
   ("mixed-case.ogg", 0, "EnC_KeY_Id"),
   ("unicode.mka", 0, "ENC_KEY_ID"),
   ("subtitle.mka", 1, "ENC_KEY_ID"),
+  ("tagged-video.mkv", 1, "ENC_KEY_ID"),
 ];
 
 /// The fixtures' samples, clear: 240 of 24 bits, little-endian, sample
@@ -408,11 +420,16 @@ struct Valued {
 /// — the length of the value it hands back — is held to what is written
 /// down before the crate is asked.
 ///
+/// Every row is asked before any is judged, so a wrong rule is told
+/// every value it gets wrong and not the first alone.
+///
 /// PLANT: a value that must end within the reading limit turns this red
-/// at the first value past it ("not ASCII, and long", 90,000 bytes, and
-/// "the reading limit"); one that must be ASCII, at "not ASCII"; one that
-/// must not be blank, at "a space"; one that must not read as no, at "one
-/// character"; one that must be a key id, at "one character" too.
+/// at each value past it, in both containers ("not ASCII, and long",
+/// 90,000 bytes; "the reading limit"; "past the reading limit"); one that
+/// must be ASCII, at "not ASCII" and "not ASCII, and long"; one that must
+/// not be blank, at "a space" and at the empty value Matroska keeps; one
+/// that must not read as no, at "one character" and "a word that reads as
+/// no"; one that must be a key id, at every value but the key id.
 #[test]
 fn a_tag_of_that_name_declares_a_key_whatever_its_value() {
   let long = "k".repeat(65_537);
@@ -458,6 +475,7 @@ fn a_tag_of_that_name_declares_a_key_whatever_its_value() {
   });
 
   let scratch = tempfile::tempdir().expect("a temp dir");
+  let mut wrong = Vec::new();
   for (
     at,
     Valued {
@@ -486,9 +504,20 @@ fn a_tag_of_that_name_declares_a_key_whatever_its_value() {
     }
     for (lane, rows) in ["owned", "view"].iter().zip(tickets_at(&path, &what)) {
       assert_eq!(rows.len(), 1, "{what}, the {lane} lane: one track");
-      assert_eq!(rows[0].content_key(), *declares, "{what}, the {lane} lane");
+      if rows[0].content_key() != *declares {
+        wrong.push(format!(
+          "{what}, the {lane} lane: {}, want {declares}",
+          rows[0].content_key(),
+        ));
+      }
     }
   }
+  assert!(
+    wrong.is_empty(),
+    "{} of {} answers wrong: {wrong:#?}",
+    wrong.len(),
+    2 * rows.len(),
+  );
   assert_eq!(rows.len(), 20, "ten values in each of two containers");
 }
 
@@ -591,6 +620,108 @@ fn three_tracks_with_clear_blocks_declare_a_content_key_too() {
     let (ticket, samples) = read(name);
     assert!(ticket.content_key(), "{name}: the stream names a key");
     assert_eq!(samples, plain, "{name}: and its block is stored clear");
+  }
+}
+
+/// LAW (§8.1: the key is set "beside the stream-level
+/// `sample_aspect_ratio`"): **a track that declares a key keeps its
+/// stream's sample aspect ratio**, as its untagged neighbour does. The two
+/// picture tracks of `tagged-video.mkv` state their shapes where Matroska
+/// states one, in the track's display size, so libavformat reads each on
+/// the stream and leaves the codec parameters at 0:1 — a ticket that took
+/// the parameters' would say 0:1. libavformat's own reading is held to
+/// [`SHAPES`] first; then each lane's ticket, and the parameters it
+/// rebuilds, state that ratio, with the key declared on the second track
+/// alone.
+///
+/// PLANT: the stream's ratio and the key set as alternatives — the ratio
+/// left as the parameters' on a track that declares a key — turns this
+/// red at "track 1".
+#[test]
+fn a_track_that_declares_a_key_keeps_its_streams_aspect_ratio() {
+  let name = "tagged-video.mkv";
+  let declared = DECLARED
+    .iter()
+    .find(|(file, _)| *file == name)
+    .expect("its row")
+    .1;
+  assert_eq!(declared, [false, true]);
+
+  // libavformat's own reading: two picture tracks, the shape on the
+  // stream, none in the parameters, and its guess the stream's.
+  let input = ffmpeg_next::format::input(&fixture(name))
+    .unwrap_or_else(|e| panic!("{name}: libavformat could not open the fixture: {e}"));
+  assert_eq!(input.streams().count(), SHAPES.len(), "{name}: its tracks");
+  for (index, stream) in input.streams().enumerate() {
+    assert_eq!(
+      stream.parameters().medium(),
+      ffmpeg_next::media::Type::Video,
+      "{name}, track {index}: a picture track",
+    );
+    // SAFETY: `input` and `stream` keep the context, the stream and its
+    // parameters live; two ratios are read, and the guess reads through
+    // its pointers and writes through none (a null frame asks for the
+    // parameters' ratio where the stream states none).
+    let (of_parameters, of_stream, guess) = unsafe {
+      (
+        (*stream.parameters().as_ptr()).sample_aspect_ratio,
+        (*stream.as_ptr()).sample_aspect_ratio,
+        ffmpeg_next::ffi::av_guess_sample_aspect_ratio(
+          input.as_ptr().cast_mut(),
+          stream.as_ptr().cast_mut(),
+          std::ptr::null_mut(),
+        ),
+      )
+    };
+    assert_eq!(
+      (of_parameters.num, of_parameters.den),
+      (0, 1),
+      "{name}, track {index}: the codec parameters state no shape",
+    );
+    assert_eq!(
+      (of_stream.num, of_stream.den),
+      SHAPES[index],
+      "{name}, track {index}: the stream states it",
+    );
+    assert_eq!(
+      (guess.num, guess.den),
+      SHAPES[index],
+      "{name}, track {index}: and libavformat's guess is the stream's",
+    );
+    assert_eq!(
+      tag(&stream.metadata(), NAME).is_some(),
+      declared[index],
+      "{name}, track {index}: libavformat's own stream tags",
+    );
+  }
+
+  for (lane, rows) in ["owned", "view"].iter().zip(tickets(name)) {
+    assert_eq!(
+      rows.len(),
+      SHAPES.len(),
+      "{name}, the {lane} lane: its tracks"
+    );
+    for (index, ticket) in rows.iter().enumerate() {
+      assert_eq!(
+        ticket.content_key(),
+        declared[index],
+        "{name}, track {index}, the {lane} lane: the key",
+      );
+      let ratio = ticket.sample_aspect_ratio();
+      assert_eq!(
+        (ratio.num(), ratio.den()),
+        SHAPES[index],
+        "{name}, track {index}, the {lane} lane: the stream's aspect ratio",
+      );
+      let rebuilt = ticket.rebuild().expect("the parameters");
+      // SAFETY: `rebuilt` owns a live `AVCodecParameters`.
+      let written = unsafe { (*rebuilt.as_ptr()).sample_aspect_ratio };
+      assert_eq!(
+        (written.num, written.den),
+        SHAPES[index],
+        "{name}, track {index}, the {lane} lane: and the parameters it rebuilds",
+      );
+    }
   }
 }
 

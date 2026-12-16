@@ -89,6 +89,9 @@ const AMBISONIC: i32 = ffi::AVChannelOrder::AV_CHANNEL_ORDER_AMBISONIC as i32;
 const AMBISONIC_BASE: i32 = ffi::AVChannel::AV_CHAN_AMBISONIC_BASE as i32;
 const FRONT_LEFT: i32 = ffi::AVChannel::AV_CHAN_FRONT_LEFT as i32;
 const FRONT_RIGHT: i32 = ffi::AVChannel::AV_CHAN_FRONT_RIGHT as i32;
+/// The id FFmpeg gives a channel whose speaker it does not know: a
+/// channel of a layout all the same, and not the id of no channel.
+const UNKNOWN: i32 = ffi::AVChannel::AV_CHAN_UNKNOWN as i32;
 
 /// An `AVChannelLayout` this file owns, uninitialized on drop.
 struct Av(ffi::AVChannelLayout);
@@ -553,6 +556,18 @@ const STEREO_AND_DOWNMIX: &str =
 /// has a name must get wrong.
 const UNNAMED_MASK_BESIDE_ITS_DESCRIPTION: &str =
   "FL+FR+TC, which has no name, beside the crate's description of it";
+/// The label of the row a judge that stops reading once the ticket, the
+/// description's structure and its closed name agree must get wrong.
+const THREE_AGREE_AND_THE_TEXT_DOES_NOT: &str =
+  "native stereo beside the crate's description of it, its text changed to \"downmix\"";
+/// The label of the row a judge that compares two texts it cannot read
+/// must get wrong.
+const TWO_TEXTS_THAT_NAME_NOTHING: &str =
+  "no order, two channels, beside `Other(\"film\")` with the text \"Lt/Rt\"";
+/// The label of the row a judge that takes `AV_CHAN_UNKNOWN` for the id
+/// of no channel must get wrong.
+const UNKNOWN_CHANNEL_BESIDE_ITS_DESCRIPTION: &str =
+  "FL and an unknown channel, a custom order, beside the crate's description of it";
 
 /// The cases the design lists (§8.6), each by name.
 fn the_listed_cases(held: &mut Held<'_>) {
@@ -567,9 +582,27 @@ fn the_listed_cases(held: &mut Held<'_>) {
   // Stereo's two speakers the other way round, as MOV's `chan` atom
   // carries `FR+FL`: a custom order, and another layout than stereo.
   let reversed = Av::custom(&[FRONT_RIGHT, FRONT_LEFT], &[]);
+  // A custom order whose second channel is one FFmpeg calls unknown:
+  // `AV_CHAN_UNKNOWN`, an id of its own and not `AV_CHAN_NONE`, the id of
+  // no channel. `Av::custom` has held it to `av_channel_layout_check`
+  // already; libavutil compares it as one layout with itself and as
+  // another than stereo.
+  let unknown = Av::custom(&[FRONT_LEFT, UNKNOWN], &[]);
+  assert_ne!(UNKNOWN, ffi::AVChannel::AV_CHAN_NONE as i32);
+  assert_eq!(unknown.ids(), [FRONT_LEFT, UNKNOWN]);
+  assert!(unknown.is(&unknown) && !unknown.is(&stereo));
   let named = |kind: ChannelLayout, channels: i32| bare(channels).with_known_kind(kind);
   let other =
     |text: &str, channels: i32| named(ChannelLayout::Other(Utf8Bytes::from(text)), channels);
+  // The crate's description of native stereo states it three times over:
+  // by its structure, by its closed name and by its text. With the ticket
+  // that is four declarations of one layout, and the row below changes
+  // the last of them alone.
+  let thrice = stereo.described();
+  assert_eq!(thrice.order(), ChannelOrder::Native);
+  assert_eq!(thrice.native_mask(), Some(ffi::AV_CH_LAYOUT_STEREO));
+  assert_eq!(*thrice.known_kind(), ChannelLayout::Stereo);
+  assert_eq!(thrice.text(), "stereo");
 
   let cases: Vec<(&str, &Av, ChannelLayoutDescription, LayoutAgreement)> = vec![
     (
@@ -740,6 +773,41 @@ fn the_listed_cases(held: &mut Held<'_>) {
       &six,
       other("film", 6),
       BeyondCount,
+    ),
+    // Four declarations, three of them one layout: the ticket's order, the
+    // description's structure and its closed name are stereo, and its
+    // text is another layout of two channels.
+    (
+      THREE_AGREE_AND_THE_TEXT_DOES_NOT,
+      &stereo,
+      thrice.with_text("downmix"),
+      Contradiction,
+    ),
+    // Two texts that state nothing comparable, and are not the same text:
+    // neither is a name or a count, so neither contradicts the other.
+    (
+      TWO_TEXTS_THAT_NAME_NOTHING,
+      &two,
+      other("film", 2).with_text("Lt/Rt"),
+      BeyondCount,
+    ),
+    (
+      UNKNOWN_CHANNEL_BESIDE_ITS_DESCRIPTION,
+      &unknown,
+      unknown.described(),
+      BeyondCount,
+    ),
+    (
+      "FL and an unknown channel beside the crate's description of native stereo",
+      &unknown,
+      stereo.described(),
+      Contradiction,
+    ),
+    (
+      "native stereo beside the crate's description of FL and an unknown channel",
+      &stereo,
+      unknown.described(),
+      Contradiction,
     ),
   ];
   for (what, layout, description, want) in &cases {
@@ -1063,7 +1131,12 @@ fn matrix(judge: &Judge) -> Held<'_> {
 /// for other text; two layouts of different orders held one by their
 /// count; a stated layout not held to the count; each part of a
 /// description that makes no layout taken for one or for nothing; the
-/// description's text copied to be compared, at "rows allocated".
+/// description's text copied to be compared, at "rows allocated"; the
+/// text left unread once the ticket, the description's structure and its
+/// closed name agree, at [`THREE_AGREE_AND_THE_TEXT_DOES_NOT`]; two texts
+/// that name nothing refused for differing, at
+/// [`TWO_TEXTS_THAT_NAME_NOTHING`]; a ticket's map refused for holding
+/// `AV_CHAN_UNKNOWN`, at [`UNKNOWN_CHANNEL_BESIDE_ITS_DESCRIPTION`].
 #[test]
 fn everything_stated_is_one_layout_or_the_answer_is_contradiction() {
   let held = matrix(&layout_agreement);
@@ -1081,13 +1154,13 @@ fn everything_stated_is_one_layout_or_the_answer_is_contradiction() {
     held.rows,
     held.allocated.iter().take(8).collect::<Vec<_>>(),
   );
-  // 29 listed cases; 24 counts of 43 names in 7 places, 26 renderings and
+  // 34 listed cases; 24 counts of 43 names in 7 places, 26 renderings and
   // 6 texts; 43 names in 3 forms beside 43 in 7 places, once whole and 8
   // times two at once; 2 tickets beside 16 broken parts and 4 whole, and 4
   // of no channels.
   assert_eq!(
     held.rows,
-    29 + 24 * (43 * 7 + 26 + 6) + 43 * 3 * 43 * (7 + 1 + 8) + 2 * (16 + 4) + 4,
+    34 + 24 * (43 * 7 + 26 + 6) + 43 * 3 * 43 * (7 + 1 + 8) + 2 * (16 + 4) + 4,
     "a row that is not asked holds nothing",
   );
 }

@@ -3,9 +3,10 @@
 Usage: python3 make.py
 
 Needs `openssl` (AES-128-CTR, for the ciphertext) and the `ffmpeg` tool
-(for the files that are `clear.mka` copied with tags, for the two Ogg
-and for the one with a track of text) on the PATH. The first four are
-the EBML written out below, element by element (RFC 8794, RFC 9559).
+(for the files that are `clear.mka` copied with tags, for the two Ogg,
+for the one with a track of text and for the one of two picture tracks)
+on the PATH. The first four are the EBML written out below, element by
+element (RFC 8794, RFC 9559).
 """
 
 from hashlib import sha256
@@ -190,7 +191,21 @@ with TemporaryDirectory() as scratch:
     ffmpeg("subtitle.mka", "-f", "srt", "-i", str(text), "-map", "0", "-map", "1",
            "-c:a", "copy", "-c:s", "srt", "-metadata:s:s:0", "enc_key_id=text")
 
+# Two picture tracks, one frame of FFV1 each, of 16 by 16 pixels that are
+# not square: 16:15 on the first, 4:3 on the second, which has the tag.
+# Matroska states the shape as the track's display size, so libavformat
+# reads it on the stream and not in the codec parameters.
+run(
+    ["ffmpeg", "-nostdin", "-v", "error", "-y",
+     "-f", "lavfi", "-i", "testsrc2=size=16x16:duration=0.04:rate=25",
+     "-filter_complex", "[0:v]split[a][b];[a]setsar=16/15[x];[b]setsar=4/3[y]",
+     "-map", "[x]", "-map", "[y]", "-c:v", "ffv1", "-flags:v", "+bitexact",
+     "-metadata:s:v:1", "enc_key_id=policy",
+     "-fflags", "+bitexact", str(HERE / "tagged-video.mkv")],
+    check=True,
+)
+
 print(f"plain  {len(PLAIN):5}  {sha256(PLAIN).hexdigest()}")
-for name in [*FILES, *COPIES, "subtitle.mka"]:
+for name in [*FILES, *COPIES, "subtitle.mka", "tagged-video.mkv"]:
     data = (HERE / name).read_bytes()
-    print(f"{name:14} {len(data):5}  {sha256(data).hexdigest()}")
+    print(f"{name:16} {len(data):5}  {sha256(data).hexdigest()}")

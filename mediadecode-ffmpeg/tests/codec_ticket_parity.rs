@@ -1418,14 +1418,23 @@ fn every_scalar_field_is_written_back() {
 /// LAW: **a declared content key changes nothing a ticket rebuilds**
 /// (`CodecTicket::content_key`). Over every track of every content-key
 /// fixture in the directory — tracks that declare a key and tracks that
-/// do not, alone and two to a file, of sound and of text — the
-/// parameters a row's ticket rebuilds are the
+/// do not, alone and two to a file, of sound, of text and of picture —
+/// the parameters a row's ticket rebuilds are the
 /// file's own, field for field ([`compare`]: all thirty-two, the kind and
 /// the payload of each side-data entry among them); and the same ticket
 /// with the fact stated the other way rebuilds them too.
 ///
+/// One field is the stream's and not the parameters', with a key declared
+/// as without: the sample aspect ratio, which the row takes as
+/// libavformat guesses it (as
+/// `every_track_row_hands_back_the_parameters_the_file_declared` says of
+/// the corpus). Every ticket's is held to that guess, and the two picture
+/// tracks, whose Matroska display size states a shape their parameters do
+/// not, differ from the file's parameters in that field and no other.
+///
 /// PLANT: `rebuild` writing the fact into a field of the parameters
-/// turns this red at "is not the file's".
+/// turns this red at "is not the file's"; the stream's ratio left unset
+/// on a track that declares a key, at "the stream's aspect ratio".
 #[test]
 fn a_declared_content_key_changes_nothing_a_ticket_rebuilds() {
   let fixtures =
@@ -1443,13 +1452,38 @@ fn a_declared_content_key_changes_nothing_a_ticket_rebuilds() {
     .filter(|name| name != "make.py" && name != "README.md")
     .collect();
   names.sort_unstable();
-  assert_eq!(names.len(), 13, "the fixtures");
+  assert_eq!(names.len(), 14, "the fixtures");
   let (mut declaring, mut silent) = (0, 0);
+  // The tracks whose stream states a shape its parameters do not, and how
+  // many of them declare a key.
+  let (mut shaped, mut shaped_declaring) = (0, 0);
   for name in &names {
     let path = fixtures.join(name);
     let input = ffmpeg_next::format::input(&path)
       .unwrap_or_else(|e| panic!("{name}: libavformat could not open the fixture: {e}"));
     let reference: Vec<Parameters> = input.streams().map(|s| s.parameters()).collect();
+    // libavformat's own guess of each stream's sample aspect ratio, and
+    // the one its parameters state.
+    let ratios: Vec<[(i32, i32); 2]> = input
+      .streams()
+      .map(|s| {
+        // SAFETY: `input` and `s` keep the context, the stream and its
+        // parameters live for the two reads; the guess writes through
+        // neither pointer, and a null frame asks for the parameters'
+        // ratio where the stream states none.
+        let (guess, stated) = unsafe {
+          (
+            ffmpeg_next::ffi::av_guess_sample_aspect_ratio(
+              input.as_ptr().cast_mut(),
+              s.as_ptr().cast_mut(),
+              std::ptr::null_mut(),
+            ),
+            (*s.parameters().as_ptr()).sample_aspect_ratio,
+          )
+        };
+        [(guess.num, guess.den), (stated.num, stated.den)]
+      })
+      .collect();
     let demuxer = FfmpegOwnedDemuxer::open(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(
       demuxer.tracks().len(),
@@ -1463,23 +1497,48 @@ fn a_declared_content_key_changes_nothing_a_ticket_rebuilds() {
       } else {
         silent += 1;
       }
-      for stated in [ticket.content_key(), !ticket.content_key()] {
+      let [guess, stated] = ratios[index];
+      let ratio = ticket.sample_aspect_ratio();
+      assert_eq!(
+        (ratio.num(), ratio.den()),
+        guess,
+        "{name} track {index}: the stream's aspect ratio, as libavformat guesses it",
+      );
+      if guess != stated {
+        shaped += 1;
+        shaped_declaring += usize::from(ticket.content_key());
+      }
+      for key in [ticket.content_key(), !ticket.content_key()] {
         let rebuilt = ticket
           .clone()
-          .with_content_key(stated)
+          .with_content_key(key)
           .rebuild()
           .unwrap_or_else(|e| panic!("{name} track {index}: {e}"));
         // SAFETY: both own a live `AVCodecParameters`.
-        let bad = unsafe { compare(reference[index].as_ptr(), rebuilt.as_ptr()) };
+        let mut bad = unsafe { compare(reference[index].as_ptr(), rebuilt.as_ptr()) };
+        if guess != stated {
+          // The one field the row takes from the stream: the rebuild
+          // states the guess, held just above, and so differs from the
+          // file's parameters there.
+          let fields = bad.len();
+          bad.retain(|mismatch| !mismatch.starts_with("sample_aspect_ratio"));
+          assert_eq!(
+            fields - bad.len(),
+            1,
+            "{name} track {index}, a key stated {key}: the rebuild states the stream's ratio",
+          );
+        }
         assert!(
           bad.is_empty(),
-          "{name} track {index}, a key stated {stated}: the rebuild is not the file's:\n  {}",
+          "{name} track {index}, a key stated {key}: the rebuild is not the file's:\n  {}",
           bad.join("\n  "),
         );
       }
     }
   }
-  // Both kinds were swept: ten tracks that declare a key, eight that do
-  // not.
-  assert_eq!((declaring, silent), (10, 8));
+  // Both kinds were swept: eleven tracks that declare a key, nine that do
+  // not; and two whose stream states a shape its parameters do not, one of
+  // them declaring a key.
+  assert_eq!((declaring, silent), (11, 9));
+  assert_eq!((shaped, shaped_declaring), (2, 1));
 }
