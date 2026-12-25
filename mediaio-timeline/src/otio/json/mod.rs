@@ -359,6 +359,10 @@ impl Reader<'_> {
     // The keys read so far, for the check that none is named twice: in a
     // set, so an object of n keys costs O(n log n) comparisons — a scan of
     // the members before each key would cost n²/2.
+    #[allow(
+      clippy::mutable_key_type,
+      reason = "`Key`'s `Ord` reads only `Utf8Bytes::as_str`, never the `UnsafeCell` inside `packvec`'s layout"
+    )]
     let mut keys: BTreeSet<Key> = BTreeSet::new();
     self.skip_space();
     if self.peek() == Some(b'}') {

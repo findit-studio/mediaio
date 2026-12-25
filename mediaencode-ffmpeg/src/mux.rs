@@ -1650,11 +1650,23 @@ pub struct ContainerName(Utf8Bytes);
 impl ContainerName {
   /// Matroska (`.mkv`): every codec Matroska names, attachments with
   /// their filename and MIME type, chapters.
+  #[allow(
+    clippy::declare_interior_mutable_const,
+    reason = "`Utf8Bytes::from_static` is logically immutable; the `UnsafeCell` is internal to `packvec`'s layout"
+  )]
   pub const MATROSKA: Self = Self(Utf8Bytes::from_static("matroska"));
   /// WebM: the Matroska subset for VP8, VP9, AV1, Vorbis, Opus and
   /// WebVTT; no attachments.
+  #[allow(
+    clippy::declare_interior_mutable_const,
+    reason = "`Utf8Bytes::from_static` is logically immutable; the `UnsafeCell` is internal to `packvec`'s layout"
+  )]
   pub const WEBM: Self = Self(Utf8Bytes::from_static("webm"));
   /// MP4 (ISO base media): cover art, chapters; no other attachment.
+  #[allow(
+    clippy::declare_interior_mutable_const,
+    reason = "`Utf8Bytes::from_static` is logically immutable; the `UnsafeCell` is internal to `packvec`'s layout"
+  )]
   pub const MP4: Self = Self(Utf8Bytes::from_static("mp4"));
 
   /// The muxer libavformat names `name`.
