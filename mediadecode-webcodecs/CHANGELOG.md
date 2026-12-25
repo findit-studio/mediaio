@@ -11,16 +11,17 @@ The backend-agnostic core it adapts has its own log at
 
 ## [Unreleased]
 
-## [0.20.0] - unreleased
+## [0.20.0] - 2026-12-25
 
 Tracks `mediadecode` 0.20.0.
 
 ### Changed
 
-- **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** The faces this crate
-  implements are `mediadecode` 0.20's, on `mediaspine` 0.2, and the frames
-  and channel layouts it builds are `mediaframe` 0.13's, whose text is
-  `smol-bytes` 0.2's. No item of this crate's own changed.
+- **BREAKING: packvec 0.2 / mediaframe 0.14 / MSRV 1.100.0.** The faces
+  this crate implements are `mediadecode` 0.20's, on `mediaspine` 0.2, the
+  frames and channel layouts it builds are `mediaframe` 0.14's (whose text
+  is `packvec` 0.2's), and the workspace MSRV moves from Rust 1.95.0 to
+  1.100.0. No item of this crate's own changed.
 
 ## [0.19.0] - 2026-10-16
 

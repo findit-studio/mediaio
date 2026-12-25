@@ -1,17 +1,17 @@
 use super::*;
 
 fn n(text: &str) -> Value {
-  Value::Number(Utf8Bytes::from(text))
+  Value::Number(Utf8Bytes::copy_from_str(text))
 }
 
 fn s(text: &str) -> Value {
-  Value::String(Utf8Bytes::from(text))
+  Value::String(Utf8Bytes::copy_from_str(text))
 }
 
 fn pretty(value: &Value) -> Utf8Bytes {
   let mut out = Utf8BytesMut::new();
   write_pretty(value, &mut out);
-  out.freeze_shared()
+  out.freeze()
 }
 
 fn refusal(text: &str) -> (usize, &'static str) {

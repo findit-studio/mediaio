@@ -258,7 +258,7 @@ use mediaspine::{
   demuxer::{AttachmentPacket, DataPacket},
   packet::{AudioPacket, SubtitlePacket, VideoPacket},
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use crate::{
   CodecId,
@@ -1167,14 +1167,14 @@ impl<W: Write + Seek + Send + 'static> Output<W> {
     let oformat = unsafe { av_guess_format(name.as_ptr(), ptr::null(), ptr::null()) };
     if oformat.is_null() {
       return Err(OutputError::UnknownContainer {
-        name: Utf8Bytes::from(container),
+        name: Utf8Bytes::copy_from_str(container),
       });
     }
     // SAFETY: `oformat` is a non-null static muxer; `flags` is a plain
     // integer field of it.
     if unsafe { (*oformat).flags } & AVFMT_NOFILE != 0 {
       return Err(OutputError::NoByteStream {
-        name: Utf8Bytes::from(container),
+        name: Utf8Bytes::copy_from_str(container),
       });
     }
 

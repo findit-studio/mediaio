@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 /// The key under which this crate's own words ride in an object's
 /// OpenTimelineIO `metadata`: no reader's namespace takes it.

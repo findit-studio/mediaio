@@ -19,7 +19,7 @@ use mediaspine::{
   adapter::{AudioAdapter, ImageAdapter, SubtitleAdapter, VideoAdapter},
   demuxer::DemuxAdapter,
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use crate::{
   codec_id::CodecId,
@@ -98,9 +98,9 @@ impl DemuxAdapter for Ffmpeg {
   // prevent.
   //
   // `Utf8Bytes::from(String)` **moves** the buffer instead: short
-  // values go inline (`smol_bytes::INLINE_CAP`, no allocation at all)
-  // and longer ones reach `bytes::Bytes::from(Vec<u8>)`, which takes
-  // the vector's own allocation over rather than copying it. See
+  // values go inline (`Utf8Bytes::INLINE_CAPACITY`, no allocation at all)
+  // and longer ones adopt the vector's own allocation directly rather
+  // than copying it. See
   // `demuxer::lossy_text` for the one residue that remains and why it
   // is not attacker-scaled.
   //

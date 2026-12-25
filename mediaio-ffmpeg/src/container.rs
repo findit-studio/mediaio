@@ -9,7 +9,7 @@
 
 use core::{fmt, str::FromStr};
 
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 /// Upper bound on the NUL search over an `AVInputFormat`'s strings.
 ///
@@ -202,7 +202,7 @@ impl DemuxerName {
       }
     }
     Err(UnregisteredDemuxer {
-      name: Utf8Bytes::from(name),
+      name: Utf8Bytes::copy_from_str(name),
       word_of,
     })
   }

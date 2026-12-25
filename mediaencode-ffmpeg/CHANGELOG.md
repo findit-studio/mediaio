@@ -9,7 +9,7 @@ The FFmpeg-dependent crates — `mediaio-ffmpeg`, `mediadecode-ffmpeg`,
 `mediaencode-ffmpeg` and `mediaio` — release in lockstep; every other
 crate moves only when it changes.
 
-## [0.22.0] - unreleased
+## [0.22.0] - 2026-12-25
 
 ### Added
 
@@ -724,11 +724,13 @@ crate moves only when it changes.
 
 ### Changed
 
-- **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** A container's name is
-  `smol-bytes` 0.2's `Utf8Bytes` (`ContainerName`), and the write faces this
-  crate implements are `mediaencode` 0.20's, on `mediaspine` 0.2 and
-  `mediaframe` 0.13. Released in lockstep with `mediaio-ffmpeg`,
-  `mediadecode-ffmpeg` and `mediaio` 0.22.0.
+- **BREAKING: packvec 0.2 / mediaframe 0.14 / MSRV 1.100.0.** A
+  container's name is `packvec` 0.2's `Utf8Bytes` (`ContainerName`, where
+  non-`'static` borrowed `&str` values convert via
+  `Utf8Bytes::copy_from_str`), the write faces this crate implements are
+  `mediaencode` 0.20's on `mediaspine` 0.2 and `mediaframe` 0.14, and the
+  workspace MSRV moves from Rust 1.95.0 to 1.100.0. Released in lockstep
+  with `mediaio-ffmpeg`, `mediadecode-ffmpeg` and `mediaio` 0.22.0.
 
 ## [0.21.0] - 2026-10-24
 

@@ -11,7 +11,7 @@ crate moves only when it changes.
 
 ## [Unreleased]
 
-## [0.22.0] - unreleased
+## [0.22.0] - 2026-12-25
 
 ### Added
 
@@ -24,12 +24,13 @@ crate moves only when it changes.
 
 ### Changed
 
-- **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** Every member this crate
-  re-exports moves with them: `spine` is `mediaspine` 0.2, `decode` and
-  `encode` are `mediadecode` and `mediaencode` 0.20, `timeline` is
-  `mediaio-timeline` 0.5, the `ffmpeg` adapters are 0.22, `webcodecs` is
-  `mediadecode-webcodecs` 0.20, and `frame` is `mediaframe` 0.13, whose
-  text is `smol-bytes` 0.2's.
+- **BREAKING: packvec 0.2 / mediaframe 0.14 / MSRV 1.100.0.** Every
+  member this crate re-exports moves with them: `spine` is `mediaspine`
+  0.2, `decode` and `encode` are `mediadecode` and `mediaencode` 0.20,
+  `timeline` is `mediaio-timeline` 0.5, the `ffmpeg` adapters are 0.22,
+  `webcodecs` is `mediadecode-webcodecs` 0.20, `frame` is `mediaframe`
+  0.14 (whose text is `packvec` 0.2's), and the workspace MSRV moves from
+  Rust 1.95.0 to 1.100.0.
 
 ## [0.21.0] - 2026-10-24
 

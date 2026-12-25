@@ -7,16 +7,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Its versions are its own: they do not move with `mediadecode`'s.
 
-## [0.5.0] - unreleased
+## [0.5.0] - 2026-12-25
 
 ### Changed
 
-- **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** The family moves to
-  both; this crate takes no `mediaframe`, and the text it carries is now
-  `smol-bytes` 0.2's `Utf8Bytes`: `ClipId`, a clip's name, a `MediaRef`'s
-  locator and reel, a marker's name, `Metadata` and `ReaderMetadata`. A
-  caller holding a `smol-bytes` 0.1 value no longer type-checks against
-  this release. No source line changed.
+- **BREAKING: packvec 0.2 / MSRV 1.100.0.** The family moves to `packvec`
+  0.2 and `mediaframe` 0.14; this crate takes no `mediaframe`, and the
+  text it carries is now `packvec` 0.2's `Utf8Bytes`: `ClipId`, a clip's
+  name, a `MediaRef`'s locator and reel, a marker's name and comment,
+  `Metadata`, `ReaderMetadata`, and the OpenTimelineIO document returned
+  by `otio::to_otio`. `packvec::Utf8Bytes` implements `From<&'static str>`,
+  `From<String>` and `From<Cow<'_, str>>`, so callers passing a borrowed
+  non-`'static` `&str` to `impl Into<Utf8Bytes>` constructors or setters
+  convert via `Utf8Bytes::copy_from_str`. The `alloc` and `std` features
+  forward `packvec/alloc` / `packvec/std` and `packvec/simdutf8`, and the
+  workspace MSRV moves from Rust 1.95.0 to 1.100.0. A caller holding a
+  `smol-bytes` value no longer type-checks against this release.
 
 ## [0.4.0] - 2026-10-23
 

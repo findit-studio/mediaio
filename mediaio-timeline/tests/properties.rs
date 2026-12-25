@@ -12,7 +12,7 @@ use mediaio_timeline::{
   validate,
 };
 use mediatime::Rounding;
-use smol_bytes::{Utf8Bytes, format_utf8bytes};
+use packvec::{Utf8Bytes, format_utf8bytes};
 
 /// Seeds checked per property; fewer under Miri, which interprets slowly.
 const SEEDS: u64 = if cfg!(miri) { 4 } else { 256 };
@@ -90,7 +90,10 @@ struct Planned {
 fn readers(rng: &mut Seeded, note: &str) -> ReaderMetadata {
   let mut readers = ReaderMetadata::new();
   if rng.one_in(3) {
-    readers.insert("Resolve_OTIO", Metadata::new().with("Note", note));
+    readers.insert(
+      "Resolve_OTIO",
+      Metadata::new().with("Note", Utf8Bytes::copy_from_str(note)),
+    );
   }
   if rng.one_in(8) {
     readers.insert("zeta", Metadata::new());

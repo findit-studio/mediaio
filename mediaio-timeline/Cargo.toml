@@ -13,15 +13,15 @@ categories = ["multimedia", "multimedia::video", "multimedia::audio", "no-std"]
 
 [features]
 default = ["std"]
-alloc = ["serde?/alloc", "smol-bytes/alloc"]
-std = ["serde?/default", "mediatime/default", "smol-bytes/default"]
+alloc = ["serde?/alloc", "packvec/alloc", "packvec/simdutf8"]
+std = ["serde?/default", "mediatime/default", "packvec/std", "packvec/simdutf8"]
 
-serde = ["dep:serde", "mediatime/serde", "smol-bytes/serde"]
+serde = ["dep:serde", "mediatime/serde", "packvec/serde"]
 
 [dependencies]
 derive_more = { version = "2", default-features = false, features = ["display", "is_variant", "try_unwrap", "unwrap"] }
 mediatime   = { version = "0.5", default-features = false }
-smol-bytes  = { version = "0.2", default-features = false }
+packvec     = { version = "0.2", default-features = false }
 
 serde     = { workspace = true, optional = true }
 

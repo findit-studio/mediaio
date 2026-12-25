@@ -66,12 +66,13 @@ Every text the model holds — a timeline's, a track's, a clip's and a
 marker's name, a clip's id, a medium's locator and reel, a marker's comment,
 a note's key and value — and the OpenTimelineIO document `to_otio` writes is
 a
-[`smol_bytes::Utf8Bytes`](https://docs.rs/smol-bytes): immutable UTF-8, held
+[`packvec::Utf8Bytes`](https://docs.rs/packvec): immutable UTF-8, held
 inline when short and shared by reference count when long, so a clone is
-cheap. Constructors and setters take `impl Into<Utf8Bytes>` — a `&str`, a
-`String` or a `Utf8Bytes` — and a reel, being optional, an
-`Option<Utf8Bytes>`; getters lend a `&str`. `smol_bytes::format_utf8bytes!`
-formats straight into one.
+cheap. Constructors and setters take `impl Into<Utf8Bytes>` — a
+`&'static str`, a `String`, a `Cow<'_, str>` or a `Utf8Bytes` (convert a
+borrowed non-`'static` `&str` with `Utf8Bytes::copy_from_str`) — and a
+reel, being optional, an `Option<Utf8Bytes>`; getters lend a `&str`.
+`packvec::format_utf8bytes!` formats straight into one.
 
 ## Validation
 
@@ -447,14 +448,14 @@ use mediaio_timeline::{
   otio::{OtioTarget, from_otio, to_otio, validate_json},
   validate,
 };
-use smol_bytes::format_utf8bytes;
+use packvec::{Utf8Bytes, format_utf8bytes};
 
 let edit = Timebase::new(1, NonZeroI32::new(25).unwrap());
 let frames = |n| Duration::new(n, edit);
 let shot = |name: &str, start: i64| {
   Clip::new(
     ClipId::new(format_utf8bytes!("{name}-1")),
-    name,
+    Utf8Bytes::copy_from_str(name),
     MediaRef::new(format_utf8bytes!("file:///media/{name}.mov"))
       .with_available_range(Some(TimeRange::new(0, 250, edit))),
     TimeRange::new(50, 100, edit),
@@ -499,7 +500,7 @@ assert_eq!(
 
 | feature | default | what it gives |
 |---|---|---|
-| `std` | yes | what `alloc` gives, on the `std` builds of `smol-bytes`, `mediatime` and `serde`; the crate itself uses nothing of `std` |
+| `std` | yes | what `alloc` gives, on the `std` builds of `packvec`, `mediatime` and `serde`; the crate itself uses nothing of `std` |
 | `alloc` | | the model, `validate`, `layout`, `diff` and `otio`, on `no_std` + `alloc` |
 | `serde` | | the stored document: `Serialize` and `Deserialize` for `Timeline` and every type in it, with `std` or `alloc` |
 
@@ -519,7 +520,7 @@ mediaio-timeline = { version = "0.5", default-features = false, features = ["all
 
 ## Requirements
 
-- Rust ≥ **1.95**, edition 2024.
+- Rust ≥ **1.100**, edition 2024.
 - `mediatime` 0.5.1 or later.
 - Nothing links FFmpeg.
 

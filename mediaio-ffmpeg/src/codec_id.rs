@@ -10,7 +10,7 @@
 use core::fmt;
 
 use ffmpeg_next::ffi::AVCodecID;
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 /// Upper bound on the NUL search in [`CodecId::name`] and
 /// [`CodecId::long_name`].

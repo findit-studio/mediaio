@@ -17,7 +17,7 @@ use core::{ffi::c_char, slice, str::FromStr};
 
 use ffmpeg_next::{ChannelLayout as AvChannelLayout, ffi};
 use mediaframe::audio::{ChannelLayout, ChannelLayoutDescription, ChannelOrder, ChannelSpec};
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 use std::vec::Vec;
 
 /// Maps an FFmpeg [`AvChannelLayout`] to the named
@@ -128,18 +128,18 @@ fn channel_layout_from_describe(rendered: &str) -> ChannelLayout {
   // **A rendering too long to be a slug never reaches `from_str`.**
   //
   // `ChannelLayout::from_str` is total: what it does not recognise it
-  // wraps in `Other(Utf8Bytes::from(s))`, and because `s` is *borrowed*
-  // that constructor **copies** — infallibly — for anything past
-  // `smol_bytes::INLINE_CAP`. The line below then throws that copy
-  // away. So an unnamed layout whose rendering the container controls
-  // (a long `FL+FR+…` enumeration, a custom order's channel list) paid
-  // for an allocation this crate had no use for and could not refuse:
-  // an abort reachable from a file, on the road that exists to answer
-  // "is this one of the layouts we name?".
+  // wraps in `Other(Utf8Bytes::copy_from_str(s))`, and because `s` is
+  // *borrowed* that constructor **copies** — infallibly — for anything
+  // past `Utf8Bytes::INLINE_CAPACITY`. The line below then throws that
+  // copy away. So an unnamed layout whose rendering the container
+  // controls (a long `FL+FR+…` enumeration, a custom order's channel
+  // list) paid for an allocation this crate had no use for and could
+  // not refuse: an abort reachable from a file, on the road that exists
+  // to answer "is this one of the layouts we name?".
   //
   // Every slug the vocabulary recognises is short — the longest in
-  // mediaframe 0.11's roster is `7.1(wide-side)` at fourteen bytes,
-  // against an inline window of sixty-two — so a rendering past that
+  // mediaframe's roster is `7.1(wide-side)` at fourteen bytes, against
+  // an inline window of thirty-one on 64-bit — so a rendering past that
   // window cannot be a match, and skipping the parse loses nothing.
   // `renderings_of_named_layouts_fit_the_inline_window` pins that
   // against FFmpeg's own standard-layout roster rather than against
@@ -152,7 +152,7 @@ fn channel_layout_from_describe(rendered: &str) -> ChannelLayout {
   // (A `ChannelLayout::parse_known(&str) -> Option<Self>` that never
   // constructs `Other` is the real fix and is filed against mediaframe
   // for 0.11.1; this is the surgical one, on this side of the seam.)
-  if rendered.len() > smol_bytes::INLINE_CAP {
+  if rendered.len() > Utf8Bytes::INLINE_CAPACITY {
     return ChannelLayout::default();
   }
   ChannelLayout::from_str(rendered)
@@ -1120,16 +1120,17 @@ mod tests {
   /// window** — which is what makes the parse bypass lossless.
   ///
   /// `channel_layout_from_describe` skips `ChannelLayout::from_str`
-  /// above `smol_bytes::INLINE_CAP`, because past that the `Other` arm
-  /// copies a borrowed string on the heap, infallibly, only for the
+  /// above `Utf8Bytes::INLINE_CAPACITY`, because past that the `Other`
+  /// arm copies a borrowed string on the heap, infallibly, only for the
   /// line below to discard it. The bypass is only sound if no
   /// *recognisable* slug is that long.
   ///
   /// This pins it against FFmpeg's own roster rather than against a
   /// list written here: `av_channel_layout_standard` iterates every
   /// standard layout the linked library knows, and each one's rendering
-  /// is measured. A future FFmpeg that grows a sixty-three-byte layout
-  /// name fails this lane rather than silently losing that layout.
+  /// is measured. A future FFmpeg that grows a layout name past
+  /// `Utf8Bytes::INLINE_CAPACITY` fails this lane rather than silently
+  /// losing that layout.
   #[test]
   fn renderings_of_named_layouts_fit_the_inline_window() {
     let mut opaque: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -1147,10 +1148,10 @@ mod tests {
       let rendered = unsafe { describe_layout(&*(layout as *const AvChannelLayout)) }
         .expect("a standard layout describes");
       assert!(
-        rendered.len() <= smol_bytes::INLINE_CAP,
+        rendered.len() <= Utf8Bytes::INLINE_CAPACITY,
         "{rendered:?} is {} bytes, past the {} the parse bypass assumes",
         rendered.len(),
-        smol_bytes::INLINE_CAP,
+        Utf8Bytes::INLINE_CAPACITY,
       );
       seen += 1;
     }
@@ -1163,7 +1164,7 @@ mod tests {
   #[test]
   fn a_long_rendering_is_not_parsed_at_all() {
     let long = "FL+FR+FC+LFE+BL+BR+FLC+FRC+BC+SL+SR+TC+TFL+TFC+TFR+TBL+TBC+TBR".repeat(4);
-    assert!(long.len() > smol_bytes::INLINE_CAP);
+    assert!(long.len() > Utf8Bytes::INLINE_CAPACITY);
     assert_eq!(
       channel_layout_from_describe(&long),
       ChannelLayout::default(),

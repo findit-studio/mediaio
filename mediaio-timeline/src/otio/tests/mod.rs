@@ -1,7 +1,7 @@
 use core::num::NonZeroI32;
 use std::{format, vec::Vec};
 
-use smol_bytes::{Utf8Bytes, Utf8BytesMut, format_utf8bytes};
+use packvec::{Utf8Bytes, Utf8BytesMut, format_utf8bytes};
 
 use super::{json::Value, *};
 use crate::{
@@ -20,8 +20,8 @@ fn edit() -> Timebase {
 /// The clip `name`, its id its name too.
 fn clip(name: &str, start: i64, end: i64) -> Clip {
   Clip::new(
-    ClipId::new(name),
-    name,
+    ClipId::new(Utf8Bytes::copy_from_str(name)),
+    Utf8Bytes::copy_from_str(name),
     MediaRef::new(format_utf8bytes!("file:///{name}.mov")),
     TimeRange::new(0, end - start, edit()),
     TimeRange::new(start, end, edit()),
@@ -1160,9 +1160,9 @@ fn schema_objects(
           .filter(|key| key != "OTIO_SCHEMA")
           .collect();
         out.push((
-          Utf8Bytes::from(path),
+          Utf8Bytes::copy_from_str(path),
           steps.to_vec(),
-          Utf8Bytes::from(schema),
+          Utf8Bytes::copy_from_str(schema),
           keys,
         ));
       }
@@ -1206,7 +1206,7 @@ fn without(root: &Value, steps: &[Step], key: &str) -> Utf8Bytes {
   members.retain(|(member, _)| member != key);
   let mut text = Utf8BytesMut::new();
   json::write_pretty(&root, &mut text);
-  text.freeze_shared()
+  text.freeze()
 }
 
 #[test]
@@ -1340,7 +1340,7 @@ fn words(value: &Value) -> Vec<(String, String)> {
       json::write_pretty(word, &mut text);
       (
         String::from(key.as_str()),
-        String::from(text.freeze_shared().as_str()),
+        String::from(text.freeze().as_str()),
       )
     })
     .collect()

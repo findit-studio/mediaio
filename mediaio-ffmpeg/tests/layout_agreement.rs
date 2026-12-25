@@ -26,7 +26,7 @@ use mediaio_ffmpeg::{
   channel_layout::{channel_layout_description_from_raw_ptr, channel_order_from_raw},
   layout_agreement,
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use LayoutAgreement::{BeyondCount, Contradiction, CountAlone};
 
@@ -398,13 +398,13 @@ fn stating(
 ) -> ChannelLayoutDescription {
   match place {
     Place::Kind => description.with_known_kind(name.kind.clone()),
-    Place::OtherFamily => {
-      description.with_known_kind(ChannelLayout::Other(Utf8Bytes::from(name.kind.as_str())))
-    }
+    Place::OtherFamily => description.with_known_kind(ChannelLayout::Other(
+      Utf8Bytes::copy_from_str(name.kind.as_str()),
+    )),
     Place::OtherFfmpeg => {
       description.with_known_kind(ChannelLayout::Other(Utf8Bytes::from(name.ffmpeg)))
     }
-    Place::TextFamily => description.with_text(name.kind.as_str()),
+    Place::TextFamily => description.with_text(Utf8Bytes::copy_from_str(name.kind.as_str())),
     Place::TextFfmpeg => description.with_text(name.ffmpeg),
     Place::Structure => description
       .with_order(name.structure.order())
@@ -485,7 +485,7 @@ fn counts_alone(
     count
       .clone()
       .with_known_kind(description.known_kind().clone()),
-    count.with_text(description.text()),
+    count.with_text(Utf8Bytes::copy_from_str(description.text())),
   ]
   .map(|one| layout_agreement(ticket, &one));
   if apart.contains(&Contradiction) {
@@ -592,8 +592,12 @@ fn the_listed_cases(held: &mut Held<'_>) {
   assert_eq!(unknown.ids(), [FRONT_LEFT, UNKNOWN]);
   assert!(unknown.is(&unknown) && !unknown.is(&stereo));
   let named = |kind: ChannelLayout, channels: i32| bare(channels).with_known_kind(kind);
-  let other =
-    |text: &str, channels: i32| named(ChannelLayout::Other(Utf8Bytes::from(text)), channels);
+  let other = |text: &str, channels: i32| {
+    named(
+      ChannelLayout::Other(Utf8Bytes::copy_from_str(text)),
+      channels,
+    )
+  };
   // The crate's description of native stereo states it three times over:
   // by its structure, by its closed name and by its text. With the ticket
   // that is four declarations of one layout, and the row below changes
@@ -1407,7 +1411,9 @@ fn two_custom_maps_agree_in_their_labels_as_the_crate_decodes_them() {
   let cut = Av::custom(&[FRONT_LEFT, FRONT_RIGHT], &[b"L\0x", b"R"]);
   let relabel = |layout: &Av, index: usize, label: &str| {
     let mut list = layout.described().custom_channels().to_vec();
-    list[index] = list[index].clone().with_label(label);
+    list[index] = list[index]
+      .clone()
+      .with_label(Utf8Bytes::copy_from_str(label));
     layout.described().with_custom_channels(list)
   };
 

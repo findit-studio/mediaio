@@ -149,7 +149,7 @@ use core::fmt;
 use std::{boxed::Box, vec::Vec};
 
 use mediatime::Rate;
-use smol_bytes::{Utf8Bytes, Utf8BytesMut};
+use packvec::{Utf8Bytes, Utf8BytesMut};
 
 use crate::{
   ClipAt, EdgeAt, MarkerAt, Refusal, Timeline, TransitionAt, layout::layout_valid, validate,
@@ -198,7 +198,7 @@ pub fn to_otio(timeline: &Timeline, target: OtioTarget) -> Result<Utf8Bytes, Ref
   let mut out = Utf8BytesMut::new();
   json::write_pretty(&tree, &mut out);
   out.push('\n');
-  Ok(out.freeze_shared())
+  Ok(out.freeze())
 }
 
 /// Why [`to_otio`] wrote nothing.

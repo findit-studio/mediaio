@@ -49,7 +49,7 @@ mediaio-ffmpeg = { workspace = true }
 mediaframe  = { workspace = true, features = ["alloc"] }
 ffmpeg-next = { workspace = true }
 derive_more = { workspace = true, features = ["is_variant", "try_unwrap", "unwrap"] }
-smol-bytes  = { workspace = true }
+packvec     = { workspace = true }
 triomphe    = { workspace = true }
 thiserror   = { workspace = true }
 tracing     = { workspace = true }

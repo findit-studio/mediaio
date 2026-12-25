@@ -1623,7 +1623,7 @@ use mediaio_ffmpeg::{
     StreamCodec, StreamMedia, StreamSpec,
   },
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 mod audit;
 mod records;

@@ -30,7 +30,7 @@
 //! road to one closed.
 
 use mediaio_ffmpeg::MediaKind;
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 /// The license an encoder's code puts on a binary that links it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -157,7 +157,7 @@ pub fn lookup(name: &str) -> Result<&'static Entry, EncoderRefusal> {
     .iter()
     .find(|entry| entry.name == name)
     .ok_or_else(|| EncoderRefusal::Unknown {
-      name: Utf8Bytes::from(name),
+      name: Utf8Bytes::copy_from_str(name),
     })?;
   if entry.license == License::Gpl && !GPL {
     return Err(EncoderRefusal::Gpl { name: entry.name });

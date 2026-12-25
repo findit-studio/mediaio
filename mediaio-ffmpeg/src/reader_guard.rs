@@ -31,7 +31,7 @@ use std::{
   },
 };
 
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 /// Where a panic raised inside a caller's reader is recorded until the
 /// demuxer can name it.
@@ -97,7 +97,7 @@ fn describe(payload: &(dyn Any + Send)) -> Utf8Bytes {
     return Utf8Bytes::from_static(s);
   }
   if let Some(s) = payload.downcast_ref::<String>() {
-    return Utf8Bytes::from(s.as_str());
+    return Utf8Bytes::copy_from_str(s);
   }
   Utf8Bytes::from_static(UNNAMED)
 }

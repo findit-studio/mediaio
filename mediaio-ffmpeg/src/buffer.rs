@@ -302,7 +302,7 @@ enum Inner {
   /// fallible and the payload lands in the `Arc` directly, with no
   /// intermediate `Vec` and no second copy.
   ///
-  /// An inline-capable carrier — `smol_bytes::Bytes`, which the text
+  /// An inline-capable carrier — `packvec::Bytes`, which the text
   /// fields use — was rejected rather than overlooked: inline storage
   /// makes `Clone` copy small payloads, and [`FfmpegBytes::ptr_eq`],
   /// the amputation contract's own instrument, asks whether a clone
