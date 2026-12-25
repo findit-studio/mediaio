@@ -175,7 +175,7 @@ use mediaio_ffmpeg::{
   CodecTicket, FfmpegBytes, PacketLimits,
   extras::{AttachmentPacketExtra, SideDataEntry},
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 use support::{Corpus, remux};
 
 /// The codec parameters a row carries — the side-data carrier the FFmpeg
@@ -766,7 +766,7 @@ fn l5_an_open_refusal_names_what_the_container_cannot_take() {
     TrackDescription::attachment(
       millis(),
       AttachmentTrackParams::new(codec),
-      AttachedFile::new(payload).with_filename(filename.map(Into::into)),
+      AttachedFile::new(payload).with_filename(filename.map(Utf8Bytes::copy_from_str)),
       ticket,
     )
   };
@@ -1060,7 +1060,7 @@ fn lost(track: usize, offered: &Row, written: &Row) -> Vec<Uncarried> {
     declared
       .as_ref()
       .filter(|declared| held.as_ref() != Some(*declared))
-      .map(|declared| Utf8Bytes::from(declared.as_str()))
+      .map(|declared| Utf8Bytes::copy_from_str(declared.as_str()))
   };
   let mut lost = Vec::new();
   if let Some(filename) = dropped(&offered.filename, &written.filename) {
@@ -4096,7 +4096,8 @@ fn l43_new_extradata_a_container_would_refuse_is_refused() {
 /// A chapter of `id` from `start` to `end` milliseconds, titled where
 /// `title` is given.
 fn chapter_of(id: i64, start: i64, end: i64, title: Option<&str>) -> Chapter<Ffmpeg> {
-  Chapter::<Ffmpeg>::new(id, millis(), ms(start), ms(end)).with_title(title.map(Into::into))
+  Chapter::<Ffmpeg>::new(id, millis(), ms(start), ms(end))
+    .with_title(title.map(Utf8Bytes::copy_from_str))
 }
 
 /// A chapter's span in milliseconds, as read back.
@@ -4207,7 +4208,7 @@ fn l44_what_a_container_adds_or_drops_of_the_table_is_reported() {
         AttachmentPacketExtra::new(0),
       ))
       .with_filename(Some("cover.png".into()))
-      .with_mime_type(mime.map(Into::into)),
+      .with_mime_type(mime.map(Utf8Bytes::copy_from_str)),
       cover_ticket.clone(),
     )
   };
@@ -5607,7 +5608,7 @@ fn l64_the_filters_open_decides_are_named_at_open() {
   let named = |name: &str, container: &str, table, on: bool| {
     let muxer = muxer_with(
       &output(&corpus, name),
-      ContainerName::new(container),
+      ContainerName::new(Utf8Bytes::copy_from_str(container)),
       table,
       filters(on),
     );
@@ -7189,7 +7190,7 @@ fn l76_flac_refuses_what_it_would_not_write() {
   let open = |name: &str, container: &str, table| {
     FfmpegOwnedMuxer::open(
       File::create(output(&corpus, name)).expect("create"),
-      ContainerName::new(container),
+      ContainerName::new(Utf8Bytes::copy_from_str(container)),
       table,
       &[],
       PacketLimits::default(),
@@ -7904,7 +7905,7 @@ fn remuxed(
 ) -> mediaencode_ffmpeg::MuxReport {
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
     File::create(target).expect("create"),
-    ContainerName::new(container),
+    ContainerName::new(Utf8Bytes::copy_from_str(container)),
     table,
     chapters,
     PacketLimits::default(),
@@ -8374,7 +8375,7 @@ fn l87_the_riff_formats_refuse_at_open_what_their_audio_header_cannot_count() {
     let target = output(&corpus, name);
     let result = FfmpegOwnedMuxer::open(
       File::create(&target).expect("create"),
-      ContainerName::new(container),
+      ContainerName::new(Utf8Bytes::copy_from_str(container)),
       table,
       &[],
       PacketLimits::default(),
@@ -8499,7 +8500,7 @@ fn remuxed_to_the_end(
 ) -> mediaencode_ffmpeg::MuxReport {
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
     File::create(target).expect("create"),
-    ContainerName::new(container),
+    ContainerName::new(Utf8Bytes::copy_from_str(container)),
     table,
     chapters,
     PacketLimits::default(),
@@ -8724,7 +8725,7 @@ fn l102_the_mov_familys_modes_refuse_at_open_what_they_write_otherwise() {
     let target = output(&corpus, name);
     let result = FfmpegOwnedMuxer::open(
       File::create(&target).expect("create"),
-      ContainerName::new(container),
+      ContainerName::new(Utf8Bytes::copy_from_str(container)),
       table,
       chapters,
       PacketLimits::default(),
@@ -9245,7 +9246,7 @@ fn l107_mpeg_ts_writes_a_languages_every_code_and_counts_them() {
   let mp2 = audio_file(&corpus, "mp2.mkv", "mp2");
   let tagged = |tag: &str, disposition: TrackDisposition| {
     let mut row = table_of(&mp2, TrackKind::Audio).remove(0);
-    row.set_language(Some(tag.into()));
+    row.set_language(Some(Utf8Bytes::copy_from_str(tag)));
     row.with_disposition(disposition)
   };
   let open = |name: &str, table| {
@@ -11749,7 +11750,11 @@ fn unconfigured_av1_muxer(av1: &Path, target: &Path, container: &str) -> FfmpegO
     .into_iter()
     .map(|row| row.with_extradata(Some(bytes_of(&[]))))
     .collect();
-  muxer_into(target, ContainerName::new(container), table)
+  muxer_into(
+    target,
+    ContainerName::new(Utf8Bytes::copy_from_str(container)),
+    table,
+  )
 }
 
 /// `frame` on track 0, carrying `config` as new extradata.
@@ -12029,7 +12034,11 @@ impl Layouts {
 fn layout_law(source: &Path, target: &Path, container: &str, read_back: Option<LayoutReadBack>) {
   let what = format!("{} into {container}", source.display());
   let (table, packets) = whole_track(source, TrackKind::Audio);
-  let mut muxer = muxer_into(target, ContainerName::new(container), table);
+  let mut muxer = muxer_into(
+    target,
+    ContainerName::new(Utf8Bytes::copy_from_str(container)),
+    table,
+  );
   let lines = lines(muxer.report(), |line| {
     matches!(line, Uncarried::ChannelLayout { .. })
   });
@@ -12524,7 +12533,7 @@ fn opened_in(
   let target = output(corpus, name);
   let opened = FfmpegOwnedMuxer::open(
     File::create(&target).expect("create"),
-    ContainerName::new(container),
+    ContainerName::new(Utf8Bytes::copy_from_str(container)),
     table,
     &[],
     PacketLimits::default(),
@@ -15534,7 +15543,7 @@ fn titles_through(
   let target = output(corpus, name);
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
     File::create(&target).expect("create"),
-    ContainerName::new(container),
+    ContainerName::new(Utf8Bytes::copy_from_str(container)),
     table,
     &chapters,
     PacketLimits::default(),
@@ -16061,7 +16070,7 @@ fn l167_avifs_moov_is_bounded_by_the_null_buffer_it_is_measured_in() {
   let limit = |name: &str, container: &str, table: Vec<Described>, options: MuxOptions| {
     let muxer = muxer_with(
       &output(&corpus, name),
-      ContainerName::new(container),
+      ContainerName::new(Utf8Bytes::copy_from_str(container)),
       table,
       options,
     );
@@ -19045,7 +19054,7 @@ fn counted_as_written(
 ) {
   let (mut muxer, _) = FfmpegOwnedMuxer::open(
     File::create(target).expect("create"),
-    ContainerName::new(container),
+    ContainerName::new(Utf8Bytes::copy_from_str(container)),
     table,
     chapters,
     PacketLimits::default(),
@@ -19484,7 +19493,7 @@ fn l198_the_mov_familys_bit_rates_are_judged_at_its_trailer() {
     let target = output(&corpus, name);
     let (mut muxer, _) = FfmpegOwnedMuxer::open_with(
       File::create(&target).expect("create"),
-      ContainerName::new(container),
+      ContainerName::new(Utf8Bytes::copy_from_str(container)),
       table,
       &[],
       MuxOptions::new().with_write_btrt(write_btrt),

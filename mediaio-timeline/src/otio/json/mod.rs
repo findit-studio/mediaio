@@ -3,7 +3,7 @@
 //! verdict ([`number`]).
 
 use core::{cmp::Ordering, fmt::Write as _};
-use smol_bytes::{Utf8Bytes, Utf8BytesMut};
+use packvec::{Utf8Bytes, Utf8BytesMut};
 use std::{collections::BTreeSet, vec::Vec};
 
 use super::Syntax;
@@ -359,6 +359,10 @@ impl Reader<'_> {
     // The keys read so far, for the check that none is named twice: in a
     // set, so an object of n keys costs O(n log n) comparisons — a scan of
     // the members before each key would cost n²/2.
+    #[allow(
+      clippy::mutable_key_type,
+      reason = "`Key`'s `Ord` reads only `Utf8Bytes::as_str`, never the `UnsafeCell` inside `packvec`'s layout"
+    )]
     let mut keys: BTreeSet<Key> = BTreeSet::new();
     self.skip_space();
     if self.peek() == Some(b'}') {
@@ -437,7 +441,9 @@ impl Reader<'_> {
       Ok(_) => {
         self.at = start + scanned.end;
         // A number's bytes are ASCII, so its ends are a character's.
-        Ok(Value::Number(Utf8Bytes::from(&self.text[start..self.at])))
+        Ok(Value::Number(Utf8Bytes::copy_from_str(
+          &self.text[start..self.at],
+        )))
       }
       Err(error) => Err(Syntax {
         offset: if error.at_start() {
@@ -468,7 +474,7 @@ impl Reader<'_> {
       match self.peek() {
         Some(b'"') => {
           self.at += 1;
-          return Ok(out.freeze_shared());
+          return Ok(out.freeze());
         }
         Some(b'\\') => {
           self.at += 1;

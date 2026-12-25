@@ -116,7 +116,7 @@ use mediadecode::{
   nal::{NalCodec, NalStream},
   packet::PacketFlags,
 };
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 use crate::{
   CodecId, DemuxerName, Ffmpeg, SampleFormat, boundary,

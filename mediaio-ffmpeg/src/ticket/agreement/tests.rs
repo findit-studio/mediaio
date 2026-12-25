@@ -347,7 +347,9 @@ fn a_rendered_count_is_its_digits() {
   // And so beside a ticket: the count its digits spell is the ticket's,
   // or the two are a contradiction.
   let six = ticket(UNSPEC, 6, 0, &[]);
-  let saying = |text: &str| ChannelLayoutDescription::new(6).with_text(text);
+  let saying = |text: &str| {
+    ChannelLayoutDescription::new(6).with_text(packvec::Utf8Bytes::copy_from_str(text))
+  };
   assert_eq!(
     layout_agreement(&six, &saying("6 channels")),
     LayoutAgreement::CountAlone

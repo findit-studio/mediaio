@@ -9,7 +9,7 @@
 //! fallibly reserved buffer was still live, so failing it aborted the
 //! process the budget existed to keep alive.
 //!
-//! The carrier is `smol_bytes::Utf8Bytes` now, and this file is the
+//! The carrier is `packvec::Utf8Bytes` now, and this file is the
 //! proof rather than the claim: a counting global allocator watches the
 //! conversion itself.
 //!
@@ -28,7 +28,7 @@ mod support;
 
 use mediadecode::demuxer::Demuxer;
 use mediadecode_ffmpeg::{DemuxError, DemuxLimits, FfmpegOwnedDemuxer};
-use smol_bytes::{INLINE_CAP, Utf8Bytes};
+use packvec::Utf8Bytes;
 
 // **Thread-local, not global, and that is the whole trick.**
 //
@@ -155,10 +155,10 @@ fn a_large_value_reaches_the_carrier_without_allocating() {
 /// 64 KiB value must cost the same.
 #[test]
 fn the_first_heap_sized_value_costs_no_copy() {
-  let buffer = charged_buffer(INLINE_CAP + 1);
+  let buffer = charged_buffer(Utf8Bytes::INLINE_CAPACITY + 1);
   let (text, _, bytes) = measured(|| Utf8Bytes::from(buffer));
 
-  assert_eq!(text.as_str().len(), INLINE_CAP + 1);
+  assert_eq!(text.as_str().len(), Utf8Bytes::INLINE_CAPACITY + 1);
   assert!(
     bytes <= HEADER_CEILING,
     "the heap road starts here; {bytes} bytes were allocated, which is more than a header and \
@@ -169,10 +169,10 @@ fn the_first_heap_sized_value_costs_no_copy() {
 /// And a value inside the inline window never touches the heap at all.
 #[test]
 fn a_small_value_is_stored_inline() {
-  let buffer = charged_buffer(INLINE_CAP);
+  let buffer = charged_buffer(Utf8Bytes::INLINE_CAPACITY);
   let (text, allocations, _) = measured(|| Utf8Bytes::from(buffer));
 
-  assert_eq!(text.as_str().len(), INLINE_CAP);
+  assert_eq!(text.as_str().len(), Utf8Bytes::INLINE_CAPACITY);
   assert_eq!(allocations, 0, "inline storage, so no heap at all");
 }
 
@@ -390,7 +390,7 @@ fn over_budget_metadata_on_the_last_stream_costs_no_track_material() {
 /// however long the name is.
 ///
 /// `table_text` used to hand back an owned `Utf8Bytes` built from the
-/// borrowed bytes, which **copies** past `smol_bytes::INLINE_CAP`. And
+/// borrowed bytes, which **copies** past `Utf8Bytes::INLINE_CAPACITY`. And
 /// FFmpeg's own tables reach past it — the SER demuxer's long name is
 /// sixty-five bytes — so opening an ordinary container, or asking a
 /// codec for its description, allocated infallibly to duplicate a
@@ -427,9 +427,10 @@ fn reading_the_descriptor_tables_allocates_nothing() {
     "the descriptor table should not be nearly empty"
   );
   assert!(
-    longest > INLINE_CAP,
-    "the scan never met a name past the {INLINE_CAP}-byte window, so it cannot speak to the \
+    longest > Utf8Bytes::INLINE_CAPACITY,
+    "the scan never met a name past the {}-byte window, so it cannot speak to the \
          case this lane is about; it saw at most {longest} bytes",
+    Utf8Bytes::INLINE_CAPACITY,
   );
   assert_eq!(
     allocations, 0,

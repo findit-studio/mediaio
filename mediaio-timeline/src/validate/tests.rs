@@ -3,7 +3,7 @@
 
 use core::num::NonZeroI32;
 
-use smol_bytes::format_utf8bytes;
+use packvec::{Utf8Bytes, format_utf8bytes};
 
 use super::*;
 use crate::{
@@ -230,9 +230,9 @@ fn an_overlap_with_a_record_further_back_than_the_last_is_refused() {
   let mut timeline = Timeline::new("t", Rate::FPS_24);
   let clip = |name: &str, start: i64, end: i64| {
     Clip::new(
-      ClipId::new(name),
-      name,
-      MediaRef::new(name),
+      ClipId::new(Utf8Bytes::copy_from_str(name)),
+      Utf8Bytes::copy_from_str(name),
+      MediaRef::new(Utf8Bytes::copy_from_str(name)),
       TimeRange::new(0, end - start, edit()),
       rec(start, end),
     )
@@ -256,7 +256,7 @@ fn an_overlap_with_a_record_further_back_than_the_last_is_refused() {
 /// medium, under the id `id`.
 fn place_m_again(timeline: &mut Timeline, id: &str, record: TimeRange, source: TimeRange) {
   let mut again = timeline.tracks()[1].clips()[0].clone();
-  again.set_id(ClipId::new(id));
+  again.set_id(ClipId::new(Utf8Bytes::copy_from_str(id)));
   again.set_record(record);
   again.set_source_range(source);
   timeline.tracks_mut()[1].clips_mut().push(again);
@@ -755,7 +755,10 @@ fn marker_refusals_name_their_marker() {
 /// A reader's namespace, as a writer puts a marker's note where DaVinci
 /// Resolve reads it.
 fn resolve(note: &str) -> ReaderMetadata {
-  ReaderMetadata::new().with("Resolve_OTIO", Metadata::new().with("Note", note))
+  ReaderMetadata::new().with(
+    "Resolve_OTIO",
+    Metadata::new().with("Note", Utf8Bytes::copy_from_str(note)),
+  )
 }
 
 #[test]

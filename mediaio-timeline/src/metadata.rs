@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 /// The key under which this crate's own words ride in an object's
 /// OpenTimelineIO `metadata`: no reader's namespace takes it.
@@ -201,6 +201,10 @@ const _: () = {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ReaderMetadata, A::Error> {
+      #[allow(
+        clippy::mutable_key_type,
+        reason = "`packvec::Utf8Bytes` is logically immutable; `Ord` reads only its UTF-8 bytes, never the `UnsafeCell` inside its layout"
+      )]
       let mut namespaces = BTreeMap::new();
       while let Some((namespace, words)) = map.next_entry::<Utf8Bytes, Metadata>()? {
         match namespaces.entry(namespace) {
@@ -235,6 +239,10 @@ const _: () = {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Metadata, A::Error> {
+      #[allow(
+        clippy::mutable_key_type,
+        reason = "`packvec::Utf8Bytes` is logically immutable; `Ord` reads only its UTF-8 bytes, never the `UnsafeCell` inside its layout"
+      )]
       let mut entries = BTreeMap::new();
       while let Some((key, value)) = map.next_entry::<Utf8Bytes, Utf8Bytes>()? {
         match entries.entry(key) {

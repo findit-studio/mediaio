@@ -126,7 +126,7 @@
 
 use std::{collections::BTreeSet, format};
 
-use smol_bytes::{Utf8Bytes, format_utf8bytes};
+use packvec::{Utf8Bytes, format_utf8bytes};
 
 use super::{
   OtioTarget, Shape,
@@ -856,7 +856,7 @@ fn number(value: &Value, path: &str) -> Result<(), Shape> {
 
 fn shape(path: &str, expected: &'static str) -> Shape {
   Shape {
-    path: Utf8Bytes::from(path),
+    path: Utf8Bytes::copy_from_str(path),
     expected,
   }
 }

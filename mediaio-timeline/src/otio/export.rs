@@ -55,7 +55,7 @@ use core::cmp::Reverse;
 use std::{collections::BTreeSet, vec, vec::Vec};
 
 use mediatime::{Duration, Rate, Rounding, TimeRange, Timebase};
-use smol_bytes::{Utf8Bytes, format_utf8bytes};
+use packvec::{Utf8Bytes, format_utf8bytes};
 
 use super::{
   Misread, MisreadNumber, NotRepresentable, OtioTarget, RulerSearch, Spot,
@@ -1265,9 +1265,9 @@ fn metadata(
     .map(|(namespace, entries)| {
       let entries = entries
         .iter()
-        .map(|(key, value)| (Utf8Bytes::from(key), text(value)))
+        .map(|(key, value)| (Utf8Bytes::copy_from_str(key), text(value)))
         .collect();
-      (Utf8Bytes::from(namespace), Value::Object(entries))
+      (Utf8Bytes::copy_from_str(namespace), Value::Object(entries))
     })
     .collect();
   if !words.is_empty() {
@@ -1554,7 +1554,7 @@ fn number(value: i128) -> Value {
 }
 
 fn text(value: &str) -> Value {
-  Value::String(Utf8Bytes::from(value))
+  Value::String(Utf8Bytes::copy_from_str(value))
 }
 
 fn object(members: Vec<(&'static str, Value)>) -> Value {

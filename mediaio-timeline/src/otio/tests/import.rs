@@ -11,7 +11,7 @@
 
 use std::{string::String, vec, vec::Vec};
 
-use smol_bytes::{Utf8Bytes, Utf8BytesMut};
+use packvec::{Utf8Bytes, Utf8BytesMut};
 
 use super::{
   edit,
@@ -32,7 +32,7 @@ use crate::{
 /// at [36, 60). The track carries a red marker over its first second.
 fn sample() -> Timeline {
   let medium = |name: &str| {
-    MediaRef::new(smol_bytes::format_utf8bytes!("file:///{name}.mov"))
+    MediaRef::new(packvec::format_utf8bytes!("file:///{name}.mov"))
       .with_available_range(Some(TimeRange::new(0, 100, edit())))
       .with_rate(Some(Rate::FPS_24))
   };
@@ -102,7 +102,7 @@ fn set(value: &mut Value, path: &str, key: &str, new: Value) {
   };
   match members.iter_mut().find(|(name, _)| name == key) {
     Some((_, old)) => *old = new,
-    None => members.push((Utf8Bytes::from(key), new)),
+    None => members.push((Utf8Bytes::copy_from_str(key), new)),
   }
 }
 
@@ -115,18 +115,18 @@ fn remove(value: &mut Value, path: &str, key: &str) {
 }
 
 fn text(value: &str) -> Value {
-  Value::String(Utf8Bytes::from(value))
+  Value::String(Utf8Bytes::copy_from_str(value))
 }
 
 fn number(value: &str) -> Value {
-  Value::Number(Utf8Bytes::from(value))
+  Value::Number(Utf8Bytes::copy_from_str(value))
 }
 
 fn object(members: Vec<(&str, Value)>) -> Value {
   Value::Object(
     members
       .into_iter()
-      .map(|(key, value)| (Utf8Bytes::from(key), value))
+      .map(|(key, value)| (Utf8Bytes::copy_from_str(key), value))
       .collect(),
   )
 }
@@ -172,7 +172,7 @@ fn read_edited(target: OtioTarget, edit: impl FnOnce(&mut Value)) -> Result<Time
   edit(&mut root);
   let mut out = Utf8BytesMut::new();
   json::write_pretty(&root, &mut out);
-  from_otio(&out.freeze_shared())
+  from_otio(&out.freeze())
 }
 
 /// [`read_edited`] for `V0_15Plus` readers.
@@ -198,7 +198,7 @@ fn path(dotted: &str) -> String {
 
 fn schema(name: &str, dotted: &str) -> Unreadable {
   Unreadable::Schema(UnmodelledSchema::new(
-    Utf8Bytes::from(name),
+    Utf8Bytes::copy_from_str(name),
     Utf8Bytes::from(path(dotted)),
   ))
 }
@@ -230,8 +230,8 @@ fn differs(dotted: &str, written: &str, stated: &str) -> Unreadable {
   Unreadable::Inexact(Inexact::with_values(
     Utf8Bytes::from(path(dotted)),
     NOT_WRITTEN_BACK,
-    Utf8Bytes::from(written),
-    Utf8Bytes::from(stated),
+    Utf8Bytes::copy_from_str(written),
+    Utf8Bytes::copy_from_str(stated),
   ))
 }
 
@@ -446,7 +446,7 @@ fn checked_edited(
   edit(&mut root);
   let mut out = Utf8BytesMut::new();
   json::write_pretty(&root, &mut out);
-  validate_json(&out.freeze_shared(), target).map_err(|invalid| match invalid {
+  validate_json(&out.freeze(), target).map_err(|invalid| match invalid {
     Invalid::Shape(shape) => (String::from(shape.path()), shape.expected()),
     other => panic!("{other:?}"),
   })
@@ -1399,7 +1399,7 @@ fn an_items_absent_source_range_is_no_trim_on_a_track_or_refused_for_a_gap_or_a_
   let mut out = Utf8BytesMut::new();
   json::write_pretty(&root, &mut out);
   assert_eq!(
-    from_otio(&out.freeze_shared()),
+    from_otio(&out.freeze()),
     Err(shape(&format!("{last}.source_range"), "a required key")),
   );
   // A clip's is none, which OpenTimelineIO plays as its medium's whole
@@ -1468,7 +1468,7 @@ fn a_markers_absent_comment_reads_as_empty() {
   remove(&mut root, &format!("{TRACK}.markers.0"), "comment");
   let mut out = Utf8BytesMut::new();
   json::write_pretty(&root, &mut out);
-  assert_eq!(from_otio(&out.freeze_shared()), Ok(sample()));
+  assert_eq!(from_otio(&out.freeze()), Ok(sample()));
 }
 
 #[test]
@@ -1847,9 +1847,9 @@ fn abutting(fades: [bool; 4]) -> Timeline {
   let fade = |on: bool| on.then(|| Fade::new(Duration::new(6, edit()), FadeShape::Linear));
   let clip = |name: &str, start: i64, fade_in: bool, fade_out: bool| {
     Clip::new(
-      ClipId::new(name),
-      name,
-      MediaRef::new(smol_bytes::format_utf8bytes!("file:///{name}.mov"))
+      ClipId::new(Utf8Bytes::copy_from_str(name)),
+      Utf8Bytes::copy_from_str(name),
+      MediaRef::new(packvec::format_utf8bytes!("file:///{name}.mov"))
         .with_available_range(Some(TimeRange::new(0, 100, edit())))
         .with_rate(Some(Rate::FPS_24)),
       TimeRange::new(10, 34, edit()),
@@ -1916,7 +1916,7 @@ fn a_gap_of_no_length_is_read_only_where_the_export_writes_one() {
   let mut out = Utf8BytesMut::new();
   json::write_pretty(&root, &mut out);
   assert_eq!(
-    from_otio(&out.freeze_shared()),
+    from_otio(&out.freeze()),
     Err(feature(
       Feature::StandaloneGap,
       "tracks.children.0.children.0"
@@ -2125,7 +2125,7 @@ fn a_fade_side_gap_of_no_length_is_read_only_in_the_form_the_export_writes() {
     edit(&mut root);
     let mut out = Utf8BytesMut::new();
     json::write_pretty(&root, &mut out);
-    out.freeze_shared()
+    out.freeze()
   };
   let leading = format!("{TRACK}.children.0");
 
@@ -2169,7 +2169,7 @@ fn read_text_edited(text: &str, edit: impl FnOnce(&mut Value)) -> Result<Timelin
   edit(&mut root);
   let mut out = Utf8BytesMut::new();
   json::write_pretty(&root, &mut out);
-  from_otio(&out.freeze_shared())
+  from_otio(&out.freeze())
 }
 
 /// Recounts the range at `range` at 48 ticks a second — `start` and
@@ -2748,7 +2748,7 @@ fn every_row_of_the_number_table_reads_in_a_document_as_opentimelineio_reads_it(
     edit(&mut root);
     let mut out = Utf8BytesMut::new();
     json::write_pretty(&root, &mut out);
-    validate_json(&out.freeze_shared(), OtioTarget::V0_15Plus)
+    validate_json(&out.freeze(), OtioTarget::V0_15Plus)
   };
   let mut wrong = Vec::new();
   let mut kinds: Vec<&Row> = Vec::new();
@@ -3044,7 +3044,10 @@ fn an_items_color_and_an_effects_or_transitions_enabled_are_held_to_the_types_ne
 /// A reader's namespace, as a writer puts a marker's note where DaVinci
 /// Resolve reads it (findit-studio/application#265).
 fn resolve(note: &str) -> ReaderMetadata {
-  ReaderMetadata::new().with("Resolve_OTIO", Metadata::new().with("Note", note))
+  ReaderMetadata::new().with(
+    "Resolve_OTIO",
+    Metadata::new().with("Note", Utf8Bytes::copy_from_str(note)),
+  )
 }
 
 /// The keys of the object `value`, in the order written.

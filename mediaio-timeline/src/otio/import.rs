@@ -88,7 +88,7 @@ use core::str::FromStr;
 use std::{boxed::Box, vec, vec::Vec};
 
 use mediatime::{Duration, Rate, Rounding, TimeRange, Timebase, Timestamp};
-use smol_bytes::{Utf8Bytes, Utf8BytesMut, format_utf8bytes};
+use packvec::{Utf8Bytes, Utf8BytesMut, format_utf8bytes};
 
 use super::{
   ChildAt, Feature, Inexact, NotRepresentable, OtioTarget, Shape, Spot, UnmodelledFeature,
@@ -131,7 +131,10 @@ fn shape(at: &At, expected: &'static str) -> Unreadable {
 }
 
 fn unmodelled(at: &At, name: &str) -> Unreadable {
-  Unreadable::Schema(UnmodelledSchema::new(Utf8Bytes::from(name), at.0.clone()))
+  Unreadable::Schema(UnmodelledSchema::new(
+    Utf8Bytes::copy_from_str(name),
+    at.0.clone(),
+  ))
 }
 
 fn feature(at: &At, feature: Feature) -> Unreadable {
@@ -236,7 +239,7 @@ impl<'a> Object<'a> {
       Some(name) if also.contains(&name) => Ok(()),
       Some(name) => Err(feature(
         &self.at.key("name"),
-        Feature::Name(Utf8Bytes::from(name)),
+        Feature::Name(Utf8Bytes::copy_from_str(name)),
       )),
     }
   }
@@ -732,7 +735,7 @@ pub(crate) fn timeline(root: &Value) -> Result<Timeline, Unreadable> {
   )?;
   let stack = Object::of(object.required("tracks")?, object.at.key("tracks"))?;
   let (tracks, markers) = self::stack(&stack, edit, ticks, written(start, edit))?;
-  let mut timeline = Timeline::new(object.name()?, rate)
+  let mut timeline = Timeline::new(Utf8Bytes::copy_from_str(object.name()?), rate)
     .with_start(Timestamp::new(start, start_timebase))
     .with_metadata(words.notes()?)
     .with_tracks(tracks)
@@ -817,12 +820,12 @@ fn track(
     Some(other) => {
       return Err(feature(
         &object.at.key("kind"),
-        Feature::TrackKind(Utf8Bytes::from(other)),
+        Feature::TrackKind(Utf8Bytes::copy_from_str(other)),
       ));
     }
     None => return Err(shape(&object.at.key("kind"), "a required key")),
   };
-  let mut track = Track::new(kind, object.name()?)
+  let mut track = Track::new(kind, Utf8Bytes::copy_from_str(object.name()?))
     .with_enabled(object.enabled()?)
     .with_readers(readers);
   let Children {
@@ -1111,7 +1114,7 @@ fn transition(
     Some(other) => {
       return Err(feature(
         &object.at.key("transition_type"),
-        Feature::TransitionType(Utf8Bytes::from(other)),
+        Feature::TransitionType(Utf8Bytes::copy_from_str(other)),
       ));
     }
     None => return Err(shape(&object.at.key("transition_type"), "a required key")),
@@ -1250,8 +1253,8 @@ fn clip(
     })?
     .ticks();
   let mut clip = Clip::new(
-    ClipId::new(id),
-    object.name()?,
+    ClipId::new(Utf8Bytes::copy_from_str(id)),
+    Utf8Bytes::copy_from_str(object.name()?),
     media(object, schema)?,
     source,
     // The track places the record; its timebase is the clip's own.
@@ -1341,10 +1344,10 @@ fn reference(value: &Value, at: At) -> Result<MediaRef, Unreadable> {
     }
   };
   Ok(
-    MediaRef::new(locator)
+    MediaRef::new(Utf8Bytes::copy_from_str(locator))
       .with_available_range(available)
       .with_rate(words.rate("rate")?)
-      .with_reel(words.text("reel")?.map(Utf8Bytes::from)),
+      .with_reel(words.text("reel")?.map(Utf8Bytes::copy_from_str)),
   )
 }
 
@@ -1391,7 +1394,7 @@ fn markers(object: &Object<'_>, placed: Placed) -> Result<Vec<Marker>, Unreadabl
         Some(name) => MarkerColor::from_otio_name(name).ok_or_else(|| {
           feature(
             &marker.at.key("color"),
-            Feature::MarkerColor(Utf8Bytes::from(name)),
+            Feature::MarkerColor(Utf8Bytes::copy_from_str(name)),
           )
         })?,
       };
@@ -1409,9 +1412,11 @@ fn markers(object: &Object<'_>, placed: Placed) -> Result<Vec<Marker>, Unreadabl
         }
       };
       Ok(
-        Marker::new(marker.name()?, range)
+        Marker::new(Utf8Bytes::copy_from_str(marker.name()?), range)
           .with_color(color)
-          .with_comment(marker.string("comment")?.unwrap_or(""))
+          .with_comment(Utf8Bytes::copy_from_str(
+            marker.string("comment")?.unwrap_or(""),
+          ))
           .with_readers(readers),
       )
     })
@@ -1551,7 +1556,7 @@ fn differs(at: &At, written: Option<&Value>, stated: Option<&Value>) -> Unreadab
     Some(value) => {
       let mut out = Utf8BytesMut::new();
       json::write_compact(value, &mut out);
-      out.freeze_shared()
+      out.freeze()
     }
     None => Utf8Bytes::from_static("nothing"),
   };

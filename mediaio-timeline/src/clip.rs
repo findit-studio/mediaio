@@ -4,9 +4,9 @@ use core::fmt;
 use std::vec::Vec;
 
 use mediatime::{Duration, Rate, TimeRange};
+use packvec::Utf8Bytes;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use smol_bytes::Utf8Bytes;
 
 use crate::{Marker, Metadata, ReaderMetadata};
 

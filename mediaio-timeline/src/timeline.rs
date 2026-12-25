@@ -3,7 +3,7 @@
 use std::vec::Vec;
 
 use mediatime::{Rate, Timebase, Timestamp};
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};

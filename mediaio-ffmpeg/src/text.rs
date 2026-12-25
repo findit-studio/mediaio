@@ -6,7 +6,7 @@
 
 use std::collections::TryReserveError;
 
-use smol_bytes::Utf8Bytes;
+use packvec::Utf8Bytes;
 
 /// The length `String::from_utf8_lossy` would produce for `bytes`,
 /// **without producing it**.
@@ -53,19 +53,19 @@ pub fn lossy_len(bytes: &[u8]) -> usize {
 ///
 /// The buffer is reserved once, fallibly, at the exact decoded size,
 /// and then **moved** into the carrier: `Utf8Bytes::from(String)`
-/// keeps a short value inline (`smol_bytes::INLINE_CAP`, no allocation
-/// at all) and hands a longer one to `bytes::Bytes::from(Vec<u8>)`,
-/// which takes the vector's own allocation over. The `Utf8Bytes` this
+/// keeps a short value inline (`Utf8Bytes::INLINE_CAPACITY`, no
+/// allocation at all) and adopts a longer vector's own allocation
+/// directly. The carrier this
 /// replaced copied into a fresh `Arc<str>` instead — a second
 /// allocation, infallible, of an attacker-sized value, made while the
 /// first was still live, so failing it aborted the process that the
 /// budget above existed to keep alive.
 ///
-/// **The one residue, stated exactly.** `Bytes::from(Vec<u8>)` moves
+/// **The one residue, stated exactly.** `Utf8Bytes::from(String)` moves
 /// the buffer outright when the vector's length equals its capacity,
 /// which `try_reserve_exact` followed by exactly `decoded` bytes is
 /// what produces; should an allocator hand back more capacity than was
-/// asked for, `bytes` allocates a fixed-size reference-count header —
+/// asked for, `packvec` places a fixed-size reference-count header —
 /// thirty-two bytes, the same for a ten-byte title and a sixty-four
 /// kibibyte one. What is gone is the part an attacker could scale.
 pub fn lossy_text(bytes: &[u8], decoded: usize) -> Result<Utf8Bytes, TryReserveError> {

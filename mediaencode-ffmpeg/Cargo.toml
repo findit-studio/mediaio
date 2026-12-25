@@ -31,7 +31,7 @@ test-support = ["mediaio-ffmpeg/test-support"]
 mediaencode    = { workspace = true }
 mediaio-ffmpeg = { workspace = true }
 ffmpeg-next    = { workspace = true }
-smol-bytes     = { workspace = true }
+packvec        = { workspace = true }
 thiserror      = { workspace = true }
 
 [dev-dependencies]

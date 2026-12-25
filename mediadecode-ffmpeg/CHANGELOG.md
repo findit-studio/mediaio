@@ -9,7 +9,7 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 The backend-agnostic core it adapts has its own log at
 [`mediadecode/CHANGELOG.md`](../mediadecode/CHANGELOG.md).
 
-## [0.22.0] - unreleased
+## [0.22.0] - 2026-12-25
 
 ### Added
 
@@ -40,12 +40,12 @@ The backend-agnostic core it adapts has its own log at
 
 ### Changed
 
-- **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** The text this crate
-  carries is `smol-bytes` 0.2's `Utf8Bytes` (`ReaderPanic::new` among it),
-  the frames it decodes into are `mediaframe` 0.13's, and the faces it
-  implements are `mediadecode` 0.20's, on `mediaspine` 0.2. Released in
-  lockstep with `mediaio-ffmpeg`, `mediaencode-ffmpeg` and `mediaio`
-  0.22.0.
+- **BREAKING: packvec 0.2 / mediaframe 0.14 / MSRV 1.100.0.** The text
+  this crate carries is `packvec` 0.2's `Utf8Bytes` (`ReaderPanic::new`
+  among it), the frames it decodes into are `mediaframe` 0.14's, the faces
+  it implements are `mediadecode` 0.20's on `mediaspine` 0.2, and the
+  workspace MSRV moves from Rust 1.95.0 to 1.100.0. Released in lockstep
+  with `mediaio-ffmpeg`, `mediaencode-ffmpeg` and `mediaio` 0.22.0.
 
 ## [0.21.0] - 2026-10-24
 

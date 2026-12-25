@@ -221,7 +221,7 @@ const PIX_FMT_NAME_MAX_BYTES: usize = 64;
 /// # Why the return type changed
 ///
 /// It used to hand back an owned `Utf8Bytes` built from the borrowed
-/// bytes, which **allocates** past `smol_bytes::INLINE_CAP` — and
+/// bytes, which **allocates** past `Utf8Bytes::INLINE_CAPACITY` — and
 /// FFmpeg's own tables reach past it: the SER demuxer's long name is
 /// sixty-five bytes. So opening an ordinary container could allocate,
 /// infallibly, to copy a string the process already owns for its whole

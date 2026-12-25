@@ -208,8 +208,8 @@ fn visible(kids: &[Kid], index: usize) -> (Read, Read) {
 /// ruler the export's search moves it to.
 fn placed(id: &str, source: TimeRange, record: TimeRange) -> Clip {
   Clip::new(
-    ClipId::new(id),
-    id,
+    ClipId::new(Utf8Bytes::copy_from_str(id)),
+    Utf8Bytes::copy_from_str(id),
     MediaRef::new(format_utf8bytes!("file:///{id}")),
     source,
     record,

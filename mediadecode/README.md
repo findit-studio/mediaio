@@ -156,7 +156,7 @@ For an end-to-end example using the FFmpeg adapter, see
 
 ## Build requirements
 
-- Rust ≥ **1.95**, edition 2024.
+- Rust ≥ **1.100**, edition 2024.
 - No system dependencies — `mediadecode` is FFmpeg-free and builds
   anywhere Rust does, including `no_std` targets with optional
   `alloc`.

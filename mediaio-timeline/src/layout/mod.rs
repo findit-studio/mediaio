@@ -27,7 +27,7 @@ use crate::{Clip, Refusal, Timeline, Track, validate};
 /// use mediaio_timeline::{Clip, ClipId, Item, MediaRef, Rate, TimeRange, Timebase, Timeline, Track, TrackKind, layout};
 ///
 /// let edit = Timebase::new(1, NonZeroI32::new(25).unwrap());
-/// let at = |name: &str, start: i64, end: i64| {
+/// let at = |name: &'static str, start: i64, end: i64| {
 ///   Clip::new(ClipId::new(name), name, MediaRef::new(name), TimeRange::new(0, end - start, edit), TimeRange::new(start, end, edit))
 /// };
 /// let timeline = Timeline::new("t", Rate::FPS_25).with_track(

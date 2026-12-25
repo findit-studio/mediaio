@@ -480,7 +480,7 @@ once `--ignored` has opted into them.
   has the backends you expect compiled in
   (e.g. `videotoolbox` on macOS, `vaapi` / `cuda` on Linux,
   `d3d11va` / `cuda` on Windows).
-- Rust ≥ **1.95**, edition 2024.
+- Rust ≥ **1.100**, edition 2024.
 
 ## License
 

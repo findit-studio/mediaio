@@ -1,6 +1,6 @@
 use core::num::NonZeroI32;
 
-use smol_bytes::format_utf8bytes;
+use packvec::{Utf8Bytes, format_utf8bytes};
 
 use super::*;
 use crate::{ClipId, Duration, Fade, FadeShape, Gain, MediaRef, Rate, Timebase, Track, TrackKind};
@@ -12,8 +12,8 @@ fn edit() -> Timebase {
 /// The clip `name`, its id its name too.
 fn clip(name: &str, start: i64, end: i64) -> Clip {
   Clip::new(
-    ClipId::new(name),
-    name,
+    ClipId::new(Utf8Bytes::copy_from_str(name)),
+    Utf8Bytes::copy_from_str(name),
     MediaRef::new(format_utf8bytes!("file:///{name}.mov")),
     TimeRange::new(100, 100 + end - start, edit()),
     TimeRange::new(start, end, edit()),

@@ -9,7 +9,7 @@ The FFmpeg-dependent crates — `mediaio-ffmpeg`, `mediadecode-ffmpeg`,
 `mediaencode-ffmpeg` and `mediaio` — release in lockstep; every other
 crate moves only when it changes.
 
-## [0.20.0] - unreleased
+## [0.20.0] - 2026-12-25
 
 ### Added
 
@@ -22,10 +22,11 @@ crate moves only when it changes.
 
 ### Changed
 
-- **BREAKING: smol-bytes 0.2 / mediaframe 0.13.** The `mediaspine` this
-  crate re-exports (`mediaspine` itself, `Received`, `Sent`) is 0.2, on
-  `mediaframe` 0.13 and its `smol-bytes` 0.2. This is why the release is
-  0.20.0 rather than 0.19.1.
+- **BREAKING: packvec 0.2 / mediaframe 0.14 / MSRV 1.100.0.** The
+  `mediaspine` this crate re-exports (`mediaspine` itself, `Received`,
+  `Sent`) is 0.2, on `mediaframe` 0.14 and its `packvec` 0.2, and the
+  workspace MSRV moves from Rust 1.95.0 to 1.100.0. This is why the
+  release is 0.20.0 rather than 0.19.1.
 
 ## [0.19.0] - 2026-10-16
 

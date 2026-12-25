@@ -7,7 +7,7 @@ fn edit() -> Timebase {
   Timebase::new(1, NonZeroI32::new(25).unwrap())
 }
 
-fn clip(name: &str, start: i64, end: i64) -> Clip {
+fn clip(name: &'static str, start: i64, end: i64) -> Clip {
   Clip::new(
     ClipId::new(name),
     name,

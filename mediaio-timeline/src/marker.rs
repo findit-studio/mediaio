@@ -2,9 +2,9 @@
 //! clip.
 
 use mediatime::TimeRange;
+use packvec::Utf8Bytes;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use smol_bytes::Utf8Bytes;
 
 use crate::ReaderMetadata;
 

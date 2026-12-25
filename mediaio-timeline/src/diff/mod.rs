@@ -60,7 +60,7 @@ use crate::{Clip, ClipAt, Fade, Fades, IdClash, Timeline};
 /// use mediaio_timeline::{ChangeKind, Clip, ClipId, MediaRef, Rate, TimeRange, Timebase, Timeline, Track, TrackKind, diff};
 ///
 /// let edit = Timebase::new(1, NonZeroI32::new(25).unwrap());
-/// let at = |name: &str, start: i64| {
+/// let at = |name: &'static str, start: i64| {
 ///   Clip::new(ClipId::new(name), name, MediaRef::new(name), TimeRange::new(0, 10, edit), TimeRange::new(start, start + 10, edit))
 /// };
 /// let before = Timeline::new("t", Rate::FPS_25).with_track(

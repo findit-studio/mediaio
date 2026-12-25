@@ -29,7 +29,10 @@ fn read(text: &str) -> serde_json::Result<Timeline> {
 /// A reader's namespace, as a writer puts a note where DaVinci Resolve
 /// reads it.
 fn resolve(note: &str) -> ReaderMetadata {
-  ReaderMetadata::new().with("Resolve_OTIO", Metadata::new().with("Note", note))
+  ReaderMetadata::new().with(
+    "Resolve_OTIO",
+    Metadata::new().with("Note", packvec::Utf8Bytes::copy_from_str(note)),
+  )
 }
 
 /// Every word of the model, present once — a marker on the timeline, one
