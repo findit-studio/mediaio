@@ -11,6 +11,16 @@ crate moves only when it changes.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-28
+
+### Changed
+
+- **BREAKING: `packvec` 0.3 / `mediaframe` 0.15.** Every member this
+  crate re-exports moves with them: `spine` is `mediaspine` 0.3, `decode`
+  and `encode` are `mediadecode` and `mediaencode` 0.21, `timeline` is
+  `mediaio-timeline` 0.6, the `ffmpeg` adapters are 0.23, and `frame` is
+  `mediaframe` 0.15. No source line or MSRV (`1.100.0`) changes.
+
 ## [0.22.0] - 2026-12-25
 
 ### Added

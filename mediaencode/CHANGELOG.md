@@ -9,6 +9,15 @@ The FFmpeg-dependent crates — `mediaio-ffmpeg`, `mediadecode-ffmpeg`,
 `mediaencode-ffmpeg` and `mediaio` — release in lockstep; every other
 crate moves only when it changes.
 
+## [0.21.0] - 2026-12-28
+
+### Changed
+
+- **BREAKING: `packvec` 0.3 / `mediaframe` 0.15.** The `mediaspine` this
+  crate re-exports (`mediaspine` itself, `Received`, `Sent`) is 0.3, on
+  `mediaframe` 0.15 and its `packvec` 0.3. No source line or MSRV
+  (`1.100.0`) changes.
+
 ## [0.20.0] - 2026-12-25
 
 ### Added

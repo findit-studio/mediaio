@@ -11,6 +11,14 @@ The sibling FFmpeg adapter has its own log at
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-28
+
+### Changed
+
+- **BREAKING: `packvec` 0.3 / `mediaframe` 0.15.** The vocabulary this
+  crate re-exports is `mediaspine` 0.3's, on `mediaframe` 0.15 and its
+  `packvec` 0.3. No source line or MSRV (`1.100.0`) changes.
+
 ## [0.20.0] - 2026-12-25
 
 ### Changed

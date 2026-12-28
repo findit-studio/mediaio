@@ -35,7 +35,7 @@ continue to work in native dev loops.
 
 ```toml
 [dependencies]
-mediadecode-webcodecs = "0.20"
+mediadecode-webcodecs = "0.21"
 ```
 
 Built and run via [`wasm-bindgen`](https://crates.io/crates/wasm-bindgen)

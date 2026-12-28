@@ -11,6 +11,17 @@ The backend-agnostic core it adapts has its own log at
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-28
+
+Tracks `mediadecode` 0.21.0.
+
+### Changed
+
+- **BREAKING: `packvec` 0.3 / `mediaframe` 0.15.** The faces this crate
+  implements are `mediadecode` 0.21's, on `mediaspine` 0.3, and the
+  frames and channel layouts it builds are `mediaframe` 0.15's (carrying
+  `packvec` 0.3). No source line or MSRV (`1.100.0`) changes.
+
 ## [0.20.0] - 2026-12-25
 
 Tracks `mediadecode` 0.20.0.

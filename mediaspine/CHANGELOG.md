@@ -7,6 +7,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Its versions are its own: they do not move with the rest of the family's.
 
+## [0.3.0] - 2026-12-28
+
+### Changed
+
+- **BREAKING: `mediaframe` 0.14 → 0.15 (`packvec` 0.2 → 0.3).** The frames
+  and track vocabulary this crate exposes now link `mediaframe` 0.15 and
+  its `packvec` 0.3 text carriers. No source line, feature gate, or MSRV
+  (`1.100.0`) changes.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
