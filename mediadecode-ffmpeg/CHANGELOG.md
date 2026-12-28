@@ -9,6 +9,17 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 The backend-agnostic core it adapts has its own log at
 [`mediadecode/CHANGELOG.md`](../mediadecode/CHANGELOG.md).
 
+## [0.23.0] - 2026-12-28
+
+### Changed
+
+- **BREAKING: `packvec` 0.3 / `mediaframe` 0.15.** The text this crate
+  carries is `packvec` 0.3's `Utf8Bytes`, the frames it decodes into are
+  `mediaframe` 0.15's, and the faces it implements are `mediadecode`
+  0.21's on `mediaspine` 0.3. Released in lockstep with `mediaio-ffmpeg`,
+  `mediaencode-ffmpeg` and `mediaio` 0.23.0. No source line or MSRV
+  (`1.100.0`) changes.
+
 ## [0.22.0] - 2026-12-25
 
 ### Added

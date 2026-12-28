@@ -7,6 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Its versions are its own: they do not move with `mediadecode`'s.
 
+## [0.6.0] - 2026-12-28
+
+### Changed
+
+- **BREAKING: `packvec` 0.2 → 0.3.** Public text carriers
+  (`packvec::Utf8Bytes` across `ClipId`, clip/marker names and comments,
+  `MediaRef`, `Metadata`, `ReaderMetadata`, and OTIO documents) now link
+  `packvec` 0.3. No source line, feature gate, or MSRV (`1.100.0`)
+  changes.
+
 ## [0.5.0] - 2026-12-25
 
 ### Changed
